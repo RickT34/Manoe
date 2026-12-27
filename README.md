@@ -119,6 +119,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 - [MCP 工具参考](docs/mcp-tools.md)：默认 11 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、应用管理与白名单安装、选择器/等待、`include_ui` 联合观察、手势与 IME 编辑器动作
 - [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、快照校验失效机制与完整超时/限额表
 - [设备与存储示例](docs/examples.md)：单/多 Redroid、USB、TCP 接入与数据目录管理
+- [性能与持续压测](docs/performance-testing.md)：离线并发回归与隔离 Redroid 只读 MCP 压测说明
 - [故障排查](docs/troubleshooting.md)：Binder、ADB 授权、接管冲突、投屏与文件传输常见问题
 
 ## 上游组件与许可证说明
