@@ -10,7 +10,8 @@ from droidbox import http, mcp as tools
 from droidbox.core import Core
 
 # Imports (including test clients) never initiate ADB discovery.
-core = Core("/data/devices.sqlite3", os.getenv("ADB_ADDRESSES", "")) if __name__ == "__main__" else Core()
+core = Core("/data/devices.sqlite3", os.getenv("ADB_ADDRESSES", ""),
+            ime_targets=os.getenv("DROIDBOX_IME_TARGETS", "")) if __name__ == "__main__" else Core()
 management = http.build(core)
 mcp = tools.build(core)
 transport = mcp.streamable_http_app()

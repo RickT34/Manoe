@@ -10,10 +10,11 @@ log = logging.getLogger("droidbox")
 
 
 class Core:
-    def __init__(self, path=":memory:", configured="", adb=None, factory=Worker):
+    def __init__(self, path=":memory:", configured="", adb=None, factory=Worker, ime_targets=""):
         self.registry = Registry(path, configured)
         self.adb = adb or Adb()
         self.factory = factory
+        self.ime_targets = {transport_key(target) for target in ime_targets.replace(",", " ").split()}
         self.lanes = {}
         self.states = {}
         self.online = {}
@@ -27,11 +28,12 @@ class Core:
             self.lanes[device_id].bind(None, False)
         for device_id, row in self.devices.items():
             if device_id not in self.lanes:
-                self.lanes[device_id] = Lane(device_id, self.factory)
+                self.lanes[device_id] = Lane(device_id, self.factory, self.adb)
             lane = self.lanes[device_id]
             live = {self.online[s][2]: self.online[s][1] for s in row["aliases"] if s in self.online}
             serial = lane.serial if lane.serial in live else next(iter(live), None)
             lane.bind(serial, row["enabled"], live.get(serial))
+            lane.ime_allowed = bool(serial and transport_key(serial) in self.ime_targets)
             row["serial"] = serial
             row["transport_id"] = lane.transport_id
             row["adb"] = "device" if serial else next(
@@ -168,4 +170,8 @@ class Core:
         for lane in self.lanes.values():
             lane.bind(None, False, force=True)
             await lane.reaped()
+            try:
+                await lane.restore()
+            except Error:
+                log.warning("device=%s shutdown with IME restoration pending", lane.id)
         self.registry.db.close()

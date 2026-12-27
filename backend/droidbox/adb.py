@@ -49,7 +49,7 @@ class Adb:
             "adb", *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         try:
-            async with asyncio.timeout(4):
+            async with asyncio.timeout(15 if args[2:3] == ("install",) else 4):
                 output, _ = await process.communicate()
         finally:
             if process.returncode is None:

@@ -10,6 +10,8 @@ import sys
 import time
 from collections import deque
 
+from .ime import InputError, Session
+
 log = logging.getLogger("droidbox")
 QUEUE_SECONDS = 5
 MAX_WAITERS = 32
@@ -55,9 +57,13 @@ class Worker:
 
 
 class Lane:
-    def __init__(self, device_id, factory=Worker):
+    def __init__(self, device_id, factory=Worker, adb=None):
         self.id = device_id
         self.factory = factory
+        self.adb = adb
+        self.ime_allowed = False
+        self.pending_ime = None
+        self.restoring = None
         self.worker = None
         self.reaping = None
         self.active = False
@@ -113,6 +119,25 @@ class Lane:
             await asyncio.shield(self.reaping)
             self.reaping = None
 
+    async def restore(self):
+        if self.pending_ime is None:
+            return
+        if self.restoring is None or self.restoring.done():
+            self.restoring = asyncio.create_task(self._restore())
+        if not await asyncio.shield(self.restoring):
+            raise Error("restore_pending", 503)
+
+    async def _restore(self):
+        try:
+            await self.reaped()
+            async with asyncio.timeout(8):
+                await self.pending_ime.restore()
+            self.pending_ime = None
+            return True
+        except Exception:
+            log.warning("device=%s operation=ime_restore status=pending", self.id)
+            return False
+
     def wake(self):
         if not self.active and self.waiters and not self.waiters[0].done():
             self.waiters[0].set_result(None)
@@ -143,6 +168,7 @@ class Lane:
             # Worker disposal uses the remainder of the same admission budget.
             async with asyncio.timeout_at(deadline):
                 await self.reaped()
+                await self.restore()
             if loop.time() >= deadline:
                 raise TimeoutError
             if epoch != self.epoch:
@@ -200,6 +226,21 @@ class Lane:
         try:
             self.check()
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
+                if method == "input_text":
+                    backend = args.get("method", "auto")
+                    if backend == "ime" and not self.ime_allowed:
+                        raise Error("ime_disabled", 422)
+                    if self.ime_allowed and backend != "clipboard":
+                        epoch = self.epoch
+                        self.pending_ime = Session(self.adb, self.transport_id)
+                        self.pending_ime.check_binding = lambda: self.epoch == epoch
+                        args = await self.pending_ime.prepare(args["text"], args["clear"])
+                        if epoch != self.epoch:
+                            raise Error("device changed")
+                        self.check()
+                        args["method"] = "ime"
+                    else:
+                        args = {**args, "method": "clipboard"}
                 if not self.worker:
                     self.worker = self.factory(self.transport_id)
                 result = await self.worker.call(method, args)
@@ -212,6 +253,9 @@ class Lane:
                 self.next_probe = time.monotonic() + 30
             status = "ok"
             return result
+        except InputError as exc:
+            status = "rejected"
+            raise Error(str(exc), 422) from None
         except Error:
             status = "rejected"
             raise
@@ -226,6 +270,9 @@ class Lane:
             self.next_probe = time.monotonic() + 2**self.failures
             raise Error(f"worker {status}, outcome unknown", 504 if status == "timeout" else 502) from None
         finally:
-            self.leave()
-            log.info("device=%s operation=%s status=%s elapsed_ms=%d",
-                     self.id, method, status, (time.monotonic() - start) * 1000)
+            try:
+                await self.restore()
+            finally:
+                self.leave()
+                log.info("device=%s operation=%s status=%s elapsed_ms=%d",
+                         self.id, method, status, (time.monotonic() - start) * 1000)

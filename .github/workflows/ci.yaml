@@ -50,8 +50,12 @@ jobs:
           export VERSION="${GITHUB_REF_NAME#v}"
           for service in core web; do
             context="$service"
-            if [[ "$service" == core ]]; then context=backend; fi
-            docker buildx build --platform linux/amd64,linux/arm64 --push \
+            dockerfile="$service/Dockerfile"
+            if [[ "$service" == core ]]; then
+              context=.
+              dockerfile=backend/Dockerfile
+            fi
+            docker buildx build -f "$dockerfile" --platform linux/amd64,linux/arm64 --push \
               --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
               --tag "$IMAGE_NAMESPACE/$service:$VERSION" "$context"
           done

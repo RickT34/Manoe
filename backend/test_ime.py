@@ -1,0 +1,332 @@
+"""No ADB or Android runtime is used in these tests."""
+
+import asyncio
+import base64
+import hashlib
+import re
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from droidbox import execution, ime, mcp, worker
+from droidbox.core import Core
+from droidbox.execution import Error, Lane
+
+OLD = "test.keyboard/.Normal"
+OTHER = "user.choice/.Keyboard"
+TOKEN = "ab" * 16
+FOCUS = "mCurAttribute:\n  inputType=0x20001 imeOptions=0x0\n  packageName=sample fieldId=123"
+TEXT = "中文🙂\n'$(id)\"; & | \x60command\x60"
+ARGS = {"text": TEXT, "clear": False}
+
+
+class Android:
+    def __init__(self):
+        self.current = OLD
+        self.enabled = {OLD}
+        self.version = None
+        self.digest = hashlib.sha256(b"test apk").hexdigest()
+        self.calls = []
+        self.mutations = []
+        self.reply = "Result: Bundle[{code=verified}]"
+        self.focus = FOCUS
+        self.started = asyncio.Event()
+        self.paused = asyncio.Event()
+        self.paused.set()
+        self.restoring = asyncio.Event()
+        self.allow_restore = asyncio.Event()
+        self.allow_restore.set()
+        self.die = False
+
+    async def run(self, *argv):
+        assert argv[:2] == ("-t", "23")
+        self.calls.append(argv)
+        if argv[2] == "install":
+            assert argv[3:6] == ("-R", "--user", "10")
+            assert self.version is None
+            self.version = 1
+            return "Success"
+        assert argv[2] == "shell"
+        cmd = argv[3:]
+        if cmd == ("am", "get-current-user"):
+            return "10"
+        if cmd == ("dumpsys", "input_method"):
+            return FOCUS
+        if cmd[:2] == ("pm", "list"):
+            return f"package:{ime.PACKAGE} versionCode:{self.version}" if self.version else ""
+        if cmd[:2] == ("pm", "path"):
+            return "package:/data/app/test/base.apk"
+        if cmd[0] == "sha256sum":
+            return self.digest + "  /data/app/test/base.apk"
+        if cmd[0] == "settings":
+            return self.current if cmd[-1] == "default_input_method" else ":".join(self.enabled)
+        if cmd[0] == "ime":
+            assert cmd[2:4] == ("--user", "10")
+            if cmd[1] == "enable":
+                self.enabled.add(cmd[-1])
+            if cmd[1] == "disable":
+                self.enabled.remove(cmd[-1])
+            if cmd[1] == "set":
+                if cmd[-1] == OLD:
+                    self.restoring.set()
+                    await self.allow_restore.wait()
+                self.current = cmd[-1]
+            return ""
+        assert cmd == tuple(ime.provider("10", "ready"))
+        return f"Result: Bundle[{{focus={TOKEN}, code=ready}}]"
+
+    def shell2(self, cmd, timeout):
+        if cmd[0] == "am":
+            out = "10"
+        elif cmd[0] == "dumpsys":
+            out = self.focus
+        else:
+            assert cmd[:2] == ["content", "call"]
+            self.mutations.append(cmd)
+            out = self.reply
+        return SimpleNamespace(returncode=0, output=out)
+
+    async def call(self, method, args):
+        assert method == "input_text"
+        self.started.set()
+        self.last_method = args["method"]
+        if self.last_method == "clipboard":
+            return {"ok": True, "status": "verified", "method": "clipboard"}
+        try:
+            result = worker.execute(SimpleNamespace(adb_device=self), method, args)
+        except worker.Rejected as exc:
+            raise Error(str(exc), 422) from None
+        await self.paused.wait()
+        if self.die:
+            raise ConnectionError(TEXT)
+        return result
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    apk = tmp_path / "test.apk"
+    apk.write_bytes(b"test apk")
+    monkeypatch.setattr(execution, "Session", lambda adb, tid: ime.Session(adb, tid, apk))
+    android = Android()
+    lane = Lane("test", lambda tid: android, android)
+    lane.bind("redroid:5555", True, "23")
+    lane.ime_allowed = True
+    return lane, android
+
+
+@pytest.mark.parametrize("action,text,clear", [
+    ("insert", TEXT, False), ("replace", TEXT, True), ("clear", "", True)
+])
+async def test_unicode_and_no_shell_interpolation(rig, action, text, clear, caplog):
+    lane, device = rig
+    result = await lane.call("input_text", dict(text=text, clear=clear))
+    assert result == {"ok": True, "method": "ime", "status": "verified"}
+    cmd, = device.mutations
+    assert cmd[:8] == ime.provider("10", action)
+    assert re.fullmatch("request_id:s:[a-f0-9]{32}", cmd[9])
+    assert cmd[11] == "focus:s:" + TOKEN
+    if text:
+        encoded = cmd[13].removeprefix("payload:s:")
+        assert re.fullmatch("[A-Za-z0-9_-]+", encoded)
+        assert base64.urlsafe_b64decode(encoded + "==").decode() == TEXT
+    else:
+        assert len(cmd) == 12
+    assert device.current == OLD and device.enabled == {OLD}
+    assert TEXT not in caplog.text and TEXT not in str(device.calls)
+
+
+@pytest.mark.parametrize("reply", ["garbage", "Bundle[{code=verified,code=accepted}]",
+                                   "Bundle[{code=unknown}]", "Bundle[{code=duplicate}]"])
+async def test_ambiguous_never_replays_or_falls_back(rig, reply):
+    lane, device = rig
+    device.reply = reply
+    with pytest.raises(Error, match="unknown|duplicate"):
+        await lane.call("input_text", ARGS)
+    assert len(device.mutations) == 1 and device.last_method == "ime"
+    assert device.current == OLD
+
+
+async def test_focus_changed_and_version_guards(rig):
+    lane, device = rig
+    device.version = 2
+    with pytest.raises(Error, match="incompatible_version"):
+        await lane.call("input_text", ARGS)
+    device.version = 1
+    device.focus = FOCUS.replace("123", "999")
+    with pytest.raises(Error, match="stale_focus"):
+        await lane.call("input_text", ARGS)
+    device.digest = "invalid"
+    with pytest.raises(Error, match="untrusted_apk"):
+        await lane.call("input_text", ARGS)
+    assert not device.mutations and device.current == OLD
+    assert all(c[2] != "install" for c in device.calls)
+
+
+async def test_dont_override_user_change_or_preexisting_enable(rig):
+    lane, device = rig
+    device.enabled.update({OTHER, ime.COMPONENT})
+    device.paused.clear()
+    task = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.wait_for(device.started.wait(), 1)
+    device.current = OTHER
+    device.paused.set()
+    await task
+    assert device.current == OTHER and ime.COMPONENT in device.enabled
+
+
+@pytest.mark.parametrize("failure", ["timeout", "crash", "cancel"])
+async def test_restore_before_takeover_after_failure(rig, failure, monkeypatch):
+    lane, device = rig
+    device.paused.clear()
+    device.allow_restore.clear()
+    if failure == "timeout":
+        monkeypatch.setitem(execution.TIMEOUTS, "input_text", .06)
+    task = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.wait_for(device.started.wait(), 1)
+    claim = asyncio.create_task(lane.takeover())
+    if failure == "cancel":
+        task.cancel()
+    if failure == "crash":
+        device.die = True
+        device.paused.set()
+    await asyncio.wait_for(device.restoring.wait(), 1)
+    assert not claim.done() and device.current == ime.COMPONENT
+    device.allow_restore.set()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else Error):
+        await task
+    assert (await claim)["transport_id"] == "23"
+    assert device.current == OLD and device.enabled == {OLD}
+    assert len(device.mutations) == 1
+
+
+async def test_restore_failure_blocks_lease(rig):
+    lane, device = rig
+    device.paused.clear()
+    task = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.wait_for(device.started.wait(), 1)
+    device.enabled.remove(OLD)
+    device.paused.set()
+    with pytest.raises(Error, match="restore_pending"):
+        await task
+    with pytest.raises(Error, match="restore_pending"):
+        await lane.takeover()
+    assert not lane.leased
+    device.enabled.add(OLD)
+    await lane.takeover()
+    assert device.current == OLD
+
+
+async def test_routes_only_by_exact_opt_in_and_safe_mcp_errors(rig):
+    _, android = rig
+    core = Core(configured="redroid:5555", adb=android, factory=lambda tid: android,
+                ime_targets="redroid:55550")
+    core.online["redroid:5555"] = ("device", "23", "redroid:5555")
+    core.refresh()
+    tool = mcp.build(core)
+    result = await tool.call_tool("input_text", {"text": TEXT, "method": "ime"})
+    assert result.isError and result.structuredContent["code"] == "ime_disabled"
+    assert TEXT not in str(result)
+    default = await tool.call_tool("input_text", {"text": TEXT})
+    assert default.structuredContent["method"] == "clipboard"
+    core.ime_targets.add("redroid:5555")
+    core.refresh()
+    forced = await tool.call_tool("input_text", {"text": TEXT, "method": "clipboard"})
+    assert forced.structuredContent["method"] == "clipboard" and not android.calls
+    auto = await tool.call_tool("input_text", {"text": TEXT})
+    assert auto.structuredContent["method"] == "ime"
+    await core.close()
+
+
+def test_limits_and_validation():
+    assert len(ime.edit_args("🙂" * 2048, False)["payload"]) == 10923
+    for invalid in ["🙂" * 2049, "\ud800", ""]:
+        with pytest.raises(ime.InputError):
+            ime.edit_args(invalid, False)
+    for invalid in ["0", "1;echo", "1\n", "-5"]:
+        with pytest.raises(ime.InputError):
+            ime.Session(None, invalid)
+
+
+@pytest.mark.parametrize("change", [True, False])
+def test_clipboard_keyevent_and_ownership(change):
+    d = Mock()
+    d.clipboard = "old"
+    d.jsonrpc.getText.side_effect = ["", TEXT]
+    invoked = []
+
+    def shell(cmd, timeout):
+        if cmd[0] == "input":
+            invoked.append(cmd)
+            assert d.clipboard == TEXT
+            if change:
+                d.clipboard = "new"
+        return SimpleNamespace(returncode=0, output=FOCUS)
+
+    d.adb_device.shell2.side_effect = shell
+    assert worker.clipboard_input(d, TEXT, False)["status"] == "verified"
+    assert invoked == [["input", "keyevent", "KEYCODE_PASTE"]]
+    assert d.clipboard == ("new" if change else "old")
+
+
+async def test_rebind_during_enable_aborts_before_dispatch(rig, monkeypatch):
+    lane, device = rig
+    run = device.run
+
+    async def switch(*cmd):
+        reply = await run(*cmd)
+        if "enable" in cmd:
+            lane.bind("redroid:5555", True, "24")
+        return reply
+
+    monkeypatch.setattr(device, "run", switch)
+    with pytest.raises(Error, match="device_changed"):
+        await lane.call("input_text", ARGS)
+    assert not device.mutations and device.enabled == {OLD}
+    assert all(cmd[1] == "23" for cmd in device.calls)
+
+
+async def test_preference_change_during_restore(rig, monkeypatch):
+    lane, device = rig
+    device.enabled.add(OTHER)
+    run = device.run
+
+    async def switch(*cmd):
+        reply = await run(*cmd)
+        if device.mutations and "enabled_input_methods" in cmd:
+            device.current = OTHER
+        return reply
+
+    monkeypatch.setattr(device, "run", switch)
+    await lane.call("input_text", ARGS)
+    assert device.current == OTHER
+    assert device.enabled == {OLD, OTHER}
+
+
+def test_unverified_paste_restores_without_replay(monkeypatch):
+    d = Mock()
+    d.clipboard = "original"
+    d.jsonrpc.getText.return_value = "unchanged"
+    d.adb_device.shell2.return_value = SimpleNamespace(returncode=0, output=FOCUS)
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    with pytest.raises(worker.Rejected, match="unknown"):
+        worker.execute(d, "input_text", ARGS)
+    assert d.clipboard == "original"
+    assert sum(c.args[0][0] == "input" for c in d.adb_device.shell2.call_args_list) == 1
+
+
+async def test_concurrent_edits_serialized_with_fresh_requests(rig):
+    lane, device = rig
+    device.paused.clear()
+    first = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.wait_for(device.started.wait(), 1)
+    second = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.sleep(0)
+    assert len(device.mutations) == 1
+    device.paused.set()
+    await asyncio.gather(first, second)
+    assert len({cmd[9] for cmd in device.mutations}) == 2
+    assert device.current == OLD and device.enabled == {OLD}

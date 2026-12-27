@@ -1,8 +1,11 @@
 import base64
-from typing import Annotated
+from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP, Image
+from mcp.types import CallToolResult, TextContent
 from pydantic import Field
+
+from .execution import Error
 
 Pixel = Annotated[int, Field(ge=0, le=65535)]
 XPath = Annotated[str, Field(min_length=1, max_length=4096)]
@@ -17,8 +20,8 @@ def build(core):
                      "Do not retry uncertain actions automatically.",
     )
 
-    async def run(device_id, method, **args):
-        return await core.resolve(device_id).call(method, args)
+    async def run(device_id, operation, **args):
+        return await core.resolve(device_id).call(operation, args)
 
     @server.tool()
     async def device_list() -> list[dict]:
@@ -69,10 +72,25 @@ def build(core):
         return await run(device_id, "swipe", fx=x1, fy=y1, tx=x2, ty=y2, duration=duration)
 
     @server.tool()
-    async def input_text(text: Annotated[str, Field(max_length=16384)], clear: bool = False,
-                         device_id: str | None = None) -> dict:
-        """Paste text into the focused field, optionally clearing it first."""
-        return await run(device_id, "input_text", text=text, clear=clear)
+    async def input_text(text: str, clear: bool = False,
+                         device_id: str | None = None,
+                         method: Literal["auto", "ime", "clipboard"] = "auto") -> CallToolResult:
+        """Insert at focus or replace with clear=True. Auto uses IME on opted-in targets,
+        otherwise clipboard. Clipboard temporarily overwrites the clip. Accepted is
+        unverified. Never retry uncertain edits or automatically switch methods."""
+        try:
+            if len(text) > 16384:
+                raise Error("invalid_length", 422)
+            result = await run(device_id, "input_text", text=text, clear=clear, method=method)
+        except Error as exc:
+            code = str(exc)
+            if code.startswith("worker "):
+                code = "unknown"
+            data = {"ok": False, "code": code, "retry": False}
+            return CallToolResult(isError=True, structuredContent=data,
+                                  content=[TextContent(type="text", text=code)])
+        return CallToolResult(structuredContent=result,
+                              content=[TextContent(type="text", text=result["status"])])
 
     @server.tool()
     async def key(key: Annotated[str, Field(pattern=r"^[a-z0-9_]{1,48}$")] | Pixel,

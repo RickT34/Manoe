@@ -5,6 +5,7 @@ services:
     restart: unless-stopped
     environment:
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
+      DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
     volumes:
       - ./data/core:/data
       - ./data/adb:/root/.android
