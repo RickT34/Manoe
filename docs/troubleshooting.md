@@ -30,8 +30,12 @@
 | `worker timeout/failed, outcome unknown`（`504` / `502`） | 操作超时或 Worker 崩溃，实际效果未知 | **不要盲目重试**；先调用 `screenshot` 或 `ui_tree` 确认界面状态 |
 | `ime_disabled` | 调用 `input_text(method="ime")` 但目标不在 `DROIDBOX_IME_TARGETS` | 仅在一次性 Redroid 场景于 `.env` 配置精确目标（如 `DROIDBOX_IME_TARGETS=redroid:5555`），或改用 `method="clipboard"` |
 | `untrusted_apk` / `incompatible_version` | 设备上已有不同测试签名或非 `versionCode:1` 的 `io.droidbox.ime`（常见于重建/升级 `core` 镜像后） | 卸载设备上旧的 `io.droidbox.ime`（或重置一次性 Redroid `./data/redroid`）后重试 |
-| `restore_pending`（HTTP `503`） | 上一次 IME 临时切换后的恢复未完成（如设备中途断连） | 待原传输通道恢复或重启 `core`；若设备仍停留在无界面 DroidBox IME，请在设备系统设置或通过 `adb shell ime set` 手动切回原输入法 |
-| `clipboard_unreadable` / `clipboard_write_failed` / `clipboard_restore_failed` / `no_editor` / `stale_focus` | 焦点未落在可编辑控件、剪贴板受限或焦点中途变化 | 先点击目标输入框确认获得焦点；密码框/自定义控件可能无法回读验证，检查截图后再操作 |
+| `restore_pending`（HTTP `503`） | 上一次 IME 临时切换或剪贴板恢复未完成（如设备中途断连） | 待原传输通道恢复后自动重试；若传输已更换且确认设备已手动恢复原键盘与启用列表，可通过内部管理口 `POST /devices/{id}/recover-ime` 传入当前 `{"transport_id":"数字编号"}` 核验解阻 |
+| `clipboard_unreadable` / `clipboard_changed` / `clipboard_write_failed` / `clipboard_restore_failed` / `ambiguous_editor` / `unknown_selection` / `no_editor` / `stale_focus` | 焦点或选区不明确、剪贴板受限或操作期间发生变化 | 先点击目标输入框确认焦点清晰；密码框或自定义控件可能无法回读验证，检查截图后再决定，切勿盲目重试 |
+| `unknown or expired snapshot` / `screen changed` / `target changed` / `touch area changed` / `expired snapshot or display changed` | `snapshot_id` 过期（120s）、被先前变更动作清空，或画面/触点区域已漂移 | 重新调用 `screenshot` 获取新 `snapshot_id` 后再操作（原点击/滑动尚未下发） |
+| `unknown or ambiguous target` / `choose exactly one complete click mode` | 对 `R*` 分区标签直接点击、标签不存在，或混用了 `xpath`/`target_id`/`x,y` | `R*` 仅用于 `screenshot(region=...)` 放大；`click` 仅允许传入一种完整定位方式 |
+| `observation_error`（且 `action_completed: true`） | 动作已执行成功，但随后的 `observe` 截图超时或不可用 | **不要重试原动作**；单独调用 `screenshot` 确认当前界面 |
+| 找不到 `window_size` 或 `xpath_click` 工具 | 默认精简为 10 个核心工具（已合并至 `device_info` 与 `click`） | 优先迁移到 `device_info` / `click(xpath=...)`；如需过渡兼容，在 `.env` 设置 `DROIDBOX_LEGACY_TOOLS=1` 后重启 `core` |
 
 ## Web 控制台与投屏问题
 

@@ -77,6 +77,7 @@ docker compose up -d
 | `WEB_PORT` | `8080` | 宿主机回环 Web 监听端口（绑定 `127.0.0.1`） |
 | `ADB_ADDRESSES` | 空 | 逗号或空格分隔的 `host:port` TCP ADB 地址列表（设备覆盖文件会覆盖此值） |
 | `DROIDBOX_IME_TARGETS` | 空 | 可选，逗号或空格分隔的精确 ADB 目标列表，用于**显式启用** DroidBox IME（默认关闭；仅建议在一次性单台 Redroid 中设为 `redroid:5555`） |
+| `DROIDBOX_LEGACY_TOOLS` | `0` | 设为 `1` 时恢复旧版兼容工具名 `window_size` 与 `xpath_click`（默认关闭，仅暴露合并后的 10 个默认工具） |
 | `WEB_ORIGIN` | 未设置 | 可选，经 `compose.yaml` 透传给 `web`：置于 HTTPS 认证反向代理后时填写精确公开 Origin（无末尾 `/`），代理需透传 `Host` 与 WebSocket 升级 |
 
 ### 升级步骤
@@ -113,8 +114,8 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 ## 进阶文档
 
-- [MCP 工具参考](docs/mcp-tools.md)：全部 12 个工具参数、校验规则与调用约定
-- [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、设备标识与完整超时/限额表
+- [MCP 工具参考](docs/mcp-tools.md)：默认 10 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、视觉快照、标注缩放与动作后观察
+- [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、快照校验失效机制与完整超时/限额表
 - [设备与存储示例](docs/examples.md)：单/多 Redroid、USB、TCP 接入与数据目录管理
 - [故障排查](docs/troubleshooting.md)：Binder、ADB 授权、接管冲突、投屏与文件传输常见问题
 
