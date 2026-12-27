@@ -1,0 +1,53 @@
+# 内部架构与超时
+
+## 整体架构
+
+```text
+Agent (MCP) ──HTTP :8000 (/mcp)──► ┌─────────────────────────────────────┐
+                                   │ core 容器                            │
+Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 API / 租约 / 文件)  │
+                              │    │   Core (SQLite 注册表 + Lane FIFO)  │
+                              │    │     └─► 独立子进程 Worker (每设备 1 个)│
+                              └────┼─► TCP :5037 (共享 adb server) ──────┼──► Android 设备
+                                   └─────────────────────────────────────┘
+```
+
+### Core（`backend/`）
+
+- **单共享 ADB 服务**：`start.sh` 启动 `adb -a -P 5037 nodaemon server`，供 Core 发现、Worker 执行与 Web 投屏共同复用，避免多 ADB 服务互相抢占设备。
+- **双监听端口**：`8000` 提供 MCP Streamable HTTP（映射到宿主机 `127.0.0.1`），`9000` 提供内部管理 HTTP API（仅 Compose 内网可达）。
+- **设备标识与持久化（`registry.py`、`adb.py`）**：
+  - `Core.monitor()` 每 2 秒轮询 `adb devices -l` 并读取 `getprop`。
+  - 真实物理设备若具备有效硬件序列号（`ro.boot.serialno` / `ro.serialno`），USB 与 TCP 通道会合并到同一个稳定 `device_id`，并在重新验证通过前保持离线保护，防止错误绑定。
+  - 模拟器与 Redroid（`ro.kernel.qemu=1` 或机型包含 `redroid`/`generic`/`ranchu`/`goldfish`/`emulator`）不合并硬件号，按规范化后的传输地址（如 `redroid:5555`）绑定。
+- **每设备 FIFO 与一次性 Worker（`execution.py`、`worker.py`）**：
+  - 每个逻辑设备对应一个 `Lane`，串行排队（FIFO）并独占一个隔离 Python 子进程（通过 `socketpair` 通信）。
+  - Worker 内封装 `SingleCallDevice`，关闭 `uiautomator2` 断线自动重试同一 RPC 的行为，避免点击或输入被重复执行。
+  - 任意超时、取消或非预期异常会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
+
+### Web（`web/`，可选）
+
+- **严格路由与同源校验（`server.mjs`、`core.mjs`）**：静态托管前端页面，仅放行白名单 `/api/*` 管理/文件路由，校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-DroidBox: 1` 请求头；不转发 `/takeover`、`/renew`、`/release` 等内部租约接口。
+- **独立投屏与租约接管（`session.mjs`、`screen.mjs`）**：
+  - WebSocket `/stream/{id}/view` 以 `control=false` 直连共享 ADB 推送 `scrcpy-server` v3.3.3（H.264、最高 1280px、30fps、4Mbps、无音频、无剪贴板同步），不申请租约且丢弃任何输入消息。
+  - WebSocket `/stream/{id}/control` 先向 Core 申请接管租约（清空并阻塞等待中的 MCP/文件任务），在 10 秒心跳与每次注入触控/按键前校验并续期；关闭弹窗或连接断开时主动释放，若释放请求失败则最晚在 30 秒 TTL 到期后自动失效。
+
+## 超时、退避与限额
+
+| 环节 | 数值 | 来源位置 |
+| --- | --- | --- |
+| 共享 ADB 启动等待 | 最多 `10s`（50 × 0.2s） | `backend/start.sh` |
+| 单次 `adb` CLI 子进程超时 | `4s` | `backend/droidbox/adb.py` |
+| 设备发现扫描周期 | `2s` | `backend/droidbox/core.py` |
+| TCP 目标断线重连退避 | `2s` 起步，指数退避至 `60s` | `backend/droidbox/core.py` |
+| 设备排队与旧 Worker 回收预算 | `5s`，队列上限 `32` | `backend/droidbox/execution.py` |
+| `screenshot` / `ui_tree` / `probe` 超时 | `10s` | `backend/droidbox/execution.py` |
+| `xpath_find` / `xpath_click` 超时 | `15s` | `backend/droidbox/execution.py` |
+| 其余 Worker 操作默认超时 | `30s`（`open_app` 前台等待 `10s`，单次 JSON-RPC 默认 `10s`） | `backend/droidbox/execution.py`, `worker.py` |
+| 空闲设备 RPC 探测周期 | `30s`（失败指数退避 `2s` → `64s`） | `backend/droidbox/execution.py` |
+| 人工接管租约 TTL | `30s` | `backend/droidbox/execution.py` |
+| 优雅停机超时 | `5s` | `backend/app.py` |
+| Web → Core API 代理超时 | 常规 `8s`，`/files` 为 `40s` | `web/core.mjs` |
+| 投屏首帧启动超时 | 服务端 `20s`，浏览器 `25s` | `web/session.mjs`, `web/src/screen.jsx` |
+| 投屏心跳与租约续期间隔 | `10s`（WS 单帧上限 `512 B`，输入队列 `32`，积压 `4 MiB` 断开） | `web/server.mjs`, `web/session.mjs` |
+| 文件收发与消息限额 | 单文件 `8 MiB`，JSON 请求体 `4096 B`，Worker 响应上限 `32 MiB` | `backend/droidbox/worker.py`, `http.py`, `execution.py`, `web/core.mjs` |

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronLeft, Circle, Hand, RefreshCw, Square } from "lucide-react";
+import { ChevronLeft, Circle, CircleAlert, Hand, RefreshCw, Square } from "lucide-react";
 import { ScrcpyVideoCodecId } from "@yume-chan/scrcpy";
 import { WebCodecsVideoDecoder, BitmapVideoFrameRenderer } from "@yume-chan/scrcpy-decoder-webcodecs";
 
@@ -97,17 +97,17 @@ export function Screen({ id, mode, close }) {
     if (action === "up") pointer.current = undefined;
   }
   return <>
-    {error ? <p role="alert">{error}<button onClick={() => retry(attempt + 1)}><RefreshCw/>重试</button></p>
-      : !ready && <p>正在连接设备…</p>}
+    {error ? <p role="alert"><CircleAlert/><span>{error}</span><button onClick={() => retry(attempt + 1)}><RefreshCw/>重试</button></p>
+      : !ready && <p className="muted">正在连接设备…</p>}
     <canvas hidden={!ready} ref={canvas} className={control ? "interactive" : ""}
       onPointerDown={e => touch(e, "down")} onPointerMove={e => touch(e, "move")}
       onPointerUp={e => touch(e, "up")} onPointerCancel={e => touch(e, "up")}
       onLostPointerCapture={e => touch(e, "up")}
       onContextMenu={e => e.preventDefault()}/>
     {control && <footer>
-      <button disabled={!ready} title="返回" onClick={() => send({ type: "key", key: "back" })}><ChevronLeft/></button>
-      <button disabled={!ready} title="主页" onClick={() => send({ type: "key", key: "home" })}><Circle/></button>
-      <button disabled={!ready} title="最近任务" onClick={() => send({ type: "key", key: "recent" })}><Square/></button>
+      <button disabled={!ready} title="返回" aria-label="返回" onClick={() => send({ type: "key", key: "back" })}><ChevronLeft/></button>
+      <button disabled={!ready} title="主页" aria-label="主页" onClick={() => send({ type: "key", key: "home" })}><Circle/></button>
+      <button disabled={!ready} title="最近任务" aria-label="最近任务" onClick={() => send({ type: "key", key: "recent" })}><Square/></button>
       <button className="primary" onClick={close}><Hand/>{error ? "关闭" : "释放控制"}</button>
     </footer>}
   </>;

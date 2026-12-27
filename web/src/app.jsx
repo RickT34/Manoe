@@ -11,11 +11,27 @@ const limit = 8 << 20;
 const errors = {
   404: "设备或地址已移除", 409: "设备忙或状态已变化，请刷新重试", 413: "文件超过 8 MiB",
   422: "请检查输入内容", 423: "设备已被接管，请先释放控制权", 429: "设备繁忙，请稍后重试",
-  503: "设备离线或 ADB 不可用", 504: "操作超时，请刷新确认结果",
+  502: "设备操作异常，结果未知，请刷新确认", 503: "设备离线或 ADB 不可用",
+  504: "操作超时，结果未知，请刷新确认",
+  "device busy": "设备正在执行操作，请稍后再试",
+  "target is not Web-managed": "该地址来自环境变量，无法在网页中移除",
+  "invalid name": "设备名称需为 1–80 个可打印字符",
   "invalid filename": "文件名无效，仅支持字母、数字、中文、空格和 _ . ( ) -",
   "file exists or too large": "文件已存在或超过 8 MiB", "expected host:port": "请输入有效的主机名和端口",
   "Download unavailable": "下载目录不可用", "file missing or too large": "文件不存在或超过 8 MiB",
+  "file too large": "文件超过 8 MiB",
 };
+const rpcLabels = { ok: "RPC 正常", unknown: "RPC 待探测", timeout: "RPC 超时", failed: "RPC 异常" };
+const adbLabels = {
+  offline: "ADB 离线", unauthorized: "等待设备授权",
+  recovery: "恢复模式", sideload: "Sideload", bootloader: "引导模式",
+};
+
+function formatSize(bytes) {
+  if (bytes < 1024) return bytes + " B";
+  if (bytes < 1 << 20) return (bytes / 1024).toFixed(1) + " KiB";
+  return (bytes / (1 << 20)).toFixed(2) + " MiB";
+}
 
 async function api(path, method = "GET", data) {
   const response = await fetch("/api" + path, {
@@ -33,7 +49,7 @@ function Dialog({ title, close, children }) {
   const ref = useRef();
   useEffect(() => { ref.current.showModal(); }, []);
   return <dialog ref={ref} onCancel={close} aria-label={title}>
-    <header><h2>{title}</h2><button title="关闭" onClick={close}><X/></button></header>
+    <header><h2>{title}</h2><button title="关闭" aria-label="关闭" onClick={close}><X/></button></header>
     {children}
   </dialog>;
 }
@@ -70,7 +86,7 @@ function Files({ device }) {
   return <>
     <div className="tools">
       <span>Download · 上限 8 MiB</span>
-      <button disabled={busy} onClick={() => run(refresh)} title="刷新文件"><RefreshCw/></button>
+      <button disabled={busy} onClick={() => run(refresh)} title="刷新文件" aria-label="刷新文件"><RefreshCw/></button>
       <input hidden type="file" ref={input} onChange={event => {
         const file = event.target.files[0];
         if (file) run(() => upload(file));
@@ -78,12 +94,12 @@ function Files({ device }) {
       }}/>
       <button disabled={busy} className="primary" onClick={() => input.current.click()}><Upload/>上传</button>
     </div>
-    {error && <p role="alert">{error}</p>}
-    {busy ? <p>正在处理…</p> : !files.length && !error && <p>下载目录中没有可用文件</p>}
+    {error && <p role="alert"><CircleAlert/>{error}</p>}
+    {busy ? <p className="muted">正在处理…</p> : !files.length && !error && <p className="muted">下载目录中没有可用文件</p>}
     {files.map(({ name, size }) => <div className="file" key={name}>
-      <File/><span>{name}</span><small>{size.toLocaleString()} B</small>
+      <File/><span>{name}</span><small title={size.toLocaleString() + " B"}>{formatSize(size)}</small>
       <button disabled={busy || size > limit} title={size > limit ? errors[413] : "下载 " + name}
-        onClick={() => run(() => download(name))}><Download/></button>
+        aria-label={"下载 " + name} onClick={() => run(() => download(name))}><Download/></button>
     </div>)}
   </>;
 }
@@ -101,15 +117,17 @@ function Device({ device: d, show, change, pending }) {
   const locked = d.takeover || pending;
   const edit = () => show({ title: "重命名", label: "设备名称", value: d.name,
     save: name => change(path, "PATCH", { name }) });
+  const state = status(d);
+  const sub = d.online ? (rpcLabels[d.rpc] || "RPC " + d.rpc) : (adbLabels[d.adb] || d.adb);
   return <article>
     <div className="identity">
       <Smartphone/>
-      <div><strong>{d.name}</strong><small>{d.aliases.join(" · ")}</small></div>
-      <button title="重命名" onClick={edit} disabled={pending}><Pencil/></button>
+      <div><strong>{d.name}</strong><small title={d.aliases.join(" · ")}>{d.aliases.join(" · ")}</small></div>
+      <button title="重命名" aria-label="重命名" onClick={edit} disabled={pending}><Pencil/></button>
     </div>
     <div className="status">
-      <b data-state={status(d)}>{status(d)}</b>
-      <small>{d.online ? "RPC " + d.rpc : d.adb === "unauthorized" ? "等待授权" : d.adb}</small>
+      <b data-state={state}>{state}</b>
+      <small>{sub}</small>
     </div>
     <div className="actions">
       <button disabled={!ready} onClick={() => show({ device: d, mode: "view" })}><Eye/>查看</button>
@@ -117,10 +135,10 @@ function Device({ device: d, show, change, pending }) {
       <button disabled={!ready || locked} onClick={() => show({ device: d, mode: "files" })}><FolderOpen/>文件</button>
     </div>
     <div className="options">
-      <button title="重新连接" disabled={locked || d.busy} onClick={() => change(path + "/reconnect", "POST")}><RotateCw/></button>
-      <button title={d.enabled ? "停用" : "启用"} aria-pressed={d.enabled} disabled={locked}
+      <button title="重新连接" aria-label="重新连接" disabled={locked || d.busy} onClick={() => change(path + "/reconnect", "POST")}><RotateCw/></button>
+      <button title={d.enabled ? "停用" : "启用"} aria-label={d.enabled ? "停用" : "启用"} aria-pressed={d.enabled} disabled={locked}
         onClick={() => change(path, "PATCH", { enabled: !d.enabled })}><Power/></button>
-      {d.removable.map(address => <button key={address} disabled={locked} title={"移除 " + address}
+      {d.removable.map(address => <button key={address} disabled={locked} title={"移除 " + address} aria-label={"移除 " + address}
         onClick={() => show({ title: "移除 TCP 地址", confirm: address,
           save: () => change("/tcp", "DELETE", { address }) })}><Trash2/></button>)}
     </div>
@@ -171,12 +189,14 @@ function App() {
   const rows = devices.filter(d => filter === "全部" || status(d) === filter);
   return <>
     <header className="brand"><Box/>DroidBox
-      <small>{loading ? "连接中" : problem ? "Core 连接失败" : "Core 已连接"}</small>
+      <small data-state={loading ? "loading" : problem ? "error" : "ok"}>
+        {loading ? "连接中" : problem ? "Core 连接失败" : "Core 已连接"}
+      </small>
     </header>
     <main>
       <div className="tools">
         <h1>设备管理</h1>
-        <button onClick={refresh} title="刷新设备"><RefreshCw/></button>
+        <button onClick={refresh} title="刷新设备" aria-label="刷新设备"><RefreshCw/></button>
         <button onClick={add} className="primary" disabled={pending}><Plus/>添加设备</button>
       </div>
       <nav>{["全部", "在线", "忙碌", "接管中", "离线", "停用"].map(name =>
@@ -184,9 +204,11 @@ function App() {
           {name} <small>{devices.filter(d => name === "全部" || status(d) === name).length}</small>
         </button>)}</nav>
       {(problem || (!dialog && error)) && <p role="alert"><CircleAlert/>{problem || error}</p>}
-      {!problem && (loading ? <p>正在加载设备…</p> : !rows.length ?
+      {!problem && (loading ? <p className="muted">正在加载设备…</p> : !rows.length ?
         <div className="empty"><SmartphoneNfc/>{devices.length ? "没有符合条件的设备" : "暂无设备"}</div> :
-        rows.map(device => <Device key={device.id} {...{ device, show, change, pending }}/>))}
+        <section className="list" aria-label="设备列表">
+          {rows.map(device => <Device key={device.id} {...{ device, show, change, pending }}/>)}
+        </section>)}
     </main>
     {dialog && <Dialog close={close} title={dialog.title || modes[dialog.mode] + " · " + dialog.device.name}>
       {dialog.mode === "files" ? <Files device={dialog.device}/> : dialog.mode ?
@@ -198,7 +220,7 @@ function App() {
           {dialog.confirm ? <p>确认移除 {dialog.confirm}？</p> : <label>{dialog.label}
             <input name="field" autoFocus required maxLength={dialog.value ? 80 : 259} defaultValue={dialog.value}/>
           </label>}
-          {error && <p role="alert">{error}</p>}
+          {error && <p role="alert"><CircleAlert/>{error}</p>}
           <footer><button type="button" onClick={close}>取消</button>
             <button disabled={pending} className={dialog.confirm ? "danger" : "primary"}>{dialog.confirm ? "移除" : "保存"}</button>
           </footer>
