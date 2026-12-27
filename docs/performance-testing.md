@@ -40,7 +40,7 @@ uv run --directory backend --locked python redroid_soak.py --run \
   --mcp-port 18001 --redroid-port 15555 --seconds 60 \
   --output "${TMPDIR:-/tmp}/droidbox-soak-short-$(date +%s).json"
 
-# 1 小时持续压测（--seconds 支持 20..86400，--rate 支持 1..2，默认 1.5 req/s）
+# 1 小时持续压测（--seconds 支持 20..86400，--rate 支持 1..2，默认 1.5 次业务读/秒，不含身份复核）
 uv run --directory backend --locked python redroid_soak.py --run \
   --device-id "${REDROID_ID:?Set REDROID_ID from device_list}" \
   --mcp-port 18001 --redroid-port 15555 --seconds 3600 --rate 1.5 \
@@ -50,15 +50,16 @@ uv run --directory backend --locked python redroid_soak.py --run \
 ### 安全守卫与只读约束
 
 - **仅只读调用**：3 个 MCP Streamable HTTP 会话混合调用 `device_list`、`device_info`、`app(action="current")`、`wait_for(condition="foreground", timeout=0)`、`ui_tree(compact=True)` 与 `screenshot(include_ui=false|true)`，并周期性穿插 3 并发突发与无效 ID 拒绝恢复校验（`invalid-redroid-soak-id` -> 立即复核有效 `device_info`）。
-- **Fail-Closed 身份校验**：启动前验证 `serverInfo.name == "DroidBox"`、单设备 `id`/`serial`/`aliases` 与可用状态，以及 `device_info.productName` 匹配 `redroid*`；每次突发前复核单设备状态，任一守卫失败立即中止（如 `not_singleton`、`identity_or_availability`、`not_redroid`、`wrong_server`、`bad_rejection`）。
-- **错误阈值与退出码**：单次调用超时 `10s`；`gate`/`info`/`invalid`/`recovery` 任一失败或累计非预期错误达到 `8` 次即终止（`call_failed`）；仅 `status == "ok"` 返回退出码 `0`，其余均返回 `1`。
+- **Fail-Closed 逐次身份与传输绑定**：启动前验证 `serverInfo.name == "DroidBox"`，并锁定首个正整数 `transport_id` 与精确 `redroid*` `productName`。**每次读操作（含每个并发突发子任务）前**都会先复核单设备 `id`/`serial`/`aliases`、可用状态与 `transport_id`；`device_info` 读直接核对 `productName`，其余操作在派发前还会额外执行一次 `product`（`device_info`）与第二次 `gate`（`device_list`）复核。任一身份/产品/传输变化或缺失立即中止（如 `not_singleton`、`identity_or_availability`、`invalid_transport`、`transport_changed`、`not_redroid`、`product_changed`、`wrong_server`、`bad_rejection`）；目标重连后需重新发起压测。
+- **非原子性与额外流量提示**：MCP 身份检查与业务读属于独立请求，最终检查后目标仍可能变更，因此必须保持 Core 与测试目标独占隔离；逐次身份校验也会产生高于 `--rate` 的额外 MCP 流量。
+- **错误阈值与退出码**：单次调用超时 `10s`；`gate`/`product`/`info`/`invalid`/`recovery` 任一失败或累计非预期错误达到 `8` 次即终止（`call_failed`）；仅 `status == "ok"` 返回退出码 `0`，其余均返回 `1`。
 
 ### 指标解读与报告脱敏
 
 生成的私有 JSON 报告仅包含汇总指标，**不包含**截图、UI 文本、设备 ID/序列号、应用包名或原始 SDK 报错：
 
 - 总体：`status`、`elapsed_s`、`requested_s`、`rate`、`sessions`（固定 `3`）、`successes`、`expected_rejections`、`unexpected_errors`、`errors`、`timeouts`、`bursts`、`samples`。
-- 延迟：`p50_ms` / `p95_ms` 与 `operations.<op>` 分项 `count`/`p50_ms`/`p95_ms`（统计成功读操作，排除预检、`gate` 与预期拒绝 `invalid`）。
+- 延迟：`p50_ms` / `p95_ms` 与 `operations.<op>` 分项 `count`/`p50_ms`/`p95_ms`（总体统计成功业务读操作，排除预检、`gate`/`product` 身份复核与预期拒绝 `invalid`）。
 - 进程资源（`process`，Linux 可选）：通过 `ss` 与 `/proc` 匹配监听该端口的 `python`/`uvicorn` 进程启动时间，记录 `rss_kib`、`fds`、`children` 的 `first`/`peak`/`last`；无法解析时为 `null`。
 
 ### 边界限制与取消保护
