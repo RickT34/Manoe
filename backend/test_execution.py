@@ -92,6 +92,28 @@ async def test_reap_and_never_replay(monkeypatch, reason, caplog):
     assert "private contents" not in caplog.text
 
 
+@pytest.mark.parametrize("claim", [False, True])
+async def test_queue_deadline_includes_reap(monkeypatch, claim):
+    monkeypatch.setattr(execution, "QUEUE_SECONDS", 0.05)
+    sim = Simulation()
+    sim.reap.clear()
+    lane = sim.lane("a")
+    running = asyncio.create_task(lane.call("slow", {}))
+    await asyncio.sleep(0)
+    waiting = asyncio.create_task(lane.takeover() if claim else lane.call("click", {}))
+    await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    with pytest.raises(Error, match="queue timeout"):
+        await asyncio.wait_for(waiting, 1)
+    assert not lane.active and not lane.claiming and not lane.leased
+    assert lane.reaping and not lane.reaping.done()
+    sim.reap.set()
+    await lane.call("next", {})
+    assert [op for _, op in sim.events] == ["start", "slow", "reaped", "start", "next"]
+
+
 async def test_exclusive_takeover_drains_and_invalidates():
     sim = Simulation()
     lane = sim.lane("a")

@@ -16,6 +16,15 @@ def address(value):
     return value.lower()
 
 
+def transport_key(serial):
+    if ":" in serial:
+        try:
+            return address(serial)
+        except Error:
+            pass
+    return serial
+
+
 def hardware_id(properties):
     props = dict(re.findall(r"^\[([^]]+)\]: \[([^\]]*)\]$", properties, re.M))
     model = " ".join(props.get(k, "") for k in (
@@ -58,8 +67,9 @@ class Adb:
         for line in (await self.run("devices", "-l")).splitlines()[1:]:
             fields = line.split()
             if len(fields) >= 2:
-                result[fields[0]] = (fields[1], next(
-                    (f for f in fields if f.startswith("transport_id:")), ""))
+                raw = fields[0]
+                transport = next((f for f in fields if f.startswith("transport_id:")), "")
+                result[transport_key(raw)] = (fields[1], transport, raw)
         return result
 
     async def identity(self, serial):
@@ -69,7 +79,8 @@ class Adb:
         await self.run("connect", address(target))
 
     async def disconnect(self, target):
-        await self.run("disconnect", address(target))
+        address(target)
+        await self.run("disconnect", target)
 
     async def reconnect(self, serial):
         await self.run("-s", serial, "reconnect")

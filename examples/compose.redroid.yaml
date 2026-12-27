@@ -4,7 +4,7 @@ services:
     environment:
       ADB_ADDRESSES: redroid:5555
   redroid:
-    image: redroid/redroid:12.0.0-latest
+    image: redroid/redroid:15.0.0-latest
     privileged: true
     restart: unless-stopped
     volumes:

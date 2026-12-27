@@ -116,28 +116,41 @@ class Lane:
             self.waiters[0].set_result(None)
 
     async def enter(self):
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + QUEUE_SECONDS
+        epoch = self.epoch
         if self.active or self.waiters:
             if len(self.waiters) >= MAX_WAITERS:
                 raise Error("queue full", 429)
-            future = asyncio.get_running_loop().create_future()
+            future = loop.create_future()
             self.waiters.append(future)
-            epoch = self.epoch
-            deadline = time.monotonic() + QUEUE_SECONDS
             try:
-                async with asyncio.timeout(QUEUE_SECONDS):
+                async with asyncio.timeout_at(deadline):
                     reason = await future
                 if reason or epoch != self.epoch:
                     raise Error(reason or "device changed")
-                if time.monotonic() >= deadline:
-                    raise TimeoutError
             except TimeoutError:
                 raise Error("queue timeout", 429) from None
             finally:
                 if future in self.waiters:
                     self.waiters.remove(future)
                 # A granted waiter can still be cancelled before it resumes.
-                asyncio.get_running_loop().call_soon(self.wake)
+                loop.call_soon(self.wake)
         self.active = True
+        try:
+            # Worker disposal uses the remainder of the same admission budget.
+            async with asyncio.timeout_at(deadline):
+                await self.reaped()
+            if loop.time() >= deadline:
+                raise TimeoutError
+            if epoch != self.epoch:
+                raise Error("device changed")
+        except TimeoutError:
+            self.leave()
+            raise Error("queue timeout", 429) from None
+        except BaseException:
+            self.leave()
+            raise
 
     def leave(self):
         self.active = False
@@ -147,13 +160,9 @@ class Lane:
         self.check()
         self.claiming = True
         self.invalidate("manual control")
-        epoch = self.epoch
         try:
             await self.enter()
             try:
-                await self.reaped()
-                if epoch != self.epoch:
-                    raise Error("device changed")
                 self.token = secrets.token_urlsafe(32)
                 self.lease_serial = self.serial
                 return self.extend()
@@ -183,14 +192,10 @@ class Lane:
     async def call(self, method, args):
         self.check()
         await self.enter()
-        epoch = self.epoch
         start = time.monotonic()
         status = "cancelled"
         try:
-            await self.reaped()
             self.check()
-            if epoch != self.epoch:
-                raise Error("device changed")
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
                 if not self.worker:
                     self.worker = self.factory(self.serial)

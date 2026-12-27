@@ -5,7 +5,7 @@ import httpx
 import pytest
 
 from droidbox import http, mcp
-from droidbox.adb import hardware_id
+from droidbox.adb import Adb, hardware_id
 from droidbox.core import Core
 from droidbox.execution import Error
 
@@ -80,6 +80,65 @@ async def test_alias_persistence_and_no_fallback(tmp_path):
         await core.resolve(offline["id"]).call("key", {})
     await core.remove("other:5555")
     assert core.resolve(None).id == usb.id
+    await core.close()
+
+
+async def test_reused_target_requires_hardware_after_restart(tmp_path):
+    adb = FakeAdb(**{"phone:5555": "first-device"})
+    path = tmp_path / "db"
+    core = Core(path, "phone:5555", adb, FakeWorker)
+    await scan(core)
+    old = core.resolve(None).id
+    core.edit(old, name="Original")
+    await core.close()
+    adb.ids["phone:5555"] = None
+    core = Core(path, "phone:5555", adb, FakeWorker)
+    await scan(core)
+    assert not core.listing()[0]["online"]
+    with pytest.raises(Error, match="offline"):
+        await core.resolve(old).call("click", {})
+    adb.ids["phone:5555"] = "different-device"
+    await scan(core)
+    assert core.resolve(None).id != old
+    with pytest.raises(Error, match="unknown"):
+        core.resolve(old)
+    assert core.listing()[0]["name"] != "Original"
+    await core.close()
+
+
+async def test_upgrade_duplicate_tcp_aliases(tmp_path):
+    path = tmp_path / "db"
+    core = Core(path)
+    core.add("phone:5555")
+    original = core.registry.identify("Phone:5555", "original")
+    await core.close()
+    core = Core(path, adb=FakeAdb(**{"phone:5555": None}), factory=FakeWorker)
+    await scan(core)
+    row, = core.listing()
+    assert row["id"] == original and row["removable"] == ["phone:5555"]
+    assert not row["online"]
+    await core.close()
+
+
+async def test_mixed_case_transport_preserves_adb_serial():
+    class Mixed(Adb):
+        async def run(self, *args):
+            if args == ("devices", "-l"):
+                return "List of devices attached\nMyPhone:5555 device transport_id:7\n"
+            if args == ("-s", "MyPhone:5555", "shell", "getprop"):
+                return "[ro.serialno]: [ZX17BG4D]"
+            assert args == ("disconnect", "MyPhone:5555")
+            return ""
+
+    core = Core(adb=Mixed(), factory=FakeWorker)
+    core.add("MYPHONE:5555")
+    await scan(core)
+    row, = core.listing()
+    assert row["serial"] == "MyPhone:5555" and row["aliases"] == ["myphone:5555"]
+    assert (await core.resolve(None).call("device_info", {}))["serial"] == "MyPhone:5555"
+    await core.remove("myPhone:5555")
+    await scan(core)
+    assert core.listing() == []
     await core.close()
 
 

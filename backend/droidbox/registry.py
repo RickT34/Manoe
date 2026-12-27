@@ -3,7 +3,7 @@
 import sqlite3
 from uuid import uuid4
 
-from .adb import address
+from .adb import address, transport_key
 from .execution import Error
 
 
@@ -22,8 +22,25 @@ class Registry:
             );
             UPDATE aliases SET source='removed' WHERE source='env';
         """)
+        self.normalize_aliases()
         for serial in configured.replace(",", " ").split():
             self.add(address(serial), "env")
+
+    def normalize_aliases(self):
+        # Earlier discovery stored ADB's spelling separately from configured TCP targets.
+        with self.db:
+            for raw in self.aliases():
+                key = transport_key(raw)
+                if key == raw:
+                    continue
+                self.db.execute("""
+                    INSERT INTO aliases(serial,device,source)
+                    SELECT ?,device,source FROM aliases WHERE serial=?
+                    ON CONFLICT(serial) DO UPDATE SET device=excluded.device
+                    WHERE (SELECT hardware FROM devices WHERE id=aliases.device) IS NULL
+                      AND (SELECT hardware FROM devices WHERE id=excluded.device) IS NOT NULL
+                """, (key, raw))
+                self.db.execute("DELETE FROM aliases WHERE serial=?", (raw,))
 
     def add(self, serial, source="web"):
         with self.db:
@@ -32,7 +49,8 @@ class Registry:
                 ON CONFLICT(serial) DO UPDATE SET source=excluded.source
                 WHERE aliases.source!='env'
             """, (serial, source))
-            return self.identify(serial, None)
+            existing = self.db.execute("SELECT device FROM aliases WHERE serial=?", (serial,)).fetchone()
+            return existing["device"] or self.identify(serial, None)
 
     def remove(self, serial):
         with self.db:
@@ -48,6 +66,9 @@ class Registry:
                 SELECT devices.* FROM aliases JOIN devices ON aliases.device=devices.id
                 WHERE serial=?
             """, (serial,)).fetchone()
+            # Keep the saved binding offline until getprop can verify the transport.
+            if old and old["hardware"] and not hardware:
+                return None
             known = self.db.execute("SELECT id FROM devices WHERE hardware=?", (hardware,)).fetchone()
             if known:
                 device_id = known["id"]

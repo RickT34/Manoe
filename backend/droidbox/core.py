@@ -2,7 +2,7 @@ import asyncio
 import logging
 import time
 
-from .adb import Adb, address
+from .adb import Adb, address, transport_key
 from .execution import Error, Lane, Worker
 from .registry import Registry
 
@@ -29,7 +29,7 @@ class Core:
             if device_id not in self.lanes:
                 self.lanes[device_id] = Lane(device_id, self.factory)
             lane = self.lanes[device_id]
-            live = [s for s in row["aliases"] if s in self.online]
+            live = [self.online[s][2] for s in row["aliases"] if s in self.online]
             serial = lane.serial if lane.serial in live else next(iter(live), None)
             lane.bind(serial, row["enabled"])
             row["serial"] = serial
@@ -77,15 +77,16 @@ class Core:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)
         if self.registry.aliases().get(serial) == "removed":
-            await self.adb.disconnect(serial)
+            await self.adb.disconnect(self.states[serial][2] if serial in self.states else serial)
 
     async def reconnect(self, device_id):
         lane = self.resolve(device_id)
         if lane.claiming or lane.leased or lane.active:
             raise Error("device busy")
         serial = lane.serial or self.devices[device_id]["aliases"][0]
-        self.online.pop(serial, None)
-        self.retry.pop(serial, None)
+        key = transport_key(serial)
+        self.online.pop(key, None)
+        self.retry.pop(key, None)
         lane.bind(None, lane.enabled)
         self.refresh()
         if ":" in serial:
@@ -107,17 +108,20 @@ class Core:
         task.add_done_callback(lambda _: self.jobs.pop(key, None))
 
     async def identify(self, serial, state):
-        hardware = await self.adb.identity(serial)
+        hardware = await self.adb.identity(state[2])
         if (self.states.get(serial) == state and
                 self.registry.aliases().get(serial) != "removed"):
-            self.registry.identify(serial, hardware)
+            if self.registry.identify(serial, hardware) is None:
+                return
             self.online[serial] = state
             self.retry.pop(serial, None)
             self.refresh()
 
     async def scan(self):
         try:
-            self.states = await self.adb.devices()
+            devices = await self.adb.devices()
+            self.states = {transport_key(s): (state[0], state[1], state[2] if len(state) > 2 else s)
+                           for s, state in devices.items()}
         except OSError:
             self.states = {}
             log.warning("operation=discovery status=failed")

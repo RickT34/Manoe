@@ -37,15 +37,39 @@ def test_actions():
     d.screenshot.return_value = Image.new("RGB", (2, 1))
     assert execute(d, "probe", {}) == {"width": 720, "height": 1280}
     assert base64.b64decode(execute(d, "screenshot", {})).startswith(b"\x89PNG")
-    node = Mock(attrib={"text": "Settings"})
+    node = Mock(attrib={"text": "Settings"}, bounds=(10, 20, 40, 60))
+    d.jsonrpc.click.return_value = True
+    d.app_wait.return_value = 123
     d.xpath.return_value.all.return_value = [node]
     assert execute(d, "xpath_find", {"xpath": "//*"}) == [node.attrib]
     execute(d, "xpath_click", {"xpath": "//*"})
-    node.click.assert_called_once()
+    d.jsonrpc.click.assert_called_once_with(25, 40)
     execute(d, "open_app", {"package": "com.android.settings"})
     d.app_start.assert_called_once_with("com.android.settings")
+    d.app_wait.assert_called_once_with("com.android.settings", timeout=10, front=True)
     with pytest.raises(Rejected):
         execute(d, "shell", {})
+
+
+@pytest.mark.parametrize("method,args", [
+    ("click", {"x": 4, "y": 5}),
+    ("xpath_click", {"xpath": "//*"}),
+    ("swipe", {"fx": 1, "fy": 2, "tx": 3, "ty": 4, "duration": 0.5}),
+    ("open_app", {"package": "com.example"}),
+])
+def test_rejected_action_never_replayed(method, args):
+    d = Mock()
+    d.xpath.return_value.all.return_value = [Mock(bounds=(0, 0, 8, 10))]
+    d.jsonrpc.click.return_value = d.jsonrpc.swipe.return_value = False
+    d.app_wait.return_value = 0
+    with pytest.raises(Rejected):
+        execute(d, method, args)
+    if method == "open_app":
+        d.app_start.assert_called_once_with("com.example")
+    elif method == "swipe":
+        d.jsonrpc.swipe.assert_called_once_with(1, 2, 3, 4, 100)
+    else:
+        d.jsonrpc.click.assert_called_once_with(4, 5)
 
 
 def test_files_confined():

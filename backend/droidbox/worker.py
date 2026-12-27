@@ -81,13 +81,20 @@ def execute(device, method, args):
         matches = device.xpath(args["xpath"]).all()
         if method == "xpath_find":
             return [m.attrib for m in matches[:100]]
-        if not matches or matches[0].bounds == (0, 0, 0, 0):
+        if not matches:
             raise Rejected("no clickable match")
-        matches[0].click()
+        left, top, right, bottom = matches[0].bounds
+        if right <= left or bottom <= top:
+            raise Rejected("no clickable match")
+        if device.jsonrpc.click((left + right) // 2, (top + bottom) // 2) is not True:
+            raise Rejected("click rejected")
     elif method == "click":
-        device.click(**args)
+        if device.jsonrpc.click(args["x"], args["y"]) is not True:
+            raise Rejected("click rejected")
     elif method == "swipe":
-        device.swipe(**args)
+        steps = max(2, int(args["duration"] * 200))
+        if device.jsonrpc.swipe(args["fx"], args["fy"], args["tx"], args["ty"], steps) is not True:
+            raise Rejected("swipe rejected")
     elif method == "input_text":
         # Avoid Device.send_keys' automatic second attempt via the IME.
         if args["clear"]:
@@ -99,6 +106,8 @@ def execute(device, method, args):
             raise Rejected("key rejected")
     elif method == "open_app":
         device.app_start(args["package"])
+        if not device.app_wait(args["package"], timeout=10, front=True):
+            raise Rejected("launch not confirmed")
     else:
         raise Rejected("unknown operation")
     return {"ok": True}
