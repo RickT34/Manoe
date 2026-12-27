@@ -1,5 +1,7 @@
 package io.droidbox.ime
 
+import android.text.InputType
+import android.view.inputmethod.EditorInfo
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.util.Base64
@@ -12,6 +14,25 @@ private val idPattern = Regex("[0-9a-f]{32}")
 private val payloadPattern = Regex("[A-Za-z0-9_-]+")
 
 internal fun authorized(uid: Int, dump: Boolean) = dump && (uid == 0 || uid == 2000)
+
+internal fun isMultiline(type: Int) = type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_TEXT &&
+    type and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0
+
+internal fun advertisedAction(options: Int, actionId: Int): String? {
+    if (actionId != 0) return null
+    val action = options and EditorInfo.IME_MASK_ACTION
+    // An explicit Search does not replace the editor's Enter key.
+    if (action == EditorInfo.IME_ACTION_SEARCH) return "search"
+    if (options and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0) return null
+    return when (action) {
+        EditorInfo.IME_ACTION_DONE -> "done"
+        EditorInfo.IME_ACTION_GO -> "go"
+        EditorInfo.IME_ACTION_NEXT -> "next"
+        EditorInfo.IME_ACTION_SEND -> "send"
+        EditorInfo.IME_ACTION_NONE -> "enter"
+        else -> null
+    }
+}
 
 private fun decode(encoded: String): String? {
     if (encoded.length > (MAX_BYTES * 4 + 2) / 3 || !payloadPattern.matches(encoded)) return null

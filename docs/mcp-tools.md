@@ -97,6 +97,7 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 - **输入模式（`method`）**：`"auto"`（目标在 `DROIDBOX_IME_TARGETS` 中走 IME，否则走剪贴板）、`"ime"`（未启用返回 `ime_disabled`）、`"clipboard"`（强制剪贴板）。
 - **显式编辑器动作（`editor_action`）**：默认 `"none"`；可选 `"search"` / `"done"` / `"next"` / `"go"` / `"send"` / `"enter"`。
   - **严格前置条件**：必须使用已启用的 IME（不可为 `clipboard`）且 `text` 非空，否则直接拒绝 `editor_action_requires_ime_and_text`。
+  - 编辑器声明 `IME_ACTION_SEARCH` 且未设置自定义 `actionId` 时，即使带有 `IME_FLAG_NO_ENTER_ACTION`，也允许显式 `search`。多行框的 `enter` 仍只追加换行，此例外不适用于 `send`。
   - IME 仅在**文本写入并回读验证与预期一致**且目标编辑器显式声明匹配该 `imeOptions` 动作时才触发（多行输入框的 `"enter"` 追加换行并返回 `status: "verified"`；其余动作返回 `status: "action_accepted"` 与 `editor_action`）。密码框、不可读输入框或编辑器未声明对应动作时拒绝返回 `unsupported`，不会静默改发回车键。
 - **IME v0.2.0（`versionCode=2`）升级注意**：已将 `io.droidbox.ime` 升级至 `0.2.0`（`versionCode=2`），Core 强制校验 `versionCode:2` 与本次构建 APK 的 SHA-256；已安装旧版 `versionCode:1` 的设备需先卸载旧包或重置一次性 Redroid 数据目录。测试签名仅限测试环境。
 - **剪贴板限制**：校验焦点编辑器、选区（`mCursorSelStart`/`mCursorSelEnd`）与剪贴板一致性，粘贴后比对完整预期文本；Core 在内存保留旧剪贴板并在内容仍匹配本次写入时尝试恢复，恢复失败置 `restore_pending`。

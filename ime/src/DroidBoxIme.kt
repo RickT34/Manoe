@@ -57,25 +57,15 @@ class DroidBoxIme : InputMethodService() {
             type and InputType.TYPE_MASK_CLASS == InputType.TYPE_CLASS_NUMBER &&
                 variation == InputType.TYPE_NUMBER_VARIATION_PASSWORD
         }
-        override val multiline = textClass && type and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or
-            InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0
-        private val actionCode = info.imeOptions and EditorInfo.IME_MASK_ACTION
-        override val advertised = when {
-            info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0 || info.actionId != 0 -> null
-            else -> when (actionCode) {
-                EditorInfo.IME_ACTION_SEARCH -> "search"
-                EditorInfo.IME_ACTION_DONE -> "done"
-                EditorInfo.IME_ACTION_GO -> "go"
-                EditorInfo.IME_ACTION_NEXT -> "next"
-                EditorInfo.IME_ACTION_SEND -> "send"
-                EditorInfo.IME_ACTION_NONE -> "enter"
-                else -> null
-            }
-        }
+        override val multiline = isMultiline(type)
+        private val options = info.imeOptions
+        private val actionId = info.actionId
+        private val actionCode = options and EditorInfo.IME_MASK_ACTION
+        override val advertised = advertisedAction(options, actionId)
 
         override fun current() = currentInputStarted && currentInputConnection === ic &&
             currentInputEditorInfo === info && info.packageName == app && info.fieldId == field &&
-            info.inputType == type
+            info.inputType == type && info.imeOptions == options && info.actionId == actionId
 
         override fun read(): Field? {
             if (password) return null

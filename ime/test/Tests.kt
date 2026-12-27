@@ -85,7 +85,17 @@ fun main() {
     check(run(command("enter")) == "verified" && editor.text == "\n" && editor.actions == 2)
     fun submit(name: String) = Command.parse("insert", args(++seq) +
         mapOf("payload" to encoded("test"), "editor_action" to name))!!
+    editor.multiline = isMultiline(0x20001)
+    editor.advertised = advertisedAction(0x40000003, 0)
+    check(editor.multiline && editor.advertised == "search")
+    check(advertisedAction(0x40000003, 42) == null)
+    check(advertisedAction(0x40000004, 0) == null)
+    val search = submit("search")
+    check(run(search) == "action_accepted" && editor.actions == 3)
+    check(run(search) == "duplicate" && editor.actions == 3)
+    check(run(submit("send")) == "unsupported" && editor.actions == 3)
     check(run(submit("enter")) == "verified" && editor.text.endsWith("test\n"))
+    check(editor.actions == 3)
     editor.multiline = false
     for (name in listOf("send", "next", "go", "done", "search", "enter")) {
         editor.advertised = null
