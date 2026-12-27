@@ -24,12 +24,12 @@ class Error(Exception):
 
 
 class Worker:
-    def __init__(self, serial):
+    def __init__(self, transport_id):
         self.sock, child = socket.socketpair()
         self.sock.setblocking(False)
         with child:
             self.process = subprocess.Popen(
-                [sys.executable, "-m", "droidbox.worker", serial, str(child.fileno())],
+                [sys.executable, "-m", "droidbox.worker", transport_id, str(child.fileno())],
                 pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             )
@@ -64,10 +64,11 @@ class Lane:
         self.waiters = deque()
         self.epoch = 0
         self.serial = None
+        self.transport_id = None
         self.enabled = True
         self.claiming = False
         self.token = None
-        self.lease_serial = None
+        self.lease_epoch = None
         self.expires = 0
         self.heartbeat = None
         self.rpc = "unknown"
@@ -81,7 +82,7 @@ class Lane:
     def check(self):
         if not self.enabled:
             raise Error("device disabled")
-        if not self.serial:
+        if not self.serial or not self.transport_id:
             raise Error("device offline", 503)
         if self.claiming or self.leased:
             raise Error("manual control", 423)
@@ -93,10 +94,11 @@ class Lane:
                 waiter.set_result(reason)
         self.waiters.clear()
 
-    def bind(self, serial, enabled, force=False):
-        if force or (serial, enabled) != (self.serial, self.enabled):
+    def bind(self, serial, enabled, transport_id=None, force=False):
+        if force or (serial, enabled, transport_id) != (self.serial, self.enabled, self.transport_id):
             self.invalidate("device changed")
             self.serial, self.enabled = serial, enabled
+            self.transport_id = transport_id
             self.rpc, self.heartbeat = "unknown", None
             self.failures = self.next_probe = 0
             self.recycle()
@@ -164,7 +166,7 @@ class Lane:
             await self.enter()
             try:
                 self.token = secrets.token_urlsafe(32)
-                self.lease_serial = self.serial
+                self.lease_epoch = self.epoch
                 return self.extend()
             finally:
                 self.leave()
@@ -173,7 +175,8 @@ class Lane:
 
     def extend(self):
         self.expires = time.monotonic() + LEASE_SECONDS
-        return {"token": self.token, "ttl": LEASE_SECONDS, "serial": self.serial}
+        return {"token": self.token, "ttl": LEASE_SECONDS, "serial": self.serial,
+                "transport_id": self.transport_id}
 
     def lease(self, token, release=False):
         if not self.leased or not secrets.compare_digest(self.token, token):
@@ -181,7 +184,7 @@ class Lane:
         if release:
             self.token = None
             return {"ok": True}
-        if not self.enabled or self.lease_serial != self.serial:
+        if not self.enabled or self.lease_epoch != self.epoch:
             raise Error("lease transport unavailable")
         return self.extend()
 
@@ -198,7 +201,7 @@ class Lane:
             self.check()
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
                 if not self.worker:
-                    self.worker = self.factory(self.serial)
+                    self.worker = self.factory(self.transport_id)
                 result = await self.worker.call(method, args)
             if self.worker is None:
                 raise Error("device changed")

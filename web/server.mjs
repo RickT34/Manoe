@@ -9,7 +9,7 @@ import { serverBytes } from "./artifact.mjs";
 
 function trusted(req, websocket = false) {
   const { host, origin, "sec-fetch-site": site } = req.headers;
-  const expected = process.env.WEB_ORIGIN ?? "http://" + host;
+  const expected = process.env.WEB_ORIGIN || "http://" + host;
   if (process.env.WEB_ORIGIN) {
     if (new URL(expected).host !== host) return false;
   } else if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(host)) return false;
@@ -63,9 +63,9 @@ export async function start() {
   } catch {
     console.warn("scrcpy-server 3.3.3 missing or invalid. Run npm run build before streaming.");
   }
-  const { server, sockets } = dashboard(coreClient(), (serial, control, signal) => {
+  const { server, sockets } = dashboard(coreClient(), (binding, control, signal) => {
     if (!jar) throw new Error("missing-server");
-    return openScreen(serial, control, signal, jar);
+    return openScreen(binding, control, signal, jar);
   });
   server.listen(8080, process.env.HOST ?? "127.0.0.1");
   function shutdown() {

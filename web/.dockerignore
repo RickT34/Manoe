@@ -1,6 +1,5 @@
 node_modules
 output
 dist
-scrcpy-server
 *.log
 .env*

@@ -15,7 +15,8 @@ function parseInput(bytes) {
 export async function streamSession(ws, id, control, core, open) {
   const abort = new AbortController();
   const { signal } = abort;
-  let lease, deadline, expiry, serial, screen, renewal, pressed = false;
+  let lease, deadline, expiry, binding, screen, renewal, pressed = false;
+  const matches = next => next.serial === binding.serial && next.transport_id === binding.transport_id;
   let alive = true;
   const active = () => !signal.aborted && ws.readyState === WebSocket.OPEN;
   const valid = () => active() && lease && performance.now() < deadline;
@@ -26,7 +27,7 @@ export async function streamSession(ws, id, control, core, open) {
     ws.ping();
     try {
       if (lease) await renew();
-      else if (serial && await core.resolve(id) !== serial) stop("offline");
+      else if (binding && !matches(await core.resolve(id))) stop("offline");
     } catch {
       stop(control ? "lease" : "offline");
     }
@@ -47,7 +48,7 @@ export async function streamSession(ws, id, control, core, open) {
   }
 
   function extend(next, start) {
-    if (next.serial !== serial || !next.token || next.token !== lease.token ||
+    if (!matches(next) || !next.token || next.token !== lease.token ||
         !Number.isFinite(next.ttl) || next.ttl <= 0) throw new Error("Lease changed");
     deadline = start + next.ttl * 1000;
     if (!valid()) throw new Error("Expired");
@@ -117,7 +118,7 @@ export async function streamSession(ws, id, control, core, open) {
 
   let failure = "offline";
   try {
-    serial = await core.resolve(id);
+    binding = await core.resolve(id);
     if (!active()) return;
     if (control) {
       failure = "busy";
@@ -127,10 +128,10 @@ export async function streamSession(ws, id, control, core, open) {
       extend(lease, start);
     }
     failure = "stream";
-    screen = await open(serial, control, signal);
+    screen = await open(binding, control, signal);
     if (!active()) return;
     if (control) await renew();
-    else if (await core.resolve(id) !== serial) return stop("offline");
+    else if (!matches(await core.resolve(id))) return stop("offline");
     if (!active()) return;
     await screen.video.stream.pipeTo(new WritableStream({
       write(packet) {

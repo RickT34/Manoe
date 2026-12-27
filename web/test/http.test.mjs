@@ -59,10 +59,10 @@ test("file bytes and Unicode filenames survive both directions", async t => {
 test("WebSocket checks origin and route, startup failure releases lease", async t => {
   const calls = [];
   const origin = await serve(t, {
-    resolve: async () => "server",
+    resolve: async () => ({ serial: "server", transport_id: "8" }),
     lease: async (_, action) => {
       calls.push(action);
-      return { token: "secret", ttl: 30, serial: "server" };
+      return { token: "secret", ttl: 30, serial: "server", transport_id: "8" };
     },
   });
   const url = origin.replace("http:", "ws:") + "/stream/" + id + "/control";

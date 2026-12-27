@@ -68,12 +68,15 @@ class Adb:
             fields = line.split()
             if len(fields) >= 2:
                 raw = fields[0]
-                transport = next((f for f in fields if f.startswith("transport_id:")), "")
+                transport = next((f.split(":", 1)[1] for f in fields[2:]
+                                  if f.startswith("transport_id:")), "")
+                if not re.fullmatch(r"[1-9][0-9]{0,19}", transport) or int(transport) >= 2**64:
+                    transport = None
                 result[transport_key(raw)] = (fields[1], transport, raw)
         return result
 
-    async def identity(self, serial):
-        return hardware_id(await self.run("-s", serial, "shell", "getprop"))
+    async def identity(self, transport_id):
+        return hardware_id(await self.run("-t", transport_id, "shell", "getprop"))
 
     async def connect(self, target):
         await self.run("connect", address(target))
@@ -82,5 +85,5 @@ class Adb:
         address(target)
         await self.run("disconnect", target)
 
-    async def reconnect(self, serial):
-        await self.run("-s", serial, "reconnect")
+    async def reconnect(self, transport_id):
+        await self.run("-t", transport_id, "reconnect")

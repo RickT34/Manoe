@@ -20,8 +20,10 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
     async resolve(id) {
       const devices = await json("/devices", "GET");
       const device = devices.find(row => row.id === id);
-      if (!device?.enabled || !device.online || !device.serial) throw new Error("Unavailable");
-      return device.serial;
+      if (!device?.enabled || !device.online || !device.serial || !device.transport_id) {
+        throw new Error("Unavailable");
+      }
+      return { serial: device.serial, transport_id: device.transport_id };
     },
     lease: (id, action, token) => json("/devices/" + id + "/" + action, "POST", { token }),
   };

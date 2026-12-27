@@ -45,20 +45,28 @@ def files(sync, method, args):
     return base64.b64encode(content).decode()
 
 
-def connect(serial):
+def connect(transport_id):
     import adbutils
     import uiautomator2 as u2
     from uiautomator2.core import _jsonrpc_call
 
     class SingleCallDevice(u2.Device):
+        def _reconnect_device(self, force=False):
+            # The SDK reconnects by serial, which can now belong to another device.
+            raise ConnectionError("transport lost")
+
         # The SDK's default reconnect retries the same RPC, including taps.
         def jsonrpc_call(self, method, params=None, timeout=10):
             return _jsonrpc_call(self.adb_device, self._device_server_port,
                                  method, params, timeout, False)
 
-    if not serial:
-        raise ValueError
-    return SingleCallDevice(adbutils.adb.device(serial=serial))
+    class PinnedDevice(adbutils.AdbDevice):
+        def adb_output(self, *args, **kwargs):
+            raise ConnectionError("unbound adb subprocess disabled")
+
+    if not re.fullmatch(r"[1-9][0-9]{0,19}", transport_id) or int(transport_id) >= 2**64:
+        raise ValueError("invalid transport")
+    return SingleCallDevice(PinnedDevice(adbutils.adb, transport_id=int(transport_id)))
 
 
 def execute(device, method, args):

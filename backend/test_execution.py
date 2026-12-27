@@ -17,7 +17,7 @@ class Simulation:
 
     def lane(self, serial):
         lane = Lane(serial, self.worker)
-        lane.bind(serial, True)
+        lane.bind(serial, True, serial)
         return lane
 
     def worker(self, serial):
@@ -166,7 +166,7 @@ serve(socket.socket(fileno=int(sys.argv[1])), Device())
 
     monkeypatch.setattr(subprocess, "Popen", simulated)
     lane = Lane("mock", Worker)
-    lane.bind("mock", True)
+    lane.bind("mock", True, "mock")
     try:
         first = await lane.call("device_info", {})
         assert await lane.call("device_info", {}) == first

@@ -11,11 +11,10 @@ from PIL import Image
 from droidbox.worker import DOWNLOAD, FILE_LIMIT, Rejected, connect, execute, files
 
 
-def test_explicit_serial_single_rpc(monkeypatch):
+def test_pinned_transport_single_rpc(monkeypatch):
     # Do not initialize any Android services or request a real ADB connection.
-    adb_device = Mock()
-    lookup = Mock(return_value=adb_device)
-    monkeypatch.setattr(adbutils.adb, "device", lookup)
+    client = Mock()
+    monkeypatch.setattr(adbutils, "adb", client)
 
     def init(self, dev):
         self._dev = dev
@@ -24,8 +23,17 @@ def test_explicit_serial_single_rpc(monkeypatch):
     monkeypatch.setattr(u2.Device, "__init__", init)
     rpc = Mock(side_effect=u2.core.HTTPError("lost response"))
     monkeypatch.setattr(u2.core, "_jsonrpc_call", rpc)
-    device = connect("unit:5555")
-    lookup.assert_called_once_with(serial="unit:5555")
+    device = connect("987")
+    adb_device = device.adb_device
+    adb_device.open_transport()
+    client.make_connection.return_value.send_command.assert_called_once_with("host:transport-id:987")
+    assert adb_device.sync._device is adb_device
+    with pytest.raises(ConnectionError):
+        device._reconnect_device(force=True)
+    with pytest.raises(ConnectionError):
+        adb_device.adb_output("shell")
+    with pytest.raises(ValueError):
+        connect("0")
     with pytest.raises(u2.core.HTTPError):
         device.jsonrpc_call("click", [1, 2])
     rpc.assert_called_once_with(adb_device, 9008, "click", [1, 2], 10, False)

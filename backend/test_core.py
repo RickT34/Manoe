@@ -13,10 +13,13 @@ from droidbox.execution import Error
 class FakeAdb:
     def __init__(self, **ids):
         self.ids = ids
+        self.transports = {}
         self.actions = []
 
     async def devices(self):
-        return {serial: ("device", serial) for serial in self.ids}
+        for serial in self.ids:
+            self.transports.setdefault(serial, str(len(self.transports) + 1))
+        return {s: ("device", self.transports[s], s) for s in self.ids}
 
     async def connect(self, serial):
         self.actions.append(("connect", serial))
@@ -27,20 +30,20 @@ class FakeAdb:
     async def reconnect(self, serial):
         self.actions.append(("reconnect", serial))
 
-    async def identity(self, serial):
-        return self.ids[serial]
+    async def identity(self, transport_id):
+        return next(self.ids[s] for s in self.ids if self.transports[s] == transport_id)
 
 
 class FakeWorker:
-    def __init__(self, serial):
-        self.serial = serial
+    def __init__(self, transport_id):
+        self.transport_id = transport_id
         self.calls = []
 
     async def call(self, method, args):
         self.calls.append(method)
         if method == "screenshot":
             return base64.b64encode(b"image").decode()
-        return {"serial": self.serial}
+        return {"transport_id": self.transport_id}
 
     async def close(self):
         pass
@@ -125,7 +128,7 @@ async def test_mixed_case_transport_preserves_adb_serial():
         async def run(self, *args):
             if args == ("devices", "-l"):
                 return "List of devices attached\nMyPhone:5555 device transport_id:7\n"
-            if args == ("-s", "MyPhone:5555", "shell", "getprop"):
+            if args == ("-t", "7", "shell", "getprop"):
                 return "[ro.serialno]: [ZX17BG4D]"
             assert args == ("disconnect", "MyPhone:5555")
             return ""
@@ -135,10 +138,57 @@ async def test_mixed_case_transport_preserves_adb_serial():
     await scan(core)
     row, = core.listing()
     assert row["serial"] == "MyPhone:5555" and row["aliases"] == ["myphone:5555"]
-    assert (await core.resolve(None).call("device_info", {}))["serial"] == "MyPhone:5555"
+    assert (await core.resolve(None).call("device_info", {}))["transport_id"] == "7"
     await core.remove("myPhone:5555")
     await scan(core)
     assert core.listing() == []
+    await core.close()
+
+
+async def test_address_reused_before_scan():
+    serial = "phone:5555"
+    adb = FakeAdb(**{serial: None})
+    attempts = []
+
+    class Pinned(FakeWorker):
+        async def call(self, method, args):
+            attempts.append((self.transport_id, method))
+            if self.transport_id != adb.transports[serial]:
+                raise ConnectionError
+            return await super().call(method, args)
+
+    core = Core(adb=adb, factory=Pinned)
+    await scan(core)
+    lane = core.resolve(None)
+    await lane.call("window_size", {})
+    adb.transports[serial] = "2"
+    for method in ("click", "upload"):
+        with pytest.raises(Error, match="worker failed"):
+            await lane.call(method, {})
+    assert attempts == [("1", "window_size"), ("1", "click"), ("1", "upload")]
+    lease = await lane.takeover()
+    assert lease["transport_id"] == "1"
+    await scan(core)
+    assert lane.transport_id == "2"
+    with pytest.raises(Error, match="transport"):
+        lane.lease(lease["token"])
+    lane.lease(lease["token"], release=True)
+    await lane.call("window_size", {})
+    assert attempts[-1] == ("2", "window_size")
+    await core.close()
+
+
+@pytest.mark.parametrize("field", ["", "transport_id:0", "transport_id:bad"])
+async def test_no_transport_no_dispatch(field):
+    class Missing(Adb):
+        async def run(self, *args):
+            assert args == ("devices", "-l")
+            return f"List of devices attached\nusb device {field}\n"
+
+    core = Core(adb=Missing(), factory=FakeWorker)
+    await scan(core)
+    with pytest.raises(Error, match="offline"):
+        await core.resolve(None).takeover()
     await core.close()
 
 
@@ -236,7 +286,7 @@ async def test_rpc_failure_recovers_only_affected_device():
         broken = True
 
         async def call(self, method, args):
-            if self.serial == "bad" and self.broken:
+            if self.transport_id == "1" and self.broken:
                 raise ConnectionError
             return await super().call(method, args)
 

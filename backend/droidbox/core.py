@@ -29,10 +29,11 @@ class Core:
             if device_id not in self.lanes:
                 self.lanes[device_id] = Lane(device_id, self.factory)
             lane = self.lanes[device_id]
-            live = [self.online[s][2] for s in row["aliases"] if s in self.online]
+            live = {self.online[s][2]: self.online[s][1] for s in row["aliases"] if s in self.online}
             serial = lane.serial if lane.serial in live else next(iter(live), None)
-            lane.bind(serial, row["enabled"])
+            lane.bind(serial, row["enabled"], live.get(serial))
             row["serial"] = serial
+            row["transport_id"] = lane.transport_id
             row["adb"] = "device" if serial else next(
                 (self.states[s][0] for s in row["aliases"] if s in self.states), "offline")
             row["online"] = bool(serial)
@@ -85,14 +86,17 @@ class Core:
             raise Error("device busy")
         serial = lane.serial or self.devices[device_id]["aliases"][0]
         key = transport_key(serial)
+        transport_id = lane.transport_id
         self.online.pop(key, None)
         self.retry.pop(key, None)
         lane.bind(None, lane.enabled)
         self.refresh()
         if ":" in serial:
             await self.adb.connect(serial)
+        elif transport_id:
+            await self.adb.reconnect(transport_id)
         else:
-            await self.adb.reconnect(serial)
+            raise Error("no verified transport", 503)
 
     def schedule(self, key, operation, *args):
         if key in self.jobs:
@@ -108,7 +112,7 @@ class Core:
         task.add_done_callback(lambda _: self.jobs.pop(key, None))
 
     async def identify(self, serial, state):
-        hardware = await self.adb.identity(state[2])
+        hardware = await self.adb.identity(state[1])
         if (self.states.get(serial) == state and
                 self.registry.aliases().get(serial) != "removed"):
             if self.registry.identify(serial, hardware) is None:
@@ -119,9 +123,7 @@ class Core:
 
     async def scan(self):
         try:
-            devices = await self.adb.devices()
-            self.states = {transport_key(s): (state[0], state[1], state[2] if len(state) > 2 else s)
-                           for s, state in devices.items()}
+            self.states = await self.adb.devices()
         except OSError:
             self.states = {}
             log.warning("operation=discovery status=failed")
@@ -137,7 +139,7 @@ class Core:
                 # Count even an unidentified transport when choosing the default.
                 self.registry.identify(serial, None)
                 self.refresh()
-            if state[0] == "device":
+            if state[0] == "device" and state[1]:
                 if serial not in self.online:
                     self.schedule(("identity", serial), self.identify, serial, state)
         now = time.monotonic()

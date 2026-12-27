@@ -22,5 +22,6 @@ services:
     environment:
       CORE_API_URL: http://core:9000
       ADB_SERVER_SOCKET: tcp:core:5037
+      WEB_ORIGIN: "${WEB_ORIGIN:-}"
     ports:
       - "127.0.0.1:${WEB_PORT:-8080}:8080"

@@ -3,7 +3,12 @@ import { AdbServerClient } from "@yume-chan/adb";
 import { AdbServerNodeTcpConnector } from "@yume-chan/adb-server-node-tcp";
 import { AdbScrcpyClient, AdbScrcpyOptions3_3_3 } from "@yume-chan/adb-scrcpy";
 
-export async function openScreen(serial, control, signal, jar) {
+export async function openScreen({ serial, transport_id }, control, signal, jar) {
+  if (!serial || typeof transport_id !== "string" || !/^[1-9]\d{0,19}$/.test(transport_id)) {
+    throw new Error("Invalid transport");
+  }
+  const transportId = BigInt(transport_id);
+  if (transportId >= 1n << 64n) throw new Error("Invalid transport");
   const spec = process.env.ADB_SERVER_SOCKET ?? "tcp:127.0.0.1:5037";
   const [, host, port] = /^tcp:([\w.-]+):(\d+)$/.exec(spec);
   // Include sockets opened during startup, before an Adb exists to close them.
@@ -15,7 +20,7 @@ export async function openScreen(serial, control, signal, jar) {
     }
   }
   const server = new AdbServerClient(new SessionConnector({ host, port: Number(port) }));
-  const adb = await server.createAdb({ serial });
+  const adb = await server.createAdb({ transportId });
   let client;
   async function close() {
     await Promise.allSettled([client?.close(), adb.close()]);
@@ -23,7 +28,9 @@ export async function openScreen(serial, control, signal, jar) {
   signal.addEventListener("abort", close, { once: true });
   try {
     signal.throwIfAborted();
-    if (adb.serial !== serial) throw new Error("Transport changed");
+    if (adb.serial !== serial || adb.transport.transportId !== transportId) {
+      throw new Error("Transport changed");
+    }
     const scid = randomInt(1, 0x80000000).toString(16).padStart(8, "0");
     const path = "/data/local/tmp/droidbox-" + scid + ".jar";
     const options = new AdbScrcpyOptions3_3_3({

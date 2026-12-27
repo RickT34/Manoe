@@ -3,10 +3,13 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { setImmediate as tick } from "node:timers/promises";
 import { streamSession } from "../session.mjs";
+import { openScreen } from "../screen.mjs";
+import { AdbServerClient } from "@yume-chan/adb";
 
 const touch = { type: "touch", action: "down", x: 0.5, y: 1 };
 const home = { type: "key", key: "home" };
-const lease = { token: "private", ttl: 30, serial: "resolved" };
+const binding = { serial: "resolved", transport_id: "9007199254740993" };
+const lease = { token: "private", ttl: 30, ...binding };
 
 async function connect(t, control = true, reply = () => lease) {
   const calls = [], input = [], output = [];
@@ -16,15 +19,15 @@ async function connect(t, control = true, reply = () => lease) {
     message: value => ws.emit("message", Buffer.from(JSON.stringify(value)), false),
   });
   const core = {
-    resolve: async () => "resolved",
+    resolve: async () => binding,
     async lease(id, action, token) {
       calls.push([action, token]);
       return reply(action, calls.length);
     },
   };
   const opened = [];
-  const open = async (serial, writable, signal) => {
-    opened.push({ serial, writable, signal });
+  const open = async (target, writable, signal) => {
+    opened.push({ ...target, writable, signal });
     const stream = new ReadableStream({ start(source) {
       source.enqueue({ type: "configuration", data: Uint8Array.of(4, 2) });
     } });
@@ -53,6 +56,7 @@ test("view opens without control or lease and rejects injected input", async t =
 test("only server-sized touch and paired navigation reach controller, disconnect releases once", async t => {
   const { ws, calls, input, opened, done } = await connect(t);
   assert.equal(opened[0].serial, lease.serial);
+  assert.equal(opened[0].transport_id, lease.transport_id);
   ws.message(touch);
   ws.message({ ...touch, action: "up" });
   ws.message(home);
@@ -110,6 +114,30 @@ test("changed transport at takeover prevents startup", async t => {
   await done;
   assert.deepEqual(opened, []);
   assert.equal(calls.at(-1)[0], "release");
+});
+
+test("same serial with a different transport cannot acquire or renew control", async t => {
+  const changed = { ...lease, transport_id: "42" };
+  const first = await connect(t, true, () => changed);
+  await first.done;
+  assert.deepEqual(first.opened, []);
+  const second = await connect(t, true, (_, n) => n === 3 ? changed : lease);
+  second.ws.message(home);
+  await second.done;
+  assert.deepEqual(second.input, []);
+  assert.equal(second.calls.at(-1)[0], "release");
+});
+
+test("scrcpy selects only the verified 64-bit ID before a rescan", async t => {
+  const selectors = [];
+  t.mock.method(AdbServerClient.prototype, "createAdb", async selector => {
+    selectors.push(selector);
+    return { serial: binding.serial, transport: { transportId: 42n }, close: async () => {} };
+  });
+  const signal = new AbortController().signal;
+  await assert.rejects(openScreen(binding, false, signal), /Transport changed/);
+  await assert.rejects(openScreen({ serial: binding.serial }, true, signal), /Invalid transport/);
+  assert.deepEqual(selectors, [{ transportId: 9007199254740993n }]);
 });
 
 test("short lease expires locally without input", async t => {
