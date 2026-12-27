@@ -1,0 +1,223 @@
+"""One FIFO and one disposable worker per logical device, owned by one event loop."""
+
+import asyncio
+import json
+import logging
+import secrets
+import socket
+import subprocess
+import sys
+import time
+from collections import deque
+
+log = logging.getLogger("droidbox")
+QUEUE_SECONDS = 5
+MAX_WAITERS = 32
+LEASE_SECONDS = 30
+TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15}
+
+
+class Error(Exception):
+    def __init__(self, message, status=409):
+        super().__init__(message)
+        self.status = status
+
+
+class Worker:
+    def __init__(self, serial):
+        self.sock, child = socket.socketpair()
+        self.sock.setblocking(False)
+        with child:
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "droidbox.worker", serial, str(child.fileno())],
+                pass_fds=(child.fileno(),), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+
+    async def call(self, method, args):
+        loop = asyncio.get_running_loop()
+        await loop.sock_sendall(self.sock, json.dumps([method, args]).encode() + b"\n")
+        data = bytearray()
+        while not data.endswith(b"\n"):
+            chunk = await loop.sock_recv(self.sock, 65536)
+            if not chunk or len(data) + len(chunk) > 32 << 20:
+                raise ConnectionError
+            data.extend(chunk)
+        response = json.loads(data)
+        if "error" in response:
+            raise Error(response["error"], 422)
+        return response["result"]
+
+    async def close(self):
+        self.sock.close()
+        self.process.kill()
+        await asyncio.to_thread(self.process.wait)
+
+
+class Lane:
+    def __init__(self, device_id, factory=Worker):
+        self.id = device_id
+        self.factory = factory
+        self.worker = None
+        self.reaping = None
+        self.active = False
+        self.waiters = deque()
+        self.epoch = 0
+        self.serial = None
+        self.enabled = True
+        self.claiming = False
+        self.token = None
+        self.lease_serial = None
+        self.expires = 0
+        self.heartbeat = None
+        self.rpc = "unknown"
+        self.failures = 0
+        self.next_probe = 0
+
+    @property
+    def leased(self):
+        return self.token is not None and self.expires > time.monotonic()
+
+    def check(self):
+        if not self.enabled:
+            raise Error("device disabled")
+        if not self.serial:
+            raise Error("device offline", 503)
+        if self.claiming or self.leased:
+            raise Error("manual control", 423)
+
+    def invalidate(self, reason):
+        self.epoch += 1
+        for waiter in self.waiters:
+            if not waiter.done():
+                waiter.set_result(reason)
+        self.waiters.clear()
+
+    def bind(self, serial, enabled, force=False):
+        if force or (serial, enabled) != (self.serial, self.enabled):
+            self.invalidate("device changed")
+            self.serial, self.enabled = serial, enabled
+            self.rpc, self.heartbeat = "unknown", None
+            self.failures = self.next_probe = 0
+            self.recycle()
+
+    def recycle(self):
+        if self.worker:
+            self.reaping = asyncio.create_task(self.worker.close())
+            self.worker = None
+
+    async def reaped(self):
+        if self.reaping:
+            await asyncio.shield(self.reaping)
+            self.reaping = None
+
+    def wake(self):
+        if not self.active and self.waiters and not self.waiters[0].done():
+            self.waiters[0].set_result(None)
+
+    async def enter(self):
+        if self.active or self.waiters:
+            if len(self.waiters) >= MAX_WAITERS:
+                raise Error("queue full", 429)
+            future = asyncio.get_running_loop().create_future()
+            self.waiters.append(future)
+            epoch = self.epoch
+            deadline = time.monotonic() + QUEUE_SECONDS
+            try:
+                async with asyncio.timeout(QUEUE_SECONDS):
+                    reason = await future
+                if reason or epoch != self.epoch:
+                    raise Error(reason or "device changed")
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+            except TimeoutError:
+                raise Error("queue timeout", 429) from None
+            finally:
+                if future in self.waiters:
+                    self.waiters.remove(future)
+                # A granted waiter can still be cancelled before it resumes.
+                asyncio.get_running_loop().call_soon(self.wake)
+        self.active = True
+
+    def leave(self):
+        self.active = False
+        self.wake()
+
+    async def takeover(self):
+        self.check()
+        self.claiming = True
+        self.invalidate("manual control")
+        epoch = self.epoch
+        try:
+            await self.enter()
+            try:
+                await self.reaped()
+                if epoch != self.epoch:
+                    raise Error("device changed")
+                self.token = secrets.token_urlsafe(32)
+                self.lease_serial = self.serial
+                return self.extend()
+            finally:
+                self.leave()
+        finally:
+            self.claiming = False
+
+    def extend(self):
+        self.expires = time.monotonic() + LEASE_SECONDS
+        return {"token": self.token, "ttl": LEASE_SECONDS, "serial": self.serial}
+
+    def lease(self, token, release=False):
+        if not self.leased or not secrets.compare_digest(self.token, token):
+            raise Error("invalid or expired lease")
+        if release:
+            self.token = None
+            return {"ok": True}
+        if not self.enabled or self.lease_serial != self.serial:
+            raise Error("lease transport unavailable")
+        return self.extend()
+
+    async def probe(self):
+        if not self.active and not self.waiters and time.monotonic() >= self.next_probe:
+            await self.call("probe", {})
+
+    async def call(self, method, args):
+        self.check()
+        await self.enter()
+        epoch = self.epoch
+        start = time.monotonic()
+        status = "cancelled"
+        try:
+            await self.reaped()
+            self.check()
+            if epoch != self.epoch:
+                raise Error("device changed")
+            async with asyncio.timeout(TIMEOUTS.get(method, 30)):
+                if not self.worker:
+                    self.worker = self.factory(self.serial)
+                result = await self.worker.call(method, args)
+            if self.worker is None:
+                raise Error("device changed")
+            if method in ("probe", "device_info"):
+                self.heartbeat, self.rpc = time.time(), "ok"
+                self.failures = 0
+            if not self.failures:
+                self.next_probe = time.monotonic() + 30
+            status = "ok"
+            return result
+        except Error:
+            status = "rejected"
+            raise
+        except asyncio.CancelledError:
+            self.recycle()
+            raise
+        except Exception as exc:
+            self.recycle()
+            status = "timeout" if isinstance(exc, TimeoutError) else "failed"
+            self.rpc = status
+            self.failures = min(6, self.failures + 1)
+            self.next_probe = time.monotonic() + 2**self.failures
+            raise Error(f"worker {status}, outcome unknown", 504 if status == "timeout" else 502) from None
+        finally:
+            self.leave()
+            log.info("device=%s operation=%s status=%s elapsed_ms=%d",
+                     self.id, method, status, (time.monotonic() - start) * 1000)

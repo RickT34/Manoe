@@ -3,3 +3,5 @@
 !start.sh
 !pyproject.toml
 !uv.lock
+!droidbox/
+droidbox/__pycache__/

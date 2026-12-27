@@ -1,0 +1,165 @@
+import asyncio
+import logging
+import time
+
+from .adb import Adb, address
+from .execution import Error, Lane, Worker
+from .registry import Registry
+
+log = logging.getLogger("droidbox")
+
+
+class Core:
+    def __init__(self, path=":memory:", configured="", adb=None, factory=Worker):
+        self.registry = Registry(path, configured)
+        self.adb = adb or Adb()
+        self.factory = factory
+        self.lanes = {}
+        self.states = {}
+        self.online = {}
+        self.retry = {}
+        self.jobs = {}
+        self.refresh()
+
+    def refresh(self):
+        self.devices = self.registry.devices()
+        for device_id in self.lanes.keys() - self.devices.keys():
+            self.lanes[device_id].bind(None, False)
+        for device_id, row in self.devices.items():
+            if device_id not in self.lanes:
+                self.lanes[device_id] = Lane(device_id, self.factory)
+            lane = self.lanes[device_id]
+            live = [s for s in row["aliases"] if s in self.online]
+            serial = lane.serial if lane.serial in live else next(iter(live), None)
+            lane.bind(serial, row["enabled"])
+            row["serial"] = serial
+            row["adb"] = "device" if serial else next(
+                (self.states[s][0] for s in row["aliases"] if s in self.states), "offline")
+            row["online"] = bool(serial)
+
+    def listing(self):
+        result = []
+        for key, row in self.devices.items():
+            lane = self.lanes[key]
+            result.append(dict(row, heartbeat=lane.heartbeat, rpc=lane.rpc, busy=lane.active,
+                               takeover=lane.leased or lane.claiming))
+        return result
+
+    def resolve(self, device_id):
+        if device_id is None:
+            enabled = [k for k, row in self.devices.items() if row["enabled"]]
+            if len(enabled) != 1:
+                raise Error("specify device_id unless exactly one device is enabled")
+            device_id = enabled[0]
+        if device_id not in self.devices:
+            raise Error("unknown device", 404)
+        return self.lanes[device_id]
+
+    def edit(self, device_id, **changes):
+        self.resolve(device_id)
+        self.registry.edit(device_id, **changes)
+        self.refresh()
+        return self.devices[device_id]
+
+    def add(self, serial):
+        device_id = self.registry.add(address(serial))
+        self.refresh()
+        return self.devices[device_id]
+
+    async def remove(self, serial):
+        serial = address(serial)
+        self.registry.remove(serial)
+        self.online.pop(serial, None)
+        self.retry.pop(serial, None)
+        self.refresh()
+        job = self.jobs.get(("connect", serial))
+        if job:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+        if self.registry.aliases().get(serial) == "removed":
+            await self.adb.disconnect(serial)
+
+    async def reconnect(self, device_id):
+        lane = self.resolve(device_id)
+        if lane.claiming or lane.leased or lane.active:
+            raise Error("device busy")
+        serial = lane.serial or self.devices[device_id]["aliases"][0]
+        self.online.pop(serial, None)
+        self.retry.pop(serial, None)
+        lane.bind(None, lane.enabled)
+        self.refresh()
+        if ":" in serial:
+            await self.adb.connect(serial)
+        else:
+            await self.adb.reconnect(serial)
+
+    def schedule(self, key, operation, *args):
+        if key in self.jobs:
+            return
+
+        async def run():
+            try:
+                await operation(*args)
+            except (OSError, Error):
+                log.warning("operation=%s status=failed", key[0])
+
+        task = self.jobs[key] = asyncio.create_task(run())
+        task.add_done_callback(lambda _: self.jobs.pop(key, None))
+
+    async def identify(self, serial, state):
+        hardware = await self.adb.identity(serial)
+        if (self.states.get(serial) == state and
+                self.registry.aliases().get(serial) != "removed"):
+            self.registry.identify(serial, hardware)
+            self.online[serial] = state
+            self.retry.pop(serial, None)
+            self.refresh()
+
+    async def scan(self):
+        try:
+            self.states = await self.adb.devices()
+        except OSError:
+            self.states = {}
+            log.warning("operation=discovery status=failed")
+        for serial, state in list(self.online.items()):
+            if self.states.get(serial) != state:
+                del self.online[serial]
+        self.refresh()
+        sources = self.registry.aliases()
+        for serial, state in self.states.items():
+            if sources.get(serial) == "removed":
+                continue
+            if serial not in sources:
+                # Count even an unidentified transport when choosing the default.
+                self.registry.identify(serial, None)
+                self.refresh()
+            if state[0] == "device":
+                if serial not in self.online:
+                    self.schedule(("identity", serial), self.identify, serial, state)
+        now = time.monotonic()
+        for serial, source in sources.items():
+            if source not in ("env", "web") or self.states.get(serial, (None,))[0] == "device":
+                continue
+            delay, due = self.retry.get(serial, (2, 0))
+            if now >= due and ("connect", serial) not in self.jobs:
+                self.retry[serial] = (min(60, delay * 2), now + delay)
+                self.schedule(("connect", serial), self.adb.connect, serial)
+        for device_id in self.devices:
+            lane = self.lanes[device_id]
+            if (lane.serial and lane.enabled and not lane.active and not lane.waiters
+                    and not lane.claiming and not lane.leased and now >= lane.next_probe):
+                self.schedule(("probe", device_id), lane.probe)
+
+    async def monitor(self):
+        while True:
+            await self.scan()
+            await asyncio.sleep(2)
+
+    async def close(self):
+        for job in self.jobs.values():
+            job.cancel()
+        await asyncio.gather(*self.jobs.values(), return_exceptions=True)
+        for lane in self.lanes.values():
+            lane.bind(None, False, force=True)
+            await lane.reaped()
+        self.registry.db.close()

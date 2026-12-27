@@ -1,0 +1,108 @@
+import base64
+import json
+
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+from .execution import Error
+from .worker import FILE_LIMIT, filename_ok
+
+
+async def body(request, limit):
+    data = bytearray()
+    async for chunk in request.stream():
+        if len(data) + len(chunk) > limit:
+            raise Error("request too large", 413)
+        data.extend(chunk)
+    return data
+
+
+async def fields(request):
+    try:
+        payload = json.loads(await body(request, 4096))
+        if isinstance(payload, dict):
+            return payload
+    except (ValueError, RecursionError):
+        pass
+    raise Error("expected JSON object", 422)
+
+
+def build(core):
+    async def failure(request, exc):
+        if isinstance(exc, Error):
+            return JSONResponse({"error": str(exc)}, status_code=exc.status)
+        return JSONResponse({"error": "adb unavailable"}, status_code=503)
+
+    async def health(request):
+        return JSONResponse({"status": "ok"})
+
+    async def devices(request):
+        return JSONResponse(core.listing())
+
+    async def targets(request):
+        target = (await fields(request)).get("address")
+        if not isinstance(target, str):
+            raise Error("address required", 422)
+        if request.method == "POST":
+            return JSONResponse(core.add(target), status_code=201)
+        await core.remove(target)
+        return JSONResponse({"ok": True})
+
+    async def edit(request):
+        data = await fields(request)
+        if not data or data.keys() - {"name", "enabled"}:
+            raise Error("expected name or enabled", 422)
+        if "name" in data:
+            name = data["name"]
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or not name.isprintable():
+                raise Error("invalid name", 422)
+            data["name"] = name.strip()
+        if "enabled" in data and not isinstance(data["enabled"], bool):
+            raise Error("expected boolean enabled", 422)
+        return JSONResponse(core.edit(request.path_params["id"], **data))
+
+    async def reconnect(request):
+        await core.reconnect(request.path_params["id"])
+        return JSONResponse({"ok": True}, status_code=202)
+
+    async def takeover(request):
+        lane = core.resolve(request.path_params["id"])
+        return JSONResponse(await lane.takeover(), headers={"Cache-Control": "no-store"})
+
+    async def lease(request):
+        lane = core.resolve(request.path_params["id"])
+        token = (await fields(request)).get("token")
+        if not isinstance(token, str) or not token.isascii():
+            raise Error("token required", 422)
+        result = lane.lease(token, release=request.url.path.endswith("/release"))
+        return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+    async def transfer(request):
+        lane = core.resolve(request.path_params["id"])
+        name = request.path_params.get("name")
+        if name is None:
+            return JSONResponse(await lane.call("files", {}))
+        if not filename_ok(name):
+            raise Error("invalid filename", 422)
+        if request.method == "PUT":
+            encoded = base64.b64encode(await body(request, FILE_LIMIT)).decode()
+            return JSONResponse(await lane.call("upload", {"name": name, "data": encoded}))
+        result = await lane.call("download", {"name": name})
+        return Response(base64.b64decode(result), media_type="application/octet-stream",
+                        headers={"Content-Disposition": "attachment", "Cache-Control": "no-store"})
+
+    prefix = "/devices/{id}"
+    return Starlette(exception_handlers={Error: failure, OSError: failure}, routes=[
+        Route("/health", health),
+        Route("/device_list", devices),
+        Route("/devices", devices),
+        Route("/tcp", targets, methods=["POST", "DELETE"]),
+        Route(prefix, edit, methods=["PATCH"]),
+        Route(prefix + "/reconnect", reconnect, methods=["POST"]),
+        Route(prefix + "/takeover", takeover, methods=["POST"]),
+        Route(prefix + "/renew", lease, methods=["POST"]),
+        Route(prefix + "/release", lease, methods=["POST"]),
+        Route(prefix + "/files", transfer),
+        Route(prefix + "/files/{name}", transfer, methods=["GET", "PUT"]),
+    ])
