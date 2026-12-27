@@ -155,6 +155,8 @@ import os, socket, sys, time
 from droidbox.worker import serve
 class Device:
     info = {"pid": os.getpid()}
+    def app_current(self):
+        return {"package": "test", "activity": "Test"}
     def window_size(self):
         return (720, 1280)
     def dump_hierarchy(self):

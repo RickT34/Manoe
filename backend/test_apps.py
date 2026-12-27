@@ -1,0 +1,93 @@
+import hashlib
+import json
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from droidbox import apps
+
+
+@pytest.fixture
+def phone(tmp_path, monkeypatch):
+    monkeypatch.delenv("DROIDBOX_INSTALL_APKS", raising=False)
+    apk = tmp_path / "helper.apk"
+    apk.write_bytes(b"sample")
+    monkeypatch.setattr(apps, "APK", apk)
+    monkeypatch.setattr(apps, "DIRECTORY", tmp_path)
+    d = Mock()
+    d.apps = [{"package": "com.zhihu.android", "labels": ["Zhihu", "知乎"]}]
+    d.app_list_running.return_value = ["com.zhihu.android"]
+
+    def command(args, timeout):
+        if args[0] == "env":
+            assert args[-2:] == ["io.droidbox.ime.AppCatalog", "0"]
+            output = json.dumps(d.apps)
+        elif args[:2] == ["am", "get-current-user"]:
+            output = "0"
+        elif args[:2] == ["pm", "install"]:
+            assert args[2:5] == ["-R", "--user", "0"]
+            output = "Success"
+        elif args[:2] == ["pm", "list"]:
+            output = "package:com.zhihu.android versionCode:42"
+        else:
+            assert args[0] == "rm" or args[:2] == ["am", "force-stop"]
+            output = ""
+        return SimpleNamespace(returncode=0, output=output)
+
+    d.adb_device.shell2.side_effect = command
+    return d
+
+
+def test_chinese_catalog_and_exact_mutation_refresh(phone):
+    apps_ = apps.Catalog()
+    assert apps_.run(phone, "list", query="知")["apps"] == phone.apps
+    assert apps_.run(phone, "running", query="zhihu")["apps"] == phone.apps
+    assert apps_.run(phone, "info", package="com.zhihu.android")["version_code"] == 42
+    assert phone.adb_device.sync.push.call_count == 1
+    apps_.run(phone, "open", name="知乎")
+    phone.app_start.assert_called_once_with("com.zhihu.android")
+    phone.apps.append({"package": "com.fake", "labels": ["知乎"]})
+    for name in ("知乎", "知"):
+        with pytest.raises(apps.AppError, match="exact"):
+            apps_.run(phone, "restart", name=name)
+    assert phone.app_start.call_count == 1
+    assert not any(call.args[0][:2] == ["am", "force-stop"]
+                   for call in phone.adb_device.shell2.call_args_list)
+
+
+@pytest.mark.parametrize("package", ["../../evil", "a.b;id", "com.foo\n", "-r", "x$(whoami)"])
+def test_package_injection_blocked(phone, package):
+    with pytest.raises(apps.AppError):
+        apps.Catalog().run(phone, "open", package=package)
+    phone.adb_device.shell2.assert_not_called()
+    phone.app_start.assert_not_called()
+
+
+def test_install_allowlist_and_integrity(phone, monkeypatch, tmp_path):
+    package = "com.test"
+    apk = tmp_path / "com.test.apk"
+    helper = tmp_path / "helper.apk"
+    c = apps.Catalog()
+    with pytest.raises(apps.AppError, match="not approved"):
+        c.run(phone, "install", package)
+    digest = hashlib.sha256(helper.read_bytes()).hexdigest()
+    monkeypatch.setenv("DROIDBOX_INSTALL_APKS", package + "=" + digest)
+    apk.symlink_to(helper)
+    with pytest.raises(apps.AppError, match="unavailable"):
+        c.run(phone, "install", package)
+    apk.unlink()
+    apk.write_bytes(b"other")
+    with pytest.raises(apps.AppError, match="digest"):
+        c.run(phone, "install", package)
+    apk.write_bytes(helper.read_bytes())
+    aapt = Mock(return_value=SimpleNamespace(stdout=b"package: name='com.other' "))
+    monkeypatch.setattr(apps.subprocess, "run", aapt)
+    with pytest.raises(apps.AppError, match="mismatch"):
+        c.run(phone, "install", package)
+    phone.adb_device.sync.push.assert_not_called()
+    aapt.return_value.stdout = b"package: name='com.test' versionCode='1'"
+    assert c.run(phone, "install", package)["ok"]
+    phone.adb_device.sync.push.assert_called_once()
+    assert phone.adb_device.sync.push.call_args.args[0] == b"sample"
+    assert sum(a.args[0][:2] == ["pm", "install"] for a in phone.adb_device.shell2.call_args_list) == 1

@@ -325,7 +325,7 @@ async def test_streamable_protocol_with_shared_lease():
         client.headers["MCP-Protocol-Version"] = init["protocolVersion"]
         assert {tool["name"] for tool in (await rpc("tools/list"))["tools"]} == {
             "device_list", "device_info", "ui_tree", "screenshot",
-            "xpath_find", "click", "swipe", "input_text", "key", "open_app",
+            "find", "wait_for", "app", "click", "swipe", "input_text", "key",
         }
         shot = await rpc("tools/call", name="screenshot", arguments={})
         image, = shot["content"]
@@ -337,7 +337,7 @@ async def test_streamable_protocol_with_shared_lease():
         denied = await rpc("tools/call", name="click", arguments={"x": 1, "y": 2})
         assert denied["isError"]
         lane.lease(lane.token, release=True)
-        invalid = await rpc("tools/call", name="open_app", arguments={"package": "a.b;id"})
+        invalid = await rpc("tools/call", name="app", arguments={"action": "open", "package": "a.b;id"})
         assert invalid["isError"]
         assert lane.worker.calls == ["screenshot"]
     await core.close()

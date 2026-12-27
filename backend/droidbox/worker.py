@@ -7,7 +7,9 @@ import socket
 import stat
 import sys
 import time
+from lxml import etree
 
+from . import apps, ui
 from .ime import InputError, dispatch, editor
 from .snapshots import InvalidView, Snapshots, check_point
 
@@ -144,6 +146,50 @@ def clipboard_input(device, text, clear, previous):
     raise InputError("unknown")
 
 
+def gesture(device, args, views):
+    direction = args.get("direction")
+    target = args.get("scroll_to")
+    if direction:
+        w, h = device.window_size()
+        vertical = direction in ("up", "down")
+        axis = h if vertical else w
+        distance = args.get("distance") or max(1, axis * 3 // 5)
+        if distance >= axis:
+            raise Rejected("distance outside display")
+        a = (axis - distance) // 2
+        b = a + distance
+        if direction in ("up", "left"):
+            a, b = b, a
+        points = [(w//2, a), (w//2, b)] if vertical else [(a, h//2), (b, h//2)]
+    else:
+        points = [(args["fx"], args["fy"]), (args["tx"], args["ty"])]
+    first, last = views.resolve(device, points, args.get("snapshot_id"),
+                                strict_snapshot=args.get("strict_snapshot", False))
+    steps = max(2, int(args["duration"] * 200))
+    dispatch_gesture = device.jsonrpc.drag if args.get("drag") else device.jsonrpc.swipe
+    if not target:
+        if dispatch_gesture(*first, *last, steps) is not True:
+            raise Rejected("swipe rejected")
+        return {"ok": True}
+    state = device.info
+    previous = None
+    for count in range(args["max_swipes"] + 1):
+        tree = ui.hierarchy(device)
+        found = ui.match(tree, selector=target)
+        if found:
+            return {"ok": True, "found": True, "swipes": count, "target": ui.compact(found[0])}
+        signature = [(n.get("resource-id"), n.get("bounds"), n.get("text")) for n in tree.iter()]
+        if count == args["max_swipes"] or signature == previous:
+            return {"ok": True, "found": False, "swipes": count}
+        now = device.info
+        if any(state[k] != now[k] for k in ("currentPackageName", "displayRotation")):
+            raise Rejected("screen changed during scroll")
+        if dispatch_gesture(*first, *last, steps) is not True:
+            raise Rejected("scroll rejected")
+        previous = signature
+        time.sleep(.35)
+
+
 def execute(device, method, args, views=None):
     if views is None:
         views = Snapshots()
@@ -164,7 +210,9 @@ def execute(device, method, args, views=None):
     if method == "device_info":
         info = device.info
         width, height = device.window_size()
-        return dict(info, width=width, height=height)
+        return dict(info, width=width, height=height, current_app=apps.current(device))
+    if method == "app":
+        return views.catalog.run(device, **args)
     if method in {"probe", "window_size"}:
         width, height = device.window_size()
         if method == "probe" and not device.info:
@@ -173,32 +221,35 @@ def execute(device, method, args, views=None):
     if method == "screenshot":
         return views.screenshot(device, **args)
     if method == "ui_tree":
-        return device.dump_hierarchy()
-    if method in {"xpath_find", "xpath_click"}:
-        matches = device.xpath(args["xpath"]).all()
+        tree = ui.hierarchy(device)
+        if args.get("compact"):
+            return ui.summary(device, tree)
+        return etree.tostring(tree, encoding="unicode")
+    if method == "wait_for":
+        return ui.wait_for(device, **args)
+    if method in {"find", "xpath_find"}:
+        matches = ui.match(ui.hierarchy(device), **args)
         if method == "xpath_find":
-            return [m.attrib for m in matches[:100]]
-        if not matches:
-            raise Rejected("no clickable match")
-        left, top, right, bottom = matches[0].bounds
-        if right <= left or bottom <= top:
-            raise Rejected("no clickable match")
-        point = check_point(((left+right)//2, (top+bottom)//2), device.window_size())
-        if device.jsonrpc.click(*point) is not True:
+            return [dict(n.attrib) for n in matches[:100]]
+        return [ui.compact(n) for n in matches[:100]]
+    if method in {"click", "xpath_click"}:
+        if args.get("xpath") or args.get("selector"):
+            point = ui.single(ui.hierarchy(device), selector=args.get("selector"), xpath=args.get("xpath"))
+            check_point(point, device.window_size())
+        else:
+            points = [(args["x"], args["y"])] if "x" in args else []
+            point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"),
+                                   strict_snapshot=args.get("strict_snapshot", False))
+        mode = args.get("gesture", "tap")
+        params = (*point, args["hold_ms"]) if mode == "long" else point
+        if device.jsonrpc.click(*params) is not True:
             raise Rejected("click rejected")
-    elif method == "click":
-        points = [(args["x"], args["y"])] if "x" in args else []
-        point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"),
-                               strict_snapshot=args.get("strict_snapshot", False))
-        if device.jsonrpc.click(*point) is not True:
-            raise Rejected("click rejected")
+        if mode == "double":
+            time.sleep(.08)
+            if device.jsonrpc.click(*point) is not True:
+                raise Rejected("second tap rejected")
     elif method == "swipe":
-        steps = max(2, int(args["duration"] * 200))
-        points = [(args["fx"], args["fy"]), (args["tx"], args["ty"])]
-        first, last = views.resolve(device, points, args.get("snapshot_id"),
-                                    strict_snapshot=args.get("strict_snapshot", False))
-        if device.jsonrpc.swipe(*first, *last, steps) is not True:
-            raise Rejected("swipe rejected")
+        return gesture(device, args, views)
     elif method == "input_text":
         try:
             if args.get("method") == "ime":
@@ -209,7 +260,14 @@ def execute(device, method, args, views=None):
         except Exception:
             raise Rejected("unknown") from None
     elif method == "key":
-        if device.press(args["key"]) is False:
+        key = args["key"]
+        if key in ("notifications", "notification"):
+            ok = device.jsonrpc.openNotification()
+        elif key == "quick_settings":
+            ok = device.jsonrpc.openQuickSettings()
+        else:
+            ok = device.press(key)
+        if ok is not True:
             raise Rejected("key rejected")
     elif method == "open_app":
         device.app_start(args["package"])
@@ -225,16 +283,17 @@ def request(device, views, method, args):
     if revision != views.revision:
         views.views.clear()
         views.revision = revision
-    mutate = method in ("click", "xpath_click", "swipe", "input_text", "key", "open_app", "upload")
+    mutate = (method in ("click", "xpath_click", "swipe", "input_text", "key", "open_app", "upload")
+              or method == "app" and args["action"] in ("open", "stop", "restart", "install"))
     try:
         result = execute(device, method, args, views)
     except InvalidView as exc:
         # Rejected before dispatch. Other clients may still have valid views.
         raise Rejected(str(exc)) from None
-    except Rejected:
+    except (Rejected, apps.AppError, ui.UIError) as exc:
         if mutate:
             views.views.clear()
-        raise
+        raise Rejected(str(exc)) from None
     if mutate:
         views.views.clear()
     return result

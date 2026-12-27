@@ -50,8 +50,8 @@ def test_actions():
     node = Mock(attrib={"text": "Settings"}, bounds=(10, 20, 40, 60))
     d.jsonrpc.click.return_value = True
     d.app_wait.return_value = 123
-    d.xpath.return_value.all.return_value = [node]
-    assert execute(d, "xpath_find", {"xpath": "//*"}) == [node.attrib]
+    d.dump_hierarchy.return_value = '<node text="Settings" bounds="[10,20][40,60]"/>'
+    assert execute(d, "xpath_find", {"xpath": "//*"})[0]["text"] == "Settings"
     execute(d, "xpath_click", {"xpath": "//*"})
     d.jsonrpc.click.assert_called_once_with(25, 40)
     execute(d, "open_app", {"package": "com.android.settings"})
@@ -69,7 +69,7 @@ def test_actions():
 ])
 def test_rejected_action_never_replayed(method, args):
     d = Mock()
-    d.xpath.return_value.all.return_value = [Mock(bounds=(0, 0, 8, 10))]
+    d.dump_hierarchy.return_value = '<node bounds="[0,0][8,10]"/>'
     d.jsonrpc.click.return_value = d.jsonrpc.swipe.return_value = False
     d.window_size.return_value = (720, 1280)
     d.app_wait.return_value = 0

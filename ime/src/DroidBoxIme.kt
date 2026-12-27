@@ -59,8 +59,19 @@ class DroidBoxIme : InputMethodService() {
         }
         override val multiline = textClass && type and (InputType.TYPE_TEXT_FLAG_MULTI_LINE or
             InputType.TYPE_TEXT_FLAG_IME_MULTI_LINE) != 0
-        override val searchable = info.imeOptions and EditorInfo.IME_MASK_ACTION == EditorInfo.IME_ACTION_SEARCH &&
-            info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION == 0
+        private val actionCode = info.imeOptions and EditorInfo.IME_MASK_ACTION
+        override val advertised = when {
+            info.imeOptions and EditorInfo.IME_FLAG_NO_ENTER_ACTION != 0 || info.actionId != 0 -> null
+            else -> when (actionCode) {
+                EditorInfo.IME_ACTION_SEARCH -> "search"
+                EditorInfo.IME_ACTION_DONE -> "done"
+                EditorInfo.IME_ACTION_GO -> "go"
+                EditorInfo.IME_ACTION_NEXT -> "next"
+                EditorInfo.IME_ACTION_SEND -> "send"
+                EditorInfo.IME_ACTION_NONE -> "enter"
+                else -> null
+            }
+        }
 
         override fun current() = currentInputStarted && currentInputConnection === ic &&
             currentInputEditorInfo === info && info.packageName == app && info.fieldId == field &&
@@ -82,8 +93,9 @@ class DroidBoxIme : InputMethodService() {
         override fun select(start: Int, end: Int) = ic.setSelection(start, end)
         override fun commit(text: String) = ic.commitText(text, 1)
         override fun delete(count: Int) = ic.deleteSurroundingTextInCodePoints(count, 0)
-        override fun search() = ic.performEditorAction(EditorInfo.IME_ACTION_SEARCH)
-        override fun enter(): Boolean {
+        override fun perform(action: String): Boolean {
+            if (action != advertised || !current()) return false
+            if (action != "enter") return ic.performEditorAction(actionCode)
             if (!ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))) return false
             return current() && ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
         }

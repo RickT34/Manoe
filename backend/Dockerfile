@@ -8,7 +8,7 @@ COPY ime/res res
 RUN --mount=type=tmpfs,target=/tmp/keys XDG_CACHE_HOME=/tmp/keys bash build.sh
 
 FROM python:3.11-slim-bookworm
-RUN apt-get update && apt-get install -y --no-install-recommends adb \
+RUN apt-get update && apt-get install -y --no-install-recommends adb aapt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.13.1 /uv /usr/local/bin/uv
 WORKDIR /app

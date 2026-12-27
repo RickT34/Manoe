@@ -7,8 +7,10 @@ services:
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
       DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
       DROIDBOX_LEGACY_TOOLS: "${DROIDBOX_LEGACY_TOOLS:-0}"
+      DROIDBOX_INSTALL_APKS: "${DROIDBOX_INSTALL_APKS:-}"
     volumes:
       - ./data/core:/data
+      - ./data/apks:/opt/droidbox/apks:ro
       - ./data/adb:/root/.android
     ports:
       - "127.0.0.1:${MCP_PORT:-8000}:8000"

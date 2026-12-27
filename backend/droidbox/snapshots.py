@@ -7,7 +7,9 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass
 
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageDraw
+
+from . import apps, ui
 
 from .vision import annotate, center, controls, intersect, propose
 
@@ -87,6 +89,7 @@ class View:
 
 class Snapshots:
     def __init__(self):
+        self.catalog = apps.Catalog()
         self.views = OrderedDict()
         self.revision = None
 
@@ -98,7 +101,7 @@ class Snapshots:
         return view
 
     def screenshot(self, device, quality="standard", annotate_view=False, region=None,
-                   snapshot_id=None, wait_ms=None):
+                   snapshot_id=None, wait_ms=None, include_ui=False):
         if snapshot_id is not None:
             parent = self.get(snapshot_id)
             frame, state, expires, boxes = parent.frame, parent.state, parent.expires, parent.boxes
@@ -110,6 +113,20 @@ class Snapshots:
             parent = View(frame, state, expires, (0, 0, *frame.size), frame.size, (), None)
         box = parent.region if region is None else parent.crop(region)
         output = frame.crop(box)
+        details = None
+        if include_ui:
+            if snapshot_id is not None:
+                self.validate(device, parent, [])
+            tree = ui.hierarchy(device)
+            details = ui.summary(device, tree, box)
+            if details["package"] != state[1] or display_state(device) != state:
+                raise InvalidView("foreground changed during inspection")
+            for n in tree.iter():
+                if n.get("password") == "true":
+                    l, t, r, b = ui.bounds(n)
+                    if l >= r or t >= b:
+                        raise InvalidView("cannot mask password")
+                    ImageDraw.Draw(output).rectangle((l-box[0], t-box[1], r-box[0], b-box[1]), fill="black")
         limit, level = PROFILES[quality]
         if limit:
             if region is not None and box != (0, 0, *frame.size):
@@ -121,10 +138,10 @@ class Snapshots:
         labels = ()
         if annotate_view:
             if boxes is None:
-                if snapshot_id is not None:
+                if snapshot_id is not None and not include_ui:
                     self.validate(device, parent, [])
                 try:
-                    boxes = controls(device.dump_hierarchy(), frame.size)
+                    boxes = controls(tree if include_ui else device.dump_hierarchy(), frame.size)
                 except Exception:
                     boxes = ()
             proposals = propose(frame, box, (bounds for bounds, _ in boxes))
@@ -143,6 +160,8 @@ class Snapshots:
                 v.frame.width*v.frame.height for v in self.views.values()) > 32_000_000:
             self.views.popitem(last=False)
         meta = {"snapshot_id": sid, "size": output.size, "source": box}
+        if details is not None:
+            meta["ui"] = details
         if labels:
             meta["labels"] = {label: pixels for label, _, pixels in labels}
         return {"meta": meta, "mime": "image/jpeg" if level else "image/png",

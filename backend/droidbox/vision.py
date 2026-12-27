@@ -22,7 +22,7 @@ def area(box):
 
 
 def controls(xml, size):
-    root = ElementTree.fromstring(xml)
+    root = ElementTree.fromstring(xml) if isinstance(xml, (str, bytes)) else xml
     boxes = {}
     for node in root.iter():
         if node.get("enabled") == "false" or node.get("visible-to-user") == "false":

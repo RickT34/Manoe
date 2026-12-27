@@ -47,7 +47,7 @@ class Android:
         if argv[2] == "install":
             assert argv[3:6] == ("-R", "--user", "10")
             assert self.version is None
-            self.version = 1
+            self.version = 2
             return "Success"
         assert argv[2] == "shell"
         cmd = argv[3:]
@@ -160,10 +160,10 @@ async def test_ambiguous_never_replays_or_falls_back(rig, reply):
 
 async def test_focus_changed_and_version_guards(rig):
     lane, device = rig
-    device.version = 2
+    device.version = 1
     with pytest.raises(Error, match="incompatible_version"):
         await lane.call("input_text", ARGS)
-    device.version = 1
+    device.version = 2
     device.focus = FOCUS.replace("123", "999")
     with pytest.raises(Error, match="stale_focus"):
         await lane.call("input_text", ARGS)
@@ -257,6 +257,28 @@ def test_limits_and_validation():
     for invalid in ["0", "1;echo", "1\n", "-5"]:
         with pytest.raises(ime.InputError):
             ime.Session(None, invalid)
+
+
+@pytest.mark.parametrize("action", ["search", "done", "next", "go", "send", "enter"])
+async def test_explicit_editor_action_only_once(rig, action):
+    lane, device = rig
+    device.reply = "Result: Bundle[{code=action_accepted}]"
+    result = await lane.call("input_text", dict(ARGS, editor_action=action))
+    assert result["editor_action"] == action
+    cmd, = device.mutations
+    assert cmd[-2:] == ["--extra", "editor_action:s:" + action]
+    assert device.current == OLD
+    with pytest.raises(Error):
+        await lane.call("input_text", dict(ARGS, editor_action=action, method="clipboard"))
+    assert len(device.mutations) == 1
+
+
+async def test_unknown_editor_action_outcome_never_repeated(rig):
+    lane, device = rig
+    device.reply = "Result: Bundle[{code=accepted}]"
+    with pytest.raises(Error, match="unknown"):
+        await lane.call("input_text", dict(ARGS, editor_action="send"))
+    assert len(device.mutations) == 1 and device.current == OLD
 
 
 @pytest.mark.parametrize("failure", ["timeout", "cancel", "crash", "external"])

@@ -1,0 +1,138 @@
+"""Sanitized hierarchy shared by queries, gestures, waits and observations."""
+
+import re
+import time
+
+from lxml import etree
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from .apps import current
+from .vision import center
+
+FIELDS = {"text": "text", "description": "content-desc", "resource_id": "resource-id", "class_name": "class"}
+FLAGS = ("clickable", "long-clickable", "checkable", "checked", "selected", "scrollable", "focused", "password")
+
+
+class UIError(Exception):
+    pass
+
+
+class Selector(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_min_length=1, str_max_length=512)
+    text: str | None = None
+    text_contains: str | None = None
+    description: str | None = None
+    resource_id: str | None = None
+    class_name: str | None = None
+    index: int | None = Field(None, ge=0, le=65535)
+
+    @model_validator(mode="after")
+    def validate_filters(self):
+        if not any(getattr(self, k) for k in (*FIELDS, "text_contains")):
+            raise ValueError("selector needs a filter")
+        return self
+
+
+def hierarchy(device):
+    raw = device.dump_hierarchy()
+    if "<!DOCTYPE" in raw:
+        raise UIError("invalid hierarchy")
+    try:
+        tree = etree.fromstring(raw.encode(), etree.XMLParser(resolve_entities=False, no_network=True))
+    except etree.XMLSyntaxError:
+        raise UIError("invalid hierarchy") from None
+    for field in tree.iter():
+        if field.get("password") == "true":
+            for child in field.iter():
+                child.text = None
+                for key in ("text", "content-desc", "hint", "hintText", "description", "value"):
+                    child.attrib.pop(key, None)
+    return tree
+
+
+def bounds(node):
+    coords = tuple(map(int, re.findall(r"-?\d+", node.get("bounds", ""))))
+    return coords if len(coords) == 4 else (0, 0, 0, 0)
+
+
+def visible(n):
+    l, t, r, b = bounds(n)
+    return n.get("visible-to-user") != "false" and r > max(l, 0) and b > max(t, 0)
+
+
+def compact(n):
+    item = {k: n.get(v)[:160] for k, v in FIELDS.items() if n.get(v)}
+    item["bounds"] = bounds(n)
+    flags = [k for k in FLAGS if n.get(k) == "true"]
+    if n.get("enabled") == "false":
+        flags.append("disabled")
+    if flags:
+        item["flags"] = flags
+    return item
+
+
+def summary(device, tree, region=None):
+    app = current(device)
+    nodes = [n for n in tree.iter() if visible(n)]
+    focused = next((n for n in nodes if n.get("focused") == "true"), None)
+    keyboard = device.adb_device.shell2(["dumpsys", "input_method"], timeout=3)
+    shown = re.search(r"\b(?:mInputShown|inputShown)=(true|false)", keyboard.output)
+    targets = []
+    for n in nodes:
+        if region:
+            x, y = center(bounds(n))
+            if not (region[0] <= x < region[2] and region[1] <= y < region[3]):
+                continue
+        if any(n.get(k) for k in ("text", "content-desc", "resource-id")) or any(
+                n.get(f) == "true" for f in FLAGS):
+            targets.append(compact(n))
+    return {**app, "keyboard": shown[1] == "true" if shown else None,
+            "dialog": any("dialog" in n.get("class", "").lower() or
+                          n.get("resource-id", "").endswith("/alertTitle") for n in nodes),
+            "focus": compact(focused) if focused is not None else None,
+            "targets": targets[:80], "truncated": len(targets) > 80}
+
+
+def match(tree, selector=None, xpath=None):
+    if (selector is None) == (xpath is None):
+        raise UIError("choose one selector or XPath")
+    if xpath is not None:
+        try:
+            nodes = tree.xpath(xpath, smart_strings=False)
+        except etree.XPathError:
+            raise UIError("invalid XPath") from None
+        if not isinstance(nodes, list) or any(not isinstance(n, etree._Element) for n in nodes):
+            raise UIError("XPath must return elements")
+        return [n for n in nodes if visible(n)]
+    nodes = [n for n in tree.iter() if visible(n)
+             and all(n.get(attr) == selector[key] for key, attr in FIELDS.items() if key in selector)
+             and selector.get("text_contains", "") in n.get("text", "")]
+    index = selector.get("index")
+    return nodes if index is None else nodes[index:index+1]
+
+
+def single(tree, **query):
+    found = match(tree, **query)
+    if len(found) != 1:
+        raise UIError("expected one visible target; specify selector.index or indexed XPath")
+    if found[0].get("enabled") == "false":
+        raise UIError("target disabled")
+    return center(bounds(found[0]))
+
+
+def wait_for(device, condition, timeout, package=None, **query):
+    deadline = time.monotonic() + timeout
+    while True:
+        if package:
+            active = current(device)["package"]
+            ok = bool(active) and (active == package) == (condition == "foreground")
+        else:
+            nodes = match(hierarchy(device), **query)
+            ok = {"visible": bool(nodes), "gone": not nodes,
+                  "focused": any(n.get("focused") == "true" for n in nodes)}[condition]
+        if ok:
+            return {"ok": True, "condition": condition}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise UIError("wait timeout")
+        time.sleep(min(.25, remaining))

@@ -13,7 +13,7 @@ private class Fake : Editor {
     var ignore = false
     var afterSelection = {}
     override var multiline = false
-    override var searchable = true
+    override var advertised: String? = "search"
     override fun current() = active
     override fun read() = if (readable) Field(text, start, end) else null
     override fun select(start: Int, end: Int): Boolean {
@@ -35,8 +35,7 @@ private class Fake : Editor {
         start = text.offsetByCodePoints(start, -count)
         return commit("")
     }
-    override fun search(): Boolean { actions++; return true }
-    override fun enter(): Boolean { actions++; return true }
+    override fun perform(action: String): Boolean { check(action == advertised); actions++; return true }
 }
 
 private fun encoded(s: String) = Base64.getUrlEncoder().withoutPadding().encodeToString(s.toByteArray())
@@ -78,11 +77,28 @@ fun main() {
     check(run(command("delete", "1")) == "unsupported")
     check(run(command("insert", "\n")) == "unsupported")
     check(run(command("search")) == "accepted")
+    check(run(command("enter")) == "unsupported")
+    editor.advertised = "enter"
     check(run(command("enter")) == "accepted" && editor.actions == 2)
     editor.multiline = true
     check(run(command("search")) == "unsupported")
     check(run(command("enter")) == "verified" && editor.text == "\n" && editor.actions == 2)
+    fun submit(name: String) = Command.parse("insert", args(++seq) +
+        mapOf("payload" to encoded("test"), "editor_action" to name))!!
+    check(run(submit("enter")) == "verified" && editor.text.endsWith("test\n"))
+    editor.multiline = false
+    for (name in listOf("send", "next", "go", "done", "search", "enter")) {
+        editor.advertised = null
+        val before = editor.commits
+        check(run(submit(name)) == "unsupported" && editor.commits == before)
+        editor.advertised = name
+        val request = submit(name)
+        val count = editor.actions
+        check(run(request) == "action_accepted")
+        check(run(request) == "duplicate" && editor.actions == count + 1)
+    }
     editor.readable = false
+    check(run(submit("enter")) == "unsupported")
     check(run(command("clear")) == "unsupported")
     check(run(command("insert", "x")) == "accepted")
     editor.readable = true

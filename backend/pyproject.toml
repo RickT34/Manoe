@@ -9,6 +9,7 @@ dependencies = [
     "uiautomator2>=3.4,<4",
     "adbutils>=2.9,<3",
     "pillow>=10",
+    "lxml>=5",
 ]
 
 [dependency-groups]

@@ -16,7 +16,8 @@ log = logging.getLogger("droidbox")
 QUEUE_SECONDS = 5
 MAX_WAITERS = 32
 LEASE_SECONDS = 30
-TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15}
+TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15,
+            "find": 15, "wait_for": 35, "app": 45}
 
 
 class Error(Exception):
@@ -271,6 +272,9 @@ class Lane:
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
                 if method == "input_text":
                     backend = args.get("method", "auto")
+                    action = args.get("editor_action", "none")
+                    if action != "none" and (not self.ime_allowed or backend == "clipboard" or not args["text"]):
+                        raise Error("editor_action_requires_ime_and_text", 422)
                     if backend == "ime" and not self.ime_allowed:
                         raise Error("ime_disabled", 422)
                     if self.ime_allowed and backend != "clipboard":
@@ -282,6 +286,7 @@ class Lane:
                             raise Error("device changed")
                         self.check()
                         args["method"] = "ime"
+                        args["editor_action"] = action
                     else:
                         args = {**args, "method": "clipboard"}
                 if not self.worker:

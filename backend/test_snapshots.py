@@ -39,9 +39,8 @@ class Device:
     def dump_hierarchy(self):
         return XML
 
-    def xpath(self, value):
-        assert value == "//*"
-        return SimpleNamespace(all=lambda: [SimpleNamespace(bounds=(80, 90, 240, 190))])
+    def app_current(self):
+        return {"package": "settings", "activity": ".Test"}
 
 
 class Local:
@@ -96,7 +95,7 @@ async def test_sdk_strict_arguments_before_dispatch(rig, monkeypatch, legacy):
         api = mcp.build(core)
     async with sdk(api) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == (12 if legacy else 10)
+        assert len(tools) == (15 if legacy else 11)
         for tool in tools:
             assert tool.inputSchema["additionalProperties"] is False
             rejected = await client.call_tool(tool.name, {"deviceId": "wrong"})
@@ -137,7 +136,7 @@ async def test_sdk_identity_race_with_identical_pixels(rig, monkeypatch, stage, 
 async def test_surface_and_compatibility(rig, monkeypatch):
     core, local, api = rig
     tools = {t.name: t.inputSchema for t in await api.list_tools()}
-    assert len(tools) == 10
+    assert len(tools) == 11
     assert tools["screenshot"]["properties"]["quality"]["default"] == "standard"
     assert tools["click"]["properties"]["wait_ms"]["default"] == 500
     for name in ("click", "swipe"):
@@ -147,10 +146,88 @@ async def test_surface_and_compatibility(rig, monkeypatch):
     assert worker.execute(local.device, "device_info", {})["width"] == 600
     monkeypatch.setenv("DROIDBOX_LEGACY_TOOLS", "1")
     compat = mcp.build(core)
-    assert {t.name for t in await compat.list_tools()} == set(tools) | {"window_size", "xpath_click"}
-    await compat.call_tool("xpath_click", {"xpath": "//*"})
-    await api.call_tool("click", {"xpath": "//*"})
+    assert {t.name for t in await compat.list_tools()} == set(tools) | {
+        "window_size", "xpath_click", "open_app", "xpath_find"}
+    await compat.call_tool("xpath_click", {"xpath": "//node[1]"})
+    await api.call_tool("click", {"xpath": "//node[1]"})
     assert local.device.jsonrpc.click.call_count == 2
+
+
+async def test_selectors_waits_and_redaction(rig):
+    _, local, api = rig
+    d = local.device
+    d.dump_hierarchy = lambda: """<hierarchy>
+        <node password="true" focused="true" bounds="[0,0][100,100]" text="private" content-desc="private"/>
+        <node text="Go" class="Button" resource-id="id/go" content-desc="Run" bounds="[100,100][200,200]"/>
+        <node text="Go" bounds="[200,200][300,300]"/>
+        </hierarchy>"""
+    d.adb_device = Mock()
+    d.adb_device.shell2.return_value.output = "mInputShown=true"
+    async with sdk(api) as c:
+        match = {"text_contains": "G", "description": "Run", "resource_id": "id/go", "class_name": "Button"}
+        result = await c.call_tool("find", {"selector": match})
+        assert result.structuredContent["result"][0]["text"] == "Go"
+        for args in [{"selector": {"text": "Go"}}, {"xpath": "//node"},
+                     {"selector": {"index": 0}}, {"selector": {"text": "Go", "typo": 1}},
+                     {"selector": match, "x": 0, "y": 0}]:
+            assert (await c.call_tool("click", args)).isError
+        d.jsonrpc.click.assert_not_called()
+        for args in [{"condition": "visible", "selector": match},
+                     {"condition": "focused", "xpath": "//node[1]"},
+                     {"condition": "gone", "selector": {"text": "missing"}},
+                     {"condition": "foreground", "package": "settings"},
+                     {"condition": "leave", "package": "other"}]:
+            assert not (await c.call_tool("wait_for", dict(args, timeout=0))).isError
+        assert (await c.call_tool("wait_for", {"condition": "gone", "selector": match, "timeout": 0})).isError
+        assert (await c.call_tool("wait_for", {"condition": "visible", "selector": match, "timeout": 31})).isError
+        for args in [{}, {"compact": True}]:
+            result = await c.call_tool("ui_tree", args)
+            assert not result.isError and "private" not in str(result)
+        assert result.structuredContent["keyboard"] and result.structuredContent["focus"]
+        shot = await c.call_tool("click", {"selector": {"text": "Go", "index": 1},
+                                          "observe": "screenshot", "include_ui": True,
+                                          "quality": "original", "wait_ms": 0})
+        d.jsonrpc.click.assert_called_once_with(250, 250)
+        assert shot.structuredContent["ui"]["activity"] == ".Test"
+        assert "private" not in str(shot.structuredContent)
+        img = Image.open(io.BytesIO(base64.b64decode(shot.content[0].data)))
+        assert img.getpixel((50, 50)) == (0, 0, 0)
+
+
+async def test_explicit_gestures_and_bounded_scrolling(rig, monkeypatch):
+    _, local, api = rig
+    d = local.device
+    d.jsonrpc.drag.return_value = d.jsonrpc.openQuickSettings.return_value = True
+    await api.call_tool("click", dict(x=4, y=5, gesture="long"))
+    d.jsonrpc.click.assert_called_once_with(4, 5, 800)
+    await api.call_tool("click", dict(x=1, y=2, gesture="double"))
+    assert d.jsonrpc.click.call_count == 3
+    await api.call_tool("swipe", dict(direction="left", distance=200, drag=True))
+    d.jsonrpc.drag.assert_called_once_with(400, 400, 200, 400, 100)
+    with pytest.raises(ToolError):
+        await api.call_tool("swipe", dict(direction="up", x1=5))
+    with pytest.raises(ToolError):
+        await api.call_tool("swipe", dict(direction="up", distance=800))
+    d.jsonrpc.swipe.assert_not_called()
+    result = await api.call_tool("swipe", dict(direction="up", scroll_to={"text": "missing"}))
+    assert result.structuredContent == dict(ok=True, found=False, swipes=1)
+    assert d.jsonrpc.swipe.call_count == 1
+    await api.call_tool("key", {"key": "quick_settings"})
+    d.jsonrpc.openQuickSettings.assert_called_once()
+
+
+async def test_app_contract_and_invalidation(rig):
+    _, local, api = rig
+    local.cache.catalog = Mock()
+    local.cache.catalog.run.return_value = {"ok": True}
+    async with sdk(api) as c:
+        for args in [dict(action="open", query="Zhihu"), dict(action="install", name="知乎"),
+                     dict(action="open", package="a;id"), dict(action="restart", package="com.a", name="A")]:
+            assert (await c.call_tool("app", args)).isError
+        assert local.log == []
+        shot = await c.call_tool("screenshot", {})
+        assert not (await c.call_tool("app", dict(action="open", name="知乎"))).isError
+        assert shot.structuredContent["snapshot_id"] not in local.cache.views
 
 
 @pytest.mark.parametrize("args", [

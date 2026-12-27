@@ -42,7 +42,7 @@ def bundle(output):
     code = values.get("code")
     if code == "ready" and re.fullmatch("[0-9a-f]{32}", values.get("focus", "")):
         return code, values["focus"]
-    if set(values) == {"code"} and code in REJECTIONS | {"verified", "accepted"}:
+    if set(values) == {"code"} and code in REJECTIONS | {"verified", "accepted", "action_accepted"}:
         return code, None
     raise InputError("unknown")
 
@@ -85,7 +85,18 @@ def dispatch(device, args):
             "--extra", "focus:s:" + args["focus"]]
     if args["payload"]:
         cmd += ["--extra", "payload:s:" + args["payload"]]
+    action = args.get("editor_action", "none")
+    if action != "none":
+        if action not in {"search", "done", "go", "next", "send", "enter"} or not args["payload"]:
+            raise InputError("unsupported")
+        cmd += ["--extra", "editor_action:s:" + action]
     code, _ = bundle(read(*cmd))
+    if action != "none":
+        if code in REJECTIONS:
+            raise InputError(code)
+        if code != "action_accepted" and not (action == "enter" and code == "verified"):
+            raise InputError("unknown")
+        return {"ok": True, "method": "ime", "status": code, "editor_action": action}
     if code not in ("verified", "accepted"):
         raise InputError(code if code in REJECTIONS else "unknown")
     return {"ok": True, "method": "ime", "status": code}
@@ -126,7 +137,7 @@ class Session:
             if "Success" not in await self.run("install", "-R", "--user", self.user, str(self.apk)):
                 raise InputError("install_failed")
             entry = await self.installed()
-        if not entry or not re.search(r"\bversionCode:1\b", entry):
+        if not entry or not re.search(r"\bversionCode:2\b", entry):
             raise InputError("incompatible_version")
         path = (await self.shell("pm", "path", "--user", self.user, PACKAGE)).removeprefix("package:")
         if not re.fullmatch(r"/data/app/[A-Za-z0-9~_.=+/-]+/base\.apk", path):

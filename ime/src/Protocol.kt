@@ -28,7 +28,7 @@ private fun decode(encoded: String): String? {
 
 internal class Command private constructor(
     val action: String, val id: String, val focus: String,
-    val text: String = "", val count: Int = 0
+    val text: String = "", val count: Int = 0, val editorAction: String? = null
 ) {
     companion object {
         fun parse(method: String, args: Map<String, String>): Command? {
@@ -40,9 +40,11 @@ internal class Command private constructor(
             if (!idPattern.matches(id) || !idPattern.matches(focus)) return null
             return when (method) {
                 "insert", "append", "replace" -> {
-                    if (args.size != 3) return null
+                    val action = args["editor_action"]
+                    if (action != null && action !in setOf("search", "done", "next", "go", "send", "enter")) return null
+                    if (args.size != (if (action == null) 3 else 4)) return null
                     val text = decode(args["payload"] ?: return null) ?: return null
-                    Command(method, id, focus, text)
+                    Command(method, id, focus, text, editorAction = action)
                 }
                 "delete" -> {
                     if (args.size != 3) return null
@@ -63,14 +65,13 @@ internal class Field(val text: String, val start: Int, val end: Int)
 
 internal interface Editor {
     val multiline: Boolean
-    val searchable: Boolean
+    val advertised: String?
     fun current(): Boolean
     fun read(): Field?
     fun select(start: Int, end: Int): Boolean
     fun commit(text: String): Boolean
     fun delete(count: Int): Boolean
-    fun search(): Boolean
-    fun enter(): Boolean
+    fun perform(action: String): Boolean
 }
 
 // Confined to the IME main looper. Only request IDs survive a call.
@@ -94,17 +95,21 @@ internal class Session(private val editor: Editor) {
 
         val action = cmd.action
         if (action == "search" || (action == "enter" && !editor.multiline)) {
-            if (action == "search" && (!editor.searchable || editor.multiline)) return Reply("unsupported")
+            if (action != editor.advertised) return Reply("unsupported")
             if (!valid()) return Reply("unknown")
-            val sent = if (action == "search") editor.search() else editor.enter()
+            val sent = editor.perform(action)
             return Reply(if (sent && valid()) "accepted" else "unknown")
         }
 
-        val text = if (action == "enter") "\n" else cmd.text
+        val follow = cmd.editorAction
+        val newline = follow == "enter" && editor.multiline
+        if (follow != null && !newline && follow != editor.advertised) return Reply("unsupported")
+        val text = if (action == "enter") "\n" else cmd.text + if (newline) "\n" else ""
         if (!editor.multiline && text.any { it == '\n' || it == '\r' }) return Reply("unsupported")
         val before = editor.read()
         if (!valid()) return Reply("unknown")
         if (before == null) {
+            if (follow != null) return Reply("unsupported")
             if (action != "insert" && action != "enter") return Reply("unsupported")
             return Reply(if (editor.commit(text) && valid()) "accepted" else "unknown")
         }
@@ -130,6 +135,12 @@ internal class Session(private val editor: Editor) {
         val sent = if (action == "delete") editor.delete(cmd.count) else editor.commit(text)
         if (!sent || !valid()) return Reply("unknown")
         val after = editor.read()
+        if (follow != null && !newline) {
+            // Never dispatch an editor action unless this request changed the expected field.
+            if (!valid() || after?.text != expected || before.text == expected ||
+                editor.advertised != follow) return Reply("unknown")
+            return Reply(if (editor.perform(follow)) "action_accepted" else "unknown")
+        }
         return when {
             !valid() -> Reply("unknown")
             after == null -> Reply("accepted")

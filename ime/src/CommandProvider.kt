@@ -28,7 +28,7 @@ class CommandProvider : ContentProvider() {
         if (!authorized(uid, dump == PackageManager.PERMISSION_GRANTED)) throw SecurityException()
 
         val cmd = try {
-            if (arg != null || (extras?.size() ?: 0) > 3) return result(Reply("invalid"))
+            if (arg != null || (extras?.size() ?: 0) > 4) return result(Reply("invalid"))
             val fields = mutableMapOf<String, String>()
             extras?.keySet()?.forEach { key ->
                 @Suppress("DEPRECATION")
