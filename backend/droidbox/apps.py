@@ -148,7 +148,17 @@ class Catalog:
             return {"package": package, "version_code": int(version[1]),
                     "labels": self.load(device, user, False).get(package, [])}
         if action in ("stop", "restart"):
+            installed = shell(device, "pm", "list", "packages", "--user", user, package)
+            if "package:" + package not in installed.splitlines():
+                raise AppError("package not found")
             shell(device, "am", "force-stop", "--user", user, package)
+            dump = shell(device, "dumpsys", "package", package)
+            section = re.search(r"(?m)^[ \t]*Package \[" + re.escape(package)
+                                + r"\][^\n]*\n([\s\S]*?)(?=^[ \t]*Package \[|\Z)", dump)
+            state = re.search(r"(?m)^[ \t]*User " + user + r":([^\n]*)", section[1]) if section else None
+            if not state or not all(re.search(r"\b" + flag + r"=true\b", state[1])
+                                    for flag in ("installed", "stopped")):
+                raise AppError("stop not confirmed")
         if action in ("open", "restart"):
             device.app_start(package)
             if not device.app_wait(package, timeout=10, front=True):

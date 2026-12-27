@@ -276,6 +276,47 @@ async def test_clients_zoom_and_swipe_mapping(rig):
         await api.call_tool("click", {"snapshot_id": sid, "x": 0, "y": 0})
 
 
+@pytest.mark.parametrize("raw", ["", None, "<hierarchy/>", "<hierarchy><node/></hierarchy>"])
+def test_gone_requires_usable_capture(raw):
+    from droidbox import ui
+    d = Device()
+    d.dump_hierarchy = lambda: raw
+    with pytest.raises(ui.UIError):
+        ui.wait_for(d, "gone", 1, selector={"text": "missing"})
+
+
+@pytest.mark.parametrize("condition", ["visible", "gone", "focused", "foreground", "leave"])
+def test_wait_rejects_late_success(monkeypatch, condition):
+    from droidbox import ui
+    d = Device()
+    times = iter([0, 0, 1.1])
+    monkeypatch.setattr(ui, "time", SimpleNamespace(monotonic=lambda: next(times)))
+    d.dump_hierarchy = lambda: '<node bounds="[0,0][99,99]" text="Go" focused="true"/>'
+    if condition in ("foreground", "leave"):
+        query = {"package": "settings" if condition == "foreground" else "other"}
+    else:
+        query = {"selector": {"text": "missing" if condition == "gone" else "Go"}}
+    with pytest.raises(ui.UIError, match="timeout"):
+        ui.wait_for(d, condition, 1, **query)
+
+
+def test_password_mask_survives_nested_crops_without_ui():
+    d, cache = Device(), Snapshots()
+    d.adb_device = Mock()
+    d.adb_device.shell2.return_value.output = ""
+    d.dump_hierarchy = lambda: '<node password="true" bounds="[120,140][200,200]"/>'
+    root = cache.screenshot(d, include_ui=True)
+    first = cache.screenshot(d, "original", region=[100, 100, 350, 350],
+                             snapshot_id=root["meta"]["snapshot_id"])
+    nested = cache.screenshot(d, "original", region=[25, 45, 85, 85],
+                              snapshot_id=first["meta"]["snapshot_id"])
+    def decode(shot):
+        return Image.open(io.BytesIO(base64.b64decode(shot["data"])))
+    assert decode(first).getpixel((0, 0)) == (255, 255, 255)
+    assert decode(first).getpixel((50, 60)) == (0, 0, 0)
+    assert decode(nested).getbbox() is None
+
+
 def test_status_labels_move_only_on_full_frame():
     d = Device((720, 1280))
     d.dump_hierarchy = lambda: '<node clickable="true" bounds="[10,8][74,40]"/>'

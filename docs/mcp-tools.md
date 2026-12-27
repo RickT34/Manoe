@@ -42,7 +42,7 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
   - 可选 `index`（从 `0` 开始的严格整数 `0..65535`），用于存在多个匹配项时定位单个节点。
 - `find` 与 `click(selector/xpath)` 仅匹配**可见**节点（`visible-to-user != "false"` 且边界有效），且自动脱敏所有 `password="true"` 节点及其子节点的文本与提示字段。
 - `click` 使用 `selector` 或 `xpath` 时要求恰好命中 **1 个**可见且未禁用的控件，否则拒绝（`expected one visible target; specify selector.index or indexed XPath` / `target disabled`）。
-- `wait_for` 仅执行只读轮询（最长 `timeout=30s`，Worker 超时 `35s`）：`foreground`/`leave` 检查前台包名；`visible`/`gone`/`focused` 检查选择器或 XPath。超时返回 `wait timeout`。
+- `wait_for` 仅执行只读轮询（最长 `timeout=30s`，Worker 超时 `35s`）。`foreground`/`leave` 检查前台包名，`visible`/`gone`/`focused` 检查选择器或 XPath。界面层级为空或不可用时返回错误。`timeout=0` 只检查一次，正超时值包含读取耗时，逾期结果返回 `wait timeout`。
 
 ## 应用管理（`app`）与白名单安装防护
 
@@ -51,7 +51,7 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
   - `list` / `running`：可选 `query`（对包名与本地化应用名做大小写不敏感子串过滤），返回 `{"apps": [{"package", "labels"}], "total": N}`（最多返回 200 条）。本地化标签通过临时推送 `/app/droidbox-ime.apk` 并执行 `app_process ... io.droidbox.ime.AppCatalog` 获取（默认语言 + 简体中文，与是否安装 IME 无关，按用户缓存 `30s`）。
 - **单应用目标动作**（必须传精确 `package` 或唯一本地化 `name` 之一，不可传 `query`）：
   - `info`：返回 `{"package", "version_code", "labels"}`。
-  - `open` / `stop` / `restart`：分别启动（等待前台确认最多 10 秒）、强制停止（`am force-stop`）或先停后启；支持 `observe`/`include_ui`。
+  - `open` / `stop` / `restart`：分别启动（等待前台确认最多 10 秒）、强制停止或先停后启。停止前核对当前用户已安装的完整包名，停止后核对该用户的 `stopped=true`。无法确认时，重启操作不会继续启动。支持 `observe`/`include_ui`。
 - **白名单本地 APK 安装（`action="install"`）**：
   - 仅接受 `package`（不可传 `name`/`query`），执行多项安全防护：
     1. 必须在 `.env` 中显式配置 `DROIDBOX_INSTALL_APKS=com.example.app=<64位小写sha256>`（每个包仅允许唯一条目）；
@@ -67,6 +67,7 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 - **洁净/标注模式（`annotate`）**：`false` 返回无叠加层的干净截图；`true` 叠加最多 24 个候选框并返回 `labels`（`T*` 控件、`V*` 视觉轮廓、`R*` 3×3 分区网格——**`R*` 仅用于 `region` 放大，不可点击**）。全屏标注避让顶部 4% 状态栏放置徽章，不偏移目标框。
 - **局部放大（`region` + `snapshot_id`）**：传 `snapshot_id` 时裁剪父快照并继承过期时间，`region` 可为父标签或父图像像素 `[left, top, right, bottom]`（JPEG 预设下最多放大 `4x`）；未传 `snapshot_id` 时按新截屏原生像素裁剪。
 - **联合 UI 摘要（`include_ui=true`）**：
+  - 父快照中的密码遮罩会传递到所有后续裁剪，包括未开启 `include_ui` 的多层裁剪。
   - 可用于 `screenshot` 或任意支持 `observe` 的动作工具（动作工具开启 `include_ui=true` 时 `observe` 不可为 `"none"`）。
   - 在 `structuredContent.ui` 中返回当前 `package`、`activity`、`keyboard`、`dialog`、`focus` 以及落在该区域内的 `targets`（最多 80 个，**`bounds` 始终为原生像素**）。
   - **隐私与一致性保护**：自动脱敏密码文本，并在输出图像上用纯黑矩形遮挡所有 `password="true"` 节点区域（若密码框边界无效则直接失败拒绝 `cannot mask password`）；若检查期间前台切换，返回 `foreground changed during inspection`。

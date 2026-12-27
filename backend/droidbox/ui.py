@@ -35,7 +35,7 @@ class Selector(BaseModel):
 
 def hierarchy(device):
     raw = device.dump_hierarchy()
-    if "<!DOCTYPE" in raw:
+    if not raw or "<!DOCTYPE" in raw:
         raise UIError("invalid hierarchy")
     try:
         tree = etree.fromstring(raw.encode(), etree.XMLParser(resolve_entities=False, no_network=True))
@@ -123,16 +123,21 @@ def single(tree, **query):
 def wait_for(device, condition, timeout, package=None, **query):
     deadline = time.monotonic() + timeout
     while True:
+        if timeout and time.monotonic() >= deadline:
+            raise UIError("wait timeout")
         if package:
             active = current(device)["package"]
             ok = bool(active) and (active == package) == (condition == "foreground")
         else:
-            nodes = match(hierarchy(device), **query)
+            tree = hierarchy(device)
+            if not any(visible(node) for node in tree.iter("node")):
+                raise UIError("hierarchy unavailable")
+            nodes = match(tree, **query)
             ok = {"visible": bool(nodes), "gone": not nodes,
                   "focused": any(n.get("focused") == "true" for n in nodes)}[condition]
-        if ok:
-            return {"ok": True, "condition": condition}
         remaining = deadline - time.monotonic()
+        if ok and (timeout == 0 or remaining > 0):
+            return {"ok": True, "condition": condition}
         if remaining <= 0:
             raise UIError("wait timeout")
         time.sleep(min(.25, remaining))

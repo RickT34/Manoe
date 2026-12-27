@@ -64,6 +64,30 @@ def test_package_injection_blocked(phone, package):
     phone.app_start.assert_not_called()
 
 
+@pytest.mark.parametrize("action", ["stop", "restart"])
+@pytest.mark.parametrize("state", [None, "", "User 0: installed=true stopped=false",
+                                   "User 1: installed=true stopped=true", "User 0: installed=false stopped=true"])
+def test_stop_unverified_never_launches(phone, action, state):
+    shell = phone.adb_device.shell2
+    def command(args, timeout):
+        responses = {"am": "0", "pm": "package:com.test.extra" if state is None else "package:com.test",
+                     "dumpsys": f"Package [com.test] (abc):\n  {state}\nPackage [other]:\n  User 0: installed=true stopped=true"}
+        return SimpleNamespace(returncode=0, output=responses[args[0]])
+    shell.side_effect = command
+    with pytest.raises(apps.AppError, match="package not found|stop not confirmed"):
+        apps.Catalog().run(phone, action, package="com.test")
+    assert sum(c.args[0][:2] == ["am", "force-stop"] for c in shell.call_args_list) == int(state is not None)
+    phone.app_start.assert_not_called()
+
+
+def test_restart_verified_stop(phone):
+    phone.adb_device.shell2.side_effect = [
+        SimpleNamespace(returncode=0, output=out) for out in
+        ["0", "0", "package:com.test", "", "  Package [com.test] (abc):\n    User 0: installed=true hidden=false stopped=true"]]
+    assert apps.Catalog().run(phone, "restart", package="com.test")["ok"]
+    phone.app_start.assert_called_once_with("com.test")
+
+
 def test_install_allowlist_and_integrity(phone, monkeypatch, tmp_path):
     package = "com.test"
     apk = tmp_path / "com.test.apk"

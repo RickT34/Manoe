@@ -63,6 +63,7 @@ class View:
     size: tuple
     labels: tuple
     boxes: tuple | None
+    masks: tuple = ()
 
     def point(self, point):
         x, y = check_point(point, self.size)
@@ -112,7 +113,7 @@ class Snapshots:
             expires, boxes = time.monotonic()+TTL, None
             parent = View(frame, state, expires, (0, 0, *frame.size), frame.size, (), None)
         box = parent.region if region is None else parent.crop(region)
-        output = frame.crop(box)
+        masks = set(parent.masks)
         details = None
         if include_ui:
             if snapshot_id is not None:
@@ -126,7 +127,15 @@ class Snapshots:
                     l, t, r, b = ui.bounds(n)
                     if l >= r or t >= b:
                         raise InvalidView("cannot mask password")
-                    ImageDraw.Draw(output).rectangle((l-box[0], t-box[1], r-box[0], b-box[1]), fill="black")
+                    masks.add((l, t, r, b))
+        # Apply inherited masks before both resampling and contour detection.
+        safe = frame
+        if masks:
+            safe = frame.copy()
+            draw = ImageDraw.Draw(safe)
+            for mask in masks:
+                draw.rectangle(mask, fill="black")
+        output = safe.crop(box)
         limit, level = PROFILES[quality]
         if limit:
             if region is not None and box != (0, 0, *frame.size):
@@ -144,7 +153,7 @@ class Snapshots:
                     boxes = controls(tree if include_ui else device.dump_hierarchy(), frame.size)
                 except Exception:
                     boxes = ()
-            proposals = propose(frame, box, (bounds for bounds, _ in boxes))
+            proposals = propose(safe, box, (bounds for bounds, _ in boxes))
             labels = tuple(annotate(output, box, proposals,
                                     full_frame=box == (0, 0, *frame.size)))
         buffer = io.BytesIO()
@@ -155,7 +164,7 @@ class Snapshots:
         if expires <= time.monotonic():
             raise InvalidView("snapshot expired")
         sid = secrets.token_hex(12)
-        self.views[sid] = View(frame, state, expires, box, output.size, labels, boxes)
+        self.views[sid] = View(frame, state, expires, box, output.size, labels, boxes, tuple(masks))
         while len(self.views) > CAPACITY or sum(
                 v.frame.width*v.frame.height for v in self.views.values()) > 32_000_000:
             self.views.popitem(last=False)
