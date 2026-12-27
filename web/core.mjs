@@ -1,0 +1,68 @@
+export const fileLimit = 8 << 20;
+
+export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:9000") {
+  const request = (path, method, body, timeout = 8000) => fetch(new URL(path, base), {
+    method, body, redirect: "error", signal: AbortSignal.timeout(timeout),
+    headers: { "Content-Type": method === "PUT" ? "application/octet-stream" : "application/json" },
+  });
+
+  async function json(path, method, data) {
+    const result = await request(path, method, JSON.stringify(data));
+    if (!result.ok) {
+      await result.body?.cancel();
+      throw new Error("Core rejected request");
+    }
+    return result.json();
+  }
+
+  return {
+    request,
+    async resolve(id) {
+      const devices = await json("/devices", "GET");
+      const device = devices.find(row => row.id === id);
+      if (!device?.enabled || !device.online || !device.serial) throw new Error("Unavailable");
+      return device.serial;
+    },
+    lease: (id, action, token) => json("/devices/" + id + "/" + action, "POST", { token }),
+  };
+}
+
+// Only these method/path pairs may cross the public HTTP boundary.
+export function route(method, url) {
+  if (url === "/api/devices" && method === "GET") return "/devices";
+  if (url === "/api/tcp" && ["POST", "DELETE"].includes(method)) return "/tcp";
+  const match = /^\/api(\/devices\/[a-f0-9]{32})(\/reconnect|\/files)?(?:\/([^/?#]+))?$/.exec(url);
+  if (!match) return;
+  const [, device, action, name] = match;
+  if (name) {
+    if (action !== "/files" || !["GET", "PUT"].includes(method)) return;
+    let decoded;
+    try { decoded = decodeURIComponent(name); } catch { return; }
+    if (!/^[\p{L}\p{N}_-][\p{L}\p{N}_ .()-]{0,127}$/u.test(decoded) || /[ .]$/.test(decoded)) return;
+    return device + action + "/" + encodeURIComponent(decoded);
+  }
+  if (!action && method === "PATCH") return device;
+  if (action === "/reconnect" && method === "POST") return device + action;
+  if (action === "/files" && method === "GET") return device + action;
+}
+
+export async function proxy(req, res, core) {
+  const path = route(req.method, req.url);
+  if (!path) return res.writeHead(404).end();
+  const limit = req.method === "PUT" ? fileLimit : 4096;
+  let length = 0;
+  const chunks = [];
+  for await (const chunk of req) {
+    length += chunk.length;
+    if (length > limit) return res.writeHead(413).end();
+    chunks.push(chunk);
+  }
+  const body = req.method === "GET" ? undefined : Buffer.concat(chunks);
+  const reply = await core.request(path, req.method, body, path.includes("/files") ? 40000 : 8000);
+  const download = reply.ok && req.method === "GET" && path.includes("/files/");
+  const bytes = Buffer.from(await reply.arrayBuffer());
+  if (download) res.setHeader("Content-Disposition", "attachment");
+  res.writeHead(reply.status, {
+    "Content-Type": download ? "application/octet-stream" : "application/json",
+  }).end(bytes);
+}

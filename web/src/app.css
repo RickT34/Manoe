@@ -1,0 +1,57 @@
+* { box-sizing: border-box }
+body { margin: 0; font: 14px/1.5 system-ui, sans-serif; color: #192a34; background: #f6f8fa }
+button, input { font: inherit; color: inherit; background: white; border: 1px solid #d8e0e5; border-radius: 6px; padding: 6px 10px }
+button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; white-space: nowrap }
+button:disabled { opacity: .45; cursor: default }
+button:enabled:hover { background: #eaf0f3; border-color: #99adb9 }
+button.primary, button.primary:hover { background: #087763; color: white; border-color: transparent }
+button.primary:hover { background: #056252 }
+.danger, button[title^="移除"], [role=alert] { color: #a83d23 }
+svg { width: 16px; height: 16px; flex: none }
+small { color: #657581; display: block; font-size: 12px }
+header, .tools, .identity, .actions, .options, nav, footer, .file, [role=alert] { display: flex; align-items: center; gap: 8px }
+.brand { background: white; padding: 14px max(4%, (100% - 1120px)/2); border-bottom: 1px solid #dce3e8; font-weight: 700; font-size: 18px }
+.brand svg { color: #087763; width: 25px; height: 25px }
+.brand small { margin-left: auto; font-weight: 500 }
+main { width: min(92%,1120px); margin: 30px auto }
+h1, h2, .tools span, .file span { margin: 0 auto 0 0; overflow-wrap: anywhere }
+h1 { font-size: 21px }
+h2 { font-size: 16px }
+nav { gap: 4px; margin: 18px 0; flex-wrap: wrap }
+nav button, .identity button, .options button, dialog header button { background: transparent; border-color: transparent; padding: 7px }
+nav button[aria-pressed=true], .options button[aria-pressed=true] { color: #036750; background: #ddefe9 }
+article { background: white; display: grid; grid-template-columns: minmax(0,1fr) 110px auto 128px; align-items: center; padding: 14px; gap: 16px; border-bottom: 1px solid #e3e8eb }
+.identity { overflow-wrap: anywhere }
+.identity > svg { width: 24px; height: 24px; color: #697f91 }
+.status b { font-weight: 600; font-size: 13px; color: #657581 }
+b[data-state=在线] { color: #087763 }
+b[data-state=忙碌], b[data-state=接管中] { color: #a55712 }
+.options { gap: 4px; flex-wrap: wrap }
+.empty { padding: 60px 0; display: grid; justify-items: center; gap: 12px; color: #657581 }
+.empty svg { width: 32px; height: 32px }
+dialog { color: inherit; padding: 18px; border: 0; border-radius: 8px; width: min(500px,96vw); overflow-wrap: anywhere }
+dialog::backdrop { background: #101c2a88 }
+dialog header { margin-bottom: 16px }
+dialog:has(canvas) { width: fit-content; min-width: min(340px,96vw) }
+input { width: 100%; margin-top: 8px }
+.file { padding: 10px 0; border-bottom: 1px solid #e3e8eb }
+.file small { flex: none }
+footer { justify-content: flex-end; margin-top: 16px; flex-wrap: wrap }
+canvas:not([hidden]) { display: block; margin: auto; max-width: 100%; max-height: 68dvh }
+canvas.interactive { touch-action: none; cursor: pointer; user-select: none }
+@media (max-width: 840px) {
+  article { grid-template-columns: 1fr auto; gap: 10px }
+  .options, .status { justify-self: end }
+  .status { text-align: right }
+}
+@media (max-width: 490px) {
+  main { margin-top: 18px }
+  article { padding: 10px; gap: 8px }
+  .actions, .options { grid-column: 1 / -1; justify-self: stretch }
+  .actions button, .options button { flex: 1 }
+  .options { justify-content: flex-end }
+  .options button { max-width: 80px }
+  button { padding: 8px }
+  nav button { flex: 1 0 28% }
+  dialog { padding: 12px }
+}
