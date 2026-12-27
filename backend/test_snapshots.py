@@ -196,6 +196,22 @@ async def test_clients_zoom_and_swipe_mapping(rig):
         await api.call_tool("click", {"snapshot_id": sid, "x": 0, "y": 0})
 
 
+def test_status_labels_move_only_on_full_frame():
+    d = Device((720, 1280))
+    d.dump_hierarchy = lambda: '<node clickable="true" bounds="[10,8][74,40]"/>'
+    cache = Snapshots()
+    full = cache.screenshot(d, "original", True)
+    sid = full["meta"]["snapshot_id"]
+    crop = cache.screenshot(d, "original", True, [0, 0, 720, 150], sid)
+    assert full["meta"]["labels"] == crop["meta"]["labels"]
+    assert cache.resolve(d, [], sid, "T01") == [(42, 24)]
+    for shot, y in [(full, 51), (crop, 8)]:
+        image = Image.open(io.BytesIO(base64.b64decode(shot["data"])))
+        assert image.getpixel((13, y+1)) != (255, 255, 255)
+        if shot is full:
+            assert image.crop((12, 10, 72, 38)).getextrema() == ((255, 255),) * 3
+
+
 def test_labels_overlap_blending_and_fallback():
     cache, d = Snapshots(), Device()
     ImageDraw.Draw(d.frame).rectangle((320, 450, 540, 570), outline="black", width=6)

@@ -144,7 +144,8 @@ class Snapshots:
                     boxes = controls(device.dump_hierarchy(), frame.size)
                 except Exception:
                     boxes = ()
-            labels = tuple(annotate(output, box, propose(frame, box, boxes)))
+            labels = tuple(annotate(output, box, propose(frame, box, boxes),
+                                    full_frame=box == (0, 0, *frame.size)))
         buffer = io.BytesIO()
         if level:
             output.save(buffer, "JPEG", quality=level)

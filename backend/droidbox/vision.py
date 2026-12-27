@@ -104,9 +104,10 @@ def propose(image, region, boxes):
     return sorted(picks, key=lambda p: (center(p[1])[1], center(p[1])[0]))
 
 
-def annotate(image, region, proposals):
+def annotate(image, region, proposals, *, full_frame=False):
     x, y, r, b = region
     w, h = image.size
+    safe_top = round(h * .04) if full_frame else 0
     draw = ImageDraw.Draw(image)
     font = ImageFont.load_default(size=max(11, min(26, max(w, h)//75)))
     palette = {"T": "#00e5bd", "V": "#ffd35c", "R": "#80bfff"}
@@ -122,7 +123,7 @@ def annotate(image, region, proposals):
         _, _, tw, th = draw.textbbox((0, 0), label, font=font)
         tw, th = tw+6, th+5
         for a, c in [(l, t), (right-tw, t), (l, bottom-th), (l, t-th), (right-tw, bottom-th)]:
-            a, c = max(0, min(a, w-tw)), max(0, min(c, h-th))
+            a, c = max(0, min(a, w-tw)), max(0, min(max(c, safe_top), h-th))
             tag = (a, c, a+tw, c+th)
             if not any(area(intersect(tag, prev)) for prev in used):
                 break
