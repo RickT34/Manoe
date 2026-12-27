@@ -28,6 +28,10 @@
 | `queue full` / `queue timeout`（HTTP `429`） | 单设备并发请求过多（队列上限 32）或等待超过 5 秒 | 串行发送针对同一设备的请求，稍后重试 |
 | `device disabled` / `device offline`（`409` / `503`） | 设备被停用或已掉线 | 在 Web 启用设备、尝试「重新连接」或检查 ADB 链路 |
 | `worker timeout/failed, outcome unknown`（`504` / `502`） | 操作超时或 Worker 崩溃，实际效果未知 | **不要盲目重试**；先调用 `screenshot` 或 `ui_tree` 确认界面状态 |
+| `ime_disabled` | 调用 `input_text(method="ime")` 但目标不在 `DROIDBOX_IME_TARGETS` | 仅在一次性 Redroid 场景于 `.env` 配置精确目标（如 `DROIDBOX_IME_TARGETS=redroid:5555`），或改用 `method="clipboard"` |
+| `untrusted_apk` / `incompatible_version` | 设备上已有不同测试签名或非 `versionCode:1` 的 `io.droidbox.ime`（常见于重建/升级 `core` 镜像后） | 卸载设备上旧的 `io.droidbox.ime`（或重置一次性 Redroid `./data/redroid`）后重试 |
+| `restore_pending`（HTTP `503`） | 上一次 IME 临时切换后的恢复未完成（如设备中途断连） | 待原传输通道恢复或重启 `core`；若设备仍停留在无界面 DroidBox IME，请在设备系统设置或通过 `adb shell ime set` 手动切回原输入法 |
+| `clipboard_unreadable` / `clipboard_write_failed` / `clipboard_restore_failed` / `no_editor` / `stale_focus` | 焦点未落在可编辑控件、剪贴板受限或焦点中途变化 | 先点击目标输入框确认获得焦点；密码框/自定义控件可能无法回读验证，检查截图后再操作 |
 
 ## Web 控制台与投屏问题
 

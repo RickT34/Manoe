@@ -37,7 +37,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 docker compose -f compose.yaml -f compose.build.yaml up --build -d
 ```
 
-> 构建 `web` 镜像时会自动下载 `scrcpy-server` v3.3.3 并校验 SHA-256。离线环境请先将已校验文件放入 `web/scrcpy-server` 后再执行构建。
+> 构建 `core` 镜像时会在构建阶段编译并打包测试签名的 `droidbox-ime.apk`（拉取并校验 `ime/toolchain.lock` 中的工具链，执行 JVM 单元测试）；构建 `web` 镜像时会自动下载 `scrcpy-server` v3.3.3 并校验 SHA-256。离线构建 `web` 前请先将已校验文件放入 `web/scrcpy-server`。
 
 #### 方式 B：GHCR 发布后使用预构建镜像
 
@@ -76,7 +76,8 @@ docker compose up -d
 | `MCP_PORT` | `8000` | 宿主机回环 MCP 监听端口（绑定 `127.0.0.1`） |
 | `WEB_PORT` | `8080` | 宿主机回环 Web 监听端口（绑定 `127.0.0.1`） |
 | `ADB_ADDRESSES` | 空 | 逗号或空格分隔的 `host:port` TCP ADB 地址列表（设备覆盖文件会覆盖此值） |
-| `WEB_ORIGIN` | 未设置 | 可选，仅给 `web` 服务配置：置于 HTTPS 认证反向代理后时填写精确公开 Origin（无末尾 `/`），代理需透传 `Host` 与 WebSocket 升级 |
+| `DROIDBOX_IME_TARGETS` | 空 | 可选，逗号或空格分隔的精确 ADB 目标列表，用于**显式启用** DroidBox IME（默认关闭；仅建议在一次性单台 Redroid 中设为 `redroid:5555`） |
+| `WEB_ORIGIN` | 未设置 | 可选，经 `compose.yaml` 透传给 `web`：置于 HTTPS 认证反向代理后时填写精确公开 Origin（无末尾 `/`），代理需透传 `Host` 与 WebSocket 升级 |
 
 ### 升级步骤
 
@@ -91,6 +92,8 @@ docker compose --profile web up -d
 docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --profile web up --build -d
 ```
 
+> **IME 测试签名升级注意**：`core` 镜像每次全新构建都会在临时 `tmpfs` 中生成新的测试签名密钥（不落盘进镜像），且 Core 拒绝覆盖安装并严格校验设备上已安装 APK 的 SHA-256 与 `versionCode:1`。重建或升级 `core` 后，若旧 Redroid/设备仍保留先前安装的 `io.droidbox.ime`，IME 输入会返回 `untrusted_apk` 或 `incompatible_version`，需先卸载 `io.droidbox.ime` 或重置一次性 Redroid 数据目录。
+
 ## 权限、安全与状态约束
 
 - **仅回环受信任访问，无认证**：`compose.yaml` 仅将 `8000` 与 `8080` 映射到 `127.0.0.1`。`web` 默认仅接受回环 `Host`/`Origin` 与同源请求；管理口 `9000` 与 ADB `5037` 不应暴露到宿主机公网。
@@ -104,7 +107,8 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 - **运行时状态与限制**：
   - 人工接管租约保存在 Core 内存中（TTL 30 秒，Web 持续续期），接管期间 MCP 工具与文件传输返回 `423`；
   - 文件传输仅限设备 `/storage/emulated/0/Download` 目录，单文件上限 `8 MiB`，不支持覆盖已有文件；
-  - 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**，由调用方先确认画面或 UI 状态。
+  - 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**，由调用方先确认画面或 UI 状态；
+  - `input_text` 默认使用经校验的剪贴板粘贴（会短暂覆盖剪贴板并尝试恢复）；DroidBox IME（v0.1）为按目标显式启用的测试签名组件，仅完成 JVM 与后端 mock 测试，**尚未完成真机/Android 端到端实测**，切勿将测试签名配置用于生产环境。
 
 ## 进阶文档
 
@@ -117,6 +121,6 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 DroidBox 仓库**尚未选定项目自身的开源许可证**（当前不包含项目 `LICENSE` 文件）。项目运行与构建依赖以下上游组件，均遵循各自原许可证：
 
-- **后端（`backend/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`pillow`（MIT-CMU）、Android Platform Tools `adb`（Apache-2.0）、`uv`（Apache-2.0 / MIT）。
+- **后端与 IME 构建（`backend/`、`ime/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`pillow`（MIT-CMU）、Android Platform Tools `adb`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
 - **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
 - **可选 Android 容器示例（`examples/`）**：`redroid/redroid`（Apache-2.0，基于 AOSP）。

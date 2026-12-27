@@ -17,6 +17,11 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 配置要点（`examples/compose.redroid.yaml`）：
 - 使用 `redroid/redroid:15.0.0-latest` 与 `privileged: true`。
 - 通过 `ADB_ADDRESSES: redroid:5555` 自动连接，Android 用户数据持久化在 `./data/redroid`。
+- **可选启用 DroidBox IME（仅推荐一次性单台 Redroid）**：默认关闭；如需在单台 Redroid 中试用 IME 文本输入，在 `.env` 中显式设置：
+  ```dotenv
+  DROIDBOX_IME_TARGETS=redroid:5555
+  ```
+  未设置时 `input_text(method="auto")` 保持使用剪贴板粘贴。`io.droidbox.ime` 为 v0.1 测试签名包（每次构建镜像密钥不同），请勿将其用于生产或个人真机，升级 `core` 镜像前/后若遇签名变更请卸载旧包或清理 `./data/redroid`。
 
 ## 2. 多台 Redroid
 

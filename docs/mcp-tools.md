@@ -21,7 +21,7 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 | `xpath_click` | `xpath`（1–4096 字符）, `device_id?` | `{"ok": true}` | 单次点击首个匹配节点的边界中心 |
 | `click` | `x`, `y`（整数 `0..65535`）, `device_id?` | `{"ok": true}` | 点击指定像素坐标 |
 | `swipe` | `x1`, `y1`, `x2`, `y2`（`0..65535`）, `duration`（`0 < d <= 10`，默认 `0.5`）, `device_id?` | `{"ok": true}` | 在指定时长（秒）内从 `(x1, y1)` 滑动到 `(x2, y2)` |
-| `input_text` | `text`（最长 16384 字符）, `clear`（默认 `false`）, `device_id?` | `{"ok": true}` | 向当前焦点输入框写入文本，可选先清空；单次执行不自动回退重试 |
+| `input_text` | `text`（最长 16384 字符；IME 模式限 1–8192 字节严格 UTF-8）, `clear`（默认 `false`）, `device_id?`, `method`（`"auto"` \| `"ime"` \| `"clipboard"`，默认 `"auto"`） | `CallToolResult`（见下方说明） | 向焦点输入框插入或清空替换文本；不自动重试也不自动切换输入方式 |
 | `key` | `key`（键名 `^[a-z0-9_]{1,48}$` 如 `home`/`back`/`enter`，或整数键码 `0..65535`）, `device_id?` | `{"ok": true}` | 按下 Android 系统按键 |
 | `open_app` | `package`（合法包名，最长 255 字符）, `device_id?` | `{"ok": true}` | 启动已安装应用并等待前台确认（最多 10 秒） |
 
@@ -38,3 +38,22 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 - `aliases` / `removable`：关联的传输别名列表，以及可通过 Web 移除的 TCP 地址列表。
 - `rpc` / `heartbeat`：最近一次 `probe`/`device_info` 的 RPC 状态（`unknown`、`ok`、`timeout`、`failed`）与 Unix 时间戳。
 - `busy` / `takeover`：当前是否有进行中的操作，以及是否被人工接管。
+- `transport_id`：当前已验证并绑定的实时 ADB 数字传输 ID（离线时为 `null`）。
+
+### `input_text` 模式、返回结构与限制
+
+- **输入模式（`method`）**：
+  - `"auto"`（默认）：若设备当前传输目标在 `DROIDBOX_IME_TARGETS` 中则使用 DroidBox IME，否则使用剪贴板粘贴。
+  - `"ime"`：强制使用 DroidBox IME；未加入 `DROIDBOX_IME_TARGETS` 时返回 `ime_disabled`。
+  - `"clipboard"`：强制使用剪贴板粘贴。
+- **结构化返回**：
+  - 成功：`{"ok": true, "method": "ime" | "clipboard", "status": "verified" | "accepted"}`。`verified` 表示回读结果与预期一致；`accepted` 仅出现在 IME 通道，表示编辑器已接收但未获全文回读证明（如密码框或不可读编辑器）。
+  - 失败（`isError: true`）：`{"ok": false, "code": "<静态错误码>", "retry": false}`，不返回敏感输入内容。
+- **剪贴板模式限制**：
+  - 非空输入前会读取旧剪贴板（不可读返回 `clipboard_unreadable`）、写入并校验（失败返回 `clipboard_write_failed`），粘贴后再回读焦点文本验证（密码框、自定义控件或文本原本已包含目标内容时可能因无法确认变化而返回 `unknown`）；
+  - 结束时仅当剪贴板内容仍为本次写入文本才恢复旧值，恢复异常返回 `clipboard_restore_failed`。
+- **IME 模式限制（v0.1 测试签名）**：
+  - 仅支持 `1..8192` 字节严格 UTF-8（或 `text=""` 且 `clear=true`）；单行输入框拒绝 CR/LF；`clear=false` 且空文本返回 `invalid_length`；
+  - 常见静态错误码：`ime_disabled`、`no_editor`、`stale_focus`、`not_ready`、`unsupported`、`invalid`、`duplicate`、`apk_missing`、`install_failed`、`incompatible_version`、`untrusted_apk`、`unknown_ime_state`、`enable_failed`、`preference_changed`、`selection_failed`、`provider_unavailable`、`device_changed`、`restore_pending`、`unknown`；
+  - IME 仅临时启用与切换并在操作结束（或 Core 退出）时恢复原输入法；若恢复失败，该设备通道会进入 `restore_pending` 并阻塞后续操作直至原传输通道恢复成功；
+  - 当前尚未完成真实 Android/Redroid 端到端实测，结果受系统框架与目标编辑器实现约束。

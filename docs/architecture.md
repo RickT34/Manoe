@@ -20,10 +20,15 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
   - `Core.monitor()` 每 2 秒轮询 `adb devices -l` 并读取 `getprop`。
   - 真实物理设备若具备有效硬件序列号（`ro.boot.serialno` / `ro.serialno`），USB 与 TCP 通道会合并到同一个稳定 `device_id`，并在重新验证通过前保持离线保护，防止错误绑定。
   - 模拟器与 Redroid（`ro.kernel.qemu=1` 或机型包含 `redroid`/`generic`/`ranchu`/`goldfish`/`emulator`）不合并硬件号，按规范化后的传输地址（如 `redroid:5555`）绑定。
+- **传输 ID 绑定（`adb.py`、`core.py`、`worker.py`）**：
+  - Core 为每台在线设备提取并校验 `adb devices -l` 中的数字 `transport_id`，所有 `adb` 子进程、Worker（`PinnedDevice`）与 Web 投屏均显式绑定到该 `transport_id`（禁止按 `serial` 静默重连或回退默认设备）；传输变更会立即使旧通道失效。
 - **每设备 FIFO 与一次性 Worker（`execution.py`、`worker.py`）**：
   - 每个逻辑设备对应一个 `Lane`，串行排队（FIFO）并独占一个隔离 Python 子进程（通过 `socketpair` 通信）。
   - Worker 内封装 `SingleCallDevice`，关闭 `uiautomator2` 断线自动重试同一 RPC 的行为，避免点击或输入被重复执行。
   - 任意超时、取消或非预期异常会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
+- **可选 DroidBox IME v0.1 生命周期与打包（`ime/`、`backend/droidbox/ime.py`、`backend/Dockerfile`）**：
+  - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=1`，无键盘 UI，Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
+  - **受控切换与恢复**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:1`，记录并临时切换为 DroidBox IME，获取 32 位 `focus` 令牌后经 Worker 执行单次 `content call`（携带随机 `request_id` 防重放，Base64 URL-safe 编码），最后在 `finally`（及 `Core.close()`）中通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。IME 尚未经过真机/Android 端到端实测。
 
 ### Web（`web/`，可选）
 
@@ -37,7 +42,8 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
 | 环节 | 数值 | 来源位置 |
 | --- | --- | --- |
 | 共享 ADB 启动等待 | 最多 `10s`（50 × 0.2s） | `backend/start.sh` |
-| 单次 `adb` CLI 子进程超时 | `4s` | `backend/droidbox/adb.py` |
+| 单次 `adb` CLI 子进程超时 | `4s`（`adb install` 为 `15s`） | `backend/droidbox/adb.py` |
+| IME Provider 主线程 / Worker shell / 恢复超时 | Provider `2.5s`，Worker shell `5s`，恢复 `8s`（`ready` 轮询 6 次 × `0.15s`） | `ime/README.md`, `backend/droidbox/ime.py`, `execution.py` |
 | 设备发现扫描周期 | `2s` | `backend/droidbox/core.py` |
 | TCP 目标断线重连退避 | `2s` 起步，指数退避至 `60s` | `backend/droidbox/core.py` |
 | 设备排队与旧 Worker 回收预算 | `5s`，队列上限 `32` | `backend/droidbox/execution.py` |
