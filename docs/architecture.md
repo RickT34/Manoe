@@ -22,15 +22,17 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
   - 模拟器与 Redroid（`ro.kernel.qemu=1` 或机型包含 `redroid`/`generic`/`ranchu`/`goldfish`/`emulator`）不合并硬件号，按规范化后的传输地址（如 `redroid:5555`）绑定。
 - **传输 ID 绑定（`adb.py`、`core.py`、`worker.py`）**：
   - Core 为每台在线设备提取并校验 `adb devices -l` 中的数字 `transport_id`，所有 `adb` 子进程、Worker（`PinnedDevice`）与 Web 投屏均显式绑定到该 `transport_id`（禁止按 `serial` 静默重连或回退默认设备）；传输变更会立即使旧通道失效。
-- **每设备 FIFO、一次性 Worker 与快照缓存（`execution.py`、`worker.py`、`snapshots.py`、`vision.py`）**：
+- **每设备 FIFO、一次性 Worker、UI/应用目录与快照缓存（`execution.py`、`worker.py`、`snapshots.py`、`vision.py`、`ui.py`、`apps.py`）**：
   - 每个逻辑设备对应一个 `Lane`，串行排队（FIFO）并独占一个隔离 Python 子进程（通过 `socketpair` 通信）。
   - Worker 内封装 `SingleCallDevice`，关闭 `uiautomator2` 断线自动重试同一 RPC 的行为，避免点击或输入被重复执行。
-  - 每个 Worker 维护独立的内存快照缓存 `Snapshots`（最多 4 张、总像素 ≤ 32M、单帧 ≤ 16MP、TTL `120s`，绝不跨设备或跨传输共享）：`screenshot` 支持 `low/standard/high/original` 画质、`T/V/R` 目标标注与父快照 `region` 裁剪；基于 `snapshot_id` 的 `click`/`swipe` 执行前按目标类型校验（默认必查包名/方向/分辨率/过期，`T*` 查控件签名与边界，`V*` 查局部像素，原始坐标允许像素变化；显式传 `strict_snapshot=true` 追加全屏与触点/路径像素校验）；任一变更操作入执行或 `_revision` 变化/Worker 退出即清空缓存。
-  - 动作参数 `observe`（`"screenshot"` / `"annotated"`）在原动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000ms`）单次固定等待后采集 1 帧截图（总预算 `10s + wait_ms`，不做自动稳态轮询，无 `settled` 字段）；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
+  - **脱敏 UI 树与选择器（`ui.py`）**：使用 `lxml`（禁用 DTD 与网络实体解析）解析 UI 树，自动清除所有 `password="true"` 节点及子节点文本/描述/提示；支撑 `ui_tree(compact=true)`、`find`、`wait_for`、`scroll_to`、`click(selector/xpath)` 与 `include_ui`（同时用纯黑矩形遮挡图像中的密码框，边界异常则拒绝返回）。
+  - **应用目录与本地 APK 审批安装（`apps.py`）**：每个 Worker 维护按 Android 用户隔离、TTL `30s` 的应用目录缓存，通过临时推送 `/app/droidbox-ime.apk` 并调用 `app_process ... io.droidbox.ime.AppCatalog` 读取默认与简体中文标签（无需安装 IME）；`app(action="install")` 仅接受 `DROIDBOX_INSTALL_APKS` 中声明精确 SHA-256 且位于 `/opt/droidbox/apks/<package>.apk` 的常规文件（`O_NOFOLLOW`、≤ 256 MiB、`aapt dump badging` 校验包名、`pm install -R` 拒绝覆盖）。
+  - **快照缓存（`snapshots.py`、`vision.py`）**：每个 Worker 维护独立的内存快照缓存 `Snapshots`（最多 4 张、总像素 ≤ 32M、单帧 ≤ 16MP、TTL `120s`，绝不跨设备或跨传输共享）：`screenshot` 支持 `low/standard/high/original` 画质、`T/V/R` 目标标注、父快照 `region` 裁剪与 `include_ui`；基于 `snapshot_id` 的 `click`/`swipe` 执行前按目标类型校验（默认必查包名/方向/分辨率/过期，`T*` 查控件签名与边界，`V*` 查局部像素，原始坐标允许像素变化；显式传 `strict_snapshot=true` 追加全屏与触点/路径像素校验）；任一变更操作入执行（含 `app` 的 `open`/`stop`/`restart`/`install`）或 `_revision` 变化/Worker 退出即清空缓存。
+  - **动作后延迟观察**：`observe`（`"screenshot"` / `"annotated"`，可选 `include_ui=true`）在原动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000ms`）单次固定等待后采集 1 帧截图（总预算 `10s + wait_ms`，不做自动稳态轮询，无 `settled` 字段）；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
   - 任意超时、取消或非预期异常会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
-- **可选 DroidBox IME v0.1 生命周期与打包（`ime/`、`backend/droidbox/ime.py`、`backend/Dockerfile`）**：
-  - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=1`，无键盘 UI，Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
-  - **受控切换、恢复与人工核验解阻**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:1`，临时切换为 DroidBox IME 并执行单次 `content call`，最后在 `finally`（及 `Core.close()`）通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。若传输已更换，需在设备上手动恢复原输入法后由管理员调用内部管理口 `POST /devices/{id}/recover-ime`（传当前 `transport_id`）只读核验解阻。IME 已在 Android 15 Redroid 多行测试框验证，测试签名仅限测试环境。
+- **可选 DroidBox IME v0.2.0 生命周期与打包（`ime/`、`backend/droidbox/ime.py`、`backend/Dockerfile`）**：
+  - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤，运行阶段安装 `adb` 与 `aapt`）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=2`，无键盘 UI，同时内含 `AppCatalog` 辅助类；Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
+  - **受控切换、编辑器动作与恢复**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:2`，临时切换为 DroidBox IME 并执行单次 `content call`（支持在写入验证通过后附带显式 `editor_action`），最后在 `finally`（及 `Core.close()`）通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。若传输已更换，需在设备上手动恢复原输入法后由管理员调用内部管理口 `POST /devices/{id}/recover-ime`（传当前 `transport_id`）只读核验解阻。测试签名仅限测试环境。
 
 ### Web（`web/`，可选）
 
@@ -52,8 +54,10 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
 | `screenshot` / `ui_tree` / `probe` 超时 | `10s` | `backend/droidbox/execution.py` |
 | 动作后观察（`observe`）超时与等待 | `10s + wait_ms`（最长 `12s`）；`wait_ms` 为 `0..2000ms`（默认 `500ms`）单次固定等待后采 1 帧，无自动稳态轮询 | `backend/droidbox/execution.py`, `snapshots.py`, `mcp.py` |
 | Worker 快照缓存限额 | TTL `120s`，上限 `4` 张，总像素 ≤ `32,000,000`，单帧 ≤ `16,777,216`（16MP），标注上限 `24` | `backend/droidbox/snapshots.py`, `vision.py` |
-| `xpath_find` / `xpath_click` 超时 | `15s` | `backend/droidbox/execution.py` |
-| 其余 Worker 操作默认超时 | `30s`（`open_app` 前台等待 `10s`，单次 JSON-RPC 默认 `10s`） | `backend/droidbox/execution.py`, `worker.py` |
+| `find` / `xpath_find` / `xpath_click` 超时 | `15s` | `backend/droidbox/execution.py` |
+| `wait_for` 超时与轮询间隔 | Worker 上限 `35s`；参数 `timeout` `0..30s`（默认 `5s`），每 `0.25s` 轮询 | `backend/droidbox/execution.py`, `mcp.py`, `ui.py` |
+| `app` 操作超时与目录/APK 限额 | Worker 上限 `45s`（shell `15s`，`aapt` `8s`，目录缓存 `30s`，APK 上限 `256 MiB`） | `backend/droidbox/execution.py`, `apps.py` |
+| 其余 Worker 操作默认超时 | `30s`（`app open/restart` 与 `open_app` 前台等待 `10s`，单次 JSON-RPC 默认 `10s`，键盘状态读取 `3s`） | `backend/droidbox/execution.py`, `worker.py`, `apps.py`, `ui.py` |
 | 空闲设备 RPC 探测周期 | `30s`（失败指数退避 `2s` → `64s`） | `backend/droidbox/execution.py` |
 | 人工接管租约 TTL | `30s` | `backend/droidbox/execution.py` |
 | 优雅停机超时 | `5s` | `backend/app.py` |

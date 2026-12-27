@@ -21,7 +21,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
   ```dotenv
   DROIDBOX_IME_TARGETS=redroid:5555
   ```
-  未设置时 `input_text(method="auto")` 保持使用剪贴板粘贴。`io.droidbox.ime` 为 v0.1 测试签名包（每次构建镜像密钥不同），请勿将其用于生产或个人真机，升级 `core` 镜像前/后若遇签名变更请卸载旧包或清理 `./data/redroid`。
+  未设置时 `input_text(method="auto")` 保持使用剪贴板粘贴。`io.droidbox.ime` 为 v0.2.0（`versionCode=2`）测试签名包（每次构建镜像密钥不同），请勿将其用于生产或个人真机，升级 `core` 镜像（尤其是从 `versionCode:1` 升级）前/后若遇版本或签名变更请卸载旧包或清理 `./data/redroid`。
 
 ## 2. 多台 Redroid
 
@@ -60,7 +60,18 @@ docker compose --profile web up -d
 | --- | --- | --- | --- |
 | `./data/core` | `core:/data` | `devices.sqlite3`（设备 ID、名称、启停、别名） | 备份前建议先 `docker compose stop core` |
 | `./data/adb` | `core:/root/.android` | ADB 密钥对（`adbkey` / `adbkey.pub`） | **务必保留**；删除后物理机/TCP 设备需重新点击授权 |
+| `./data/apks` | `core:/opt/droidbox/apks:ro` | 可选，管理员预置的本地待装 APK（`<package>.apk`） | 只读挂载，须与 `.env` 中 `DROIDBOX_INSTALL_APKS=package=<sha256>` 一致才可由 `app(action="install")` 安装 |
 | `./data/redroid*` | `redroid*:/data` | Redroid 系统与应用数据 | 删除并重建容器可恢复出厂状态 |
+
+若需允许 MCP `app(action="install")` 安装某个本地 APK（仅限尚未安装的目标包）：
+
+```bash
+mkdir -p data/apks
+cp /path/to/demo.apk data/apks/com.example.demo.apk
+sha256sum data/apks/com.example.demo.apk
+# 将输出的小写 64 位摘要写入 .env：
+# DROIDBOX_INSTALL_APKS=com.example.demo=<64位小写sha256>
+```
 
 - 仓库 `.gitignore` 已忽略 `/data/`、`.env` 与 `/compose.override.y*ml`，避免将本机密钥和用户数据误提交到 Git。
 - Web 文件传输仅读写 Android 设备的 `/storage/emulated/0/Download` 目录，单文件不超过 `8 MiB`，不允许覆盖同名文件，文件名仅允许字母、数字、中文、空格与 `_ . ( ) -`（且不能以空格或 `.` 结尾）。

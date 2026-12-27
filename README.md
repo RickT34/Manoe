@@ -77,7 +77,8 @@ docker compose up -d
 | `WEB_PORT` | `8080` | 宿主机回环 Web 监听端口（绑定 `127.0.0.1`） |
 | `ADB_ADDRESSES` | 空 | 逗号或空格分隔的 `host:port` TCP ADB 地址列表（设备覆盖文件会覆盖此值） |
 | `DROIDBOX_IME_TARGETS` | 空 | 可选，逗号或空格分隔的精确 ADB 目标列表，用于**显式启用** DroidBox IME（默认关闭；仅建议在一次性单台 Redroid 中设为 `redroid:5555`） |
-| `DROIDBOX_LEGACY_TOOLS` | `0` | 设为 `1` 时恢复旧版兼容工具名 `window_size` 与 `xpath_click`（默认关闭，仅暴露合并后的 10 个默认工具） |
+| `DROIDBOX_LEGACY_TOOLS` | `0` | 设为 `1` 时恢复 4 个旧版兼容工具名（`open_app`、`xpath_find`、`window_size`、`xpath_click`，总计 15 个）；默认仅暴露 11 个默认工具 |
+| `DROIDBOX_INSTALL_APKS` | 空 | 可选，逗号分隔的 `package=<64位小写sha256>` 白名单；仅允许通过 `app(action="install")` 安装 `./data/apks/<package>.apk`（只读挂载至 `/opt/droidbox/apks:ro`） |
 | `WEB_ORIGIN` | 未设置 | 可选，经 `compose.yaml` 透传给 `web`：置于 HTTPS 认证反向代理后时填写精确公开 Origin（无末尾 `/`），代理需透传 `Host` 与 WebSocket 升级 |
 
 ### 升级步骤
@@ -93,7 +94,7 @@ docker compose --profile web up -d
 docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --profile web up --build -d
 ```
 
-> **IME 测试签名升级注意**：`core` 镜像每次全新构建都会在临时 `tmpfs` 中生成新的测试签名密钥（不落盘进镜像），且 Core 拒绝覆盖安装并严格校验设备上已安装 APK 的 SHA-256 与 `versionCode:1`。重建或升级 `core` 后，若旧 Redroid/设备仍保留先前安装的 `io.droidbox.ime`，IME 输入会返回 `untrusted_apk` 或 `incompatible_version`，需先卸载 `io.droidbox.ime` 或重置一次性 Redroid 数据目录。
+> **IME 测试签名与 v0.2.0 升级注意**：`core` 镜像每次全新构建都会在临时 `tmpfs` 中生成新的测试签名密钥（不落盘进镜像），且当前 Core 拒绝覆盖安装并严格校验设备上已安装 `io.droidbox.ime` 的 `versionCode:2`（`0.2.0`）与 APK SHA-256。从旧版 `versionCode:1` 升级或重建 `core` 镜像后，若旧 Redroid/设备仍保留先前安装的 `io.droidbox.ime`，IME 输入会返回 `incompatible_version` 或 `untrusted_apk`，需先卸载旧包（`adb uninstall io.droidbox.ime`）或重置一次性 Redroid 数据目录。
 
 ## 权限、安全与状态约束
 
@@ -104,6 +105,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 - **持久化状态**：
   - `./data/core/devices.sqlite3` 保存设备稳定 ID、自定义名称、启停状态及别名；
   - `./data/adb` 挂载为 `/root/.android`，保存 ADB 密钥对（删除会导致物理机/TCP 设备要求重新授权）；
+  - `./data/apks` 以只读方式挂载为 `/opt/droidbox/apks:ro`，仅用于存放经 `DROIDBOX_INSTALL_APKS` 声明 SHA-256 的本地待装 APK（拒绝软链接，校验包名与 256 MiB 上限，禁止覆盖已安装应用）；
   - `./data/redroid*` 保存 Redroid Android 用户数据。
 - **运行时状态与限制**：
   - 人工接管租约保存在 Core 内存中（TTL 30 秒，Web 持续续期），接管期间 MCP 工具与文件传输返回 `423`；
@@ -114,7 +116,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 ## 进阶文档
 
-- [MCP 工具参考](docs/mcp-tools.md)：默认 10 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、视觉快照、标注缩放与动作后观察
+- [MCP 工具参考](docs/mcp-tools.md)：默认 11 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、应用管理与白名单安装、选择器/等待、`include_ui` 联合观察、手势与 IME 编辑器动作
 - [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、快照校验失效机制与完整超时/限额表
 - [设备与存储示例](docs/examples.md)：单/多 Redroid、USB、TCP 接入与数据目录管理
 - [故障排查](docs/troubleshooting.md)：Binder、ADB 授权、接管冲突、投屏与文件传输常见问题
@@ -123,6 +125,6 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 DroidBox 仓库**尚未选定项目自身的开源许可证**（当前不包含项目 `LICENSE` 文件）。项目运行与构建依赖以下上游组件，均遵循各自原许可证：
 
-- **后端与 IME 构建（`backend/`、`ime/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`pillow`（MIT-CMU）、Android Platform Tools `adb`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
+- **后端与 IME 构建（`backend/`、`ime/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
 - **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
 - **可选 Android 容器示例（`examples/`）**：`redroid/redroid`（Apache-2.0，基于 AOSP）。
