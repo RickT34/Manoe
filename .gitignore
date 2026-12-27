@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+/compose.override.y*ml
+/data/
+/secrets/
+*.pem
+*.key
+adbkey*
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+*.log

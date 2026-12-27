@@ -1,0 +1,9 @@
+# Copy to compose.override.yaml for Linux USB passthrough and hotplug.
+services:
+  core:
+    environment:
+      ADB_ADDRESSES: ""
+    volumes:
+      - /dev/bus/usb:/dev/bus/usb
+    device_cgroup_rules:
+      - "c 189:* rwm"

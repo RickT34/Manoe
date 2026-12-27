@@ -1,0 +1,11 @@
+# Copy to compose.override.yaml on a Linux host with Binder support.
+services:
+  core:
+    environment:
+      ADB_ADDRESSES: redroid:5555
+  redroid:
+    image: redroid/redroid:12.0.0-latest
+    privileged: true
+    restart: unless-stopped
+    volumes:
+      - ./data/redroid:/data

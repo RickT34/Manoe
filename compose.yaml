@@ -1,0 +1,26 @@
+services:
+  core:
+    image: ${IMAGE_NAMESPACE:-droidbox}/core:${VERSION:-0.1.0}
+    init: true
+    restart: unless-stopped
+    environment:
+      ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
+    volumes:
+      - ./data/core:/data
+      - ./data/adb:/root/.android
+    ports:
+      - "127.0.0.1:${MCP_PORT:-8000}:8000"
+    expose:
+      - "9000"
+      - "5037"
+
+  web:
+    image: ${IMAGE_NAMESPACE:-droidbox}/web:${VERSION:-0.1.0}
+    profiles: [web]
+    restart: unless-stopped
+    depends_on: [core]
+    environment:
+      CORE_API_URL: http://core:9000
+      ADB_SERVER_SOCKET: tcp:core:5037
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8080}:8080"
