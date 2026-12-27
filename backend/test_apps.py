@@ -53,7 +53,7 @@ def test_chinese_catalog_and_exact_mutation_refresh(phone):
     assert phone.adb_device.sync.push.call_count == 1
     apps_.run(phone, "open", name="知乎")
     phone.app_start.assert_called_once_with("com.zhihu.android")
-    assert phone.adb_device.sync.push.call_count == 1
+    assert phone.adb_device.sync.push.call_count == 2
     phone.apps.append({"package": "com.fake", "labels": ["知乎"]})
     for name in ("知乎", "知"):
         with pytest.raises(apps.AppError, match="exact"):
@@ -63,22 +63,35 @@ def test_chinese_catalog_and_exact_mutation_refresh(phone):
                    for call in phone.adb_device.shell2.call_args_list)
 
 
-def test_warm_label_check_and_invalidation(phone):
+@pytest.mark.parametrize("action", ["open", "stop", "restart"])
+def test_label_only_duplicate_blocks_mutation(phone, action):
+    phone.apps.append({"package": "com.second", "labels": ["Other"]})
+    catalog = apps.Catalog()
+    assert catalog.run(phone, "list", query="知乎")["total"] == 1
+    phone.apps[1]["labels"] = ["知乎"]
+    with pytest.raises(apps.AppError, match="expected one exact app name"):
+        catalog.run(phone, action, name="知乎")
+    phone.app_start.assert_not_called()
+    assert not any(c.args[0][:2] == ["am", "force-stop"]
+                   for c in phone.adb_device.shell2.call_args_list)
+
+
+def test_read_only_warm_label_check_and_invalidation(phone):
     catalog = apps.Catalog()
     catalog.run(phone, "list")
     for _ in range(5):
-        catalog.run(phone, "open", name="知乎")
+        catalog.run(phone, "info", name="知乎")
     assert phone.adb_device.sync.push.call_count == 1
     phone.path = "/data/app/reinstalled"
-    catalog.run(phone, "open", name="知乎")
+    catalog.run(phone, "info", name="知乎")
     phone.config = "config: en-rUS"
-    catalog.run(phone, "open", name="Zhihu")
+    catalog.run(phone, "info", name="Zhihu")
     catalog.expires = 0
-    catalog.run(phone, "open", name="Zhihu")
+    catalog.run(phone, "info", name="Zhihu")
     assert phone.adb_device.sync.push.call_count == 4
     phone.config = "malformed"
-    catalog.run(phone, "open", name="Zhihu")
-    catalog.run(phone, "open", name="Zhihu")
+    catalog.run(phone, "info", name="Zhihu")
+    catalog.run(phone, "info", name="Zhihu")
     assert phone.adb_device.sync.push.call_count == 6
 
 
@@ -99,8 +112,8 @@ def test_installed_helper_reused_only_with_current_digest(phone, verified, monke
     phone.adb_device.shell2.side_effect = command
     catalog = apps.Catalog()
     catalog.run(phone, "list")
-    catalog.expires = 0
-    catalog.run(phone, "list")
+    catalog.run(phone, "open", name="Zhihu")
+    assert sum(c.args[0][0] == "env" for c in phone.adb_device.shell2.call_args_list) == 2
     assert phone.adb_device.sync.push.call_count == (0 if verified else 2)
     assert sum(c.args[0][0] == "sha256sum" for c in phone.adb_device.shell2.call_args_list) == 2
 

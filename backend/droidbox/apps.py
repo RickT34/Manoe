@@ -116,8 +116,8 @@ class Catalog:
         self.labels = {}
         self.stamp = None
 
-    def load(self, device, user, validate):
-        warm = self.user == user and time.monotonic() < self.expires
+    def load(self, device, user, validate, *, fresh=False):
+        warm = not fresh and self.user == user and time.monotonic() < self.expires
         if warm and not validate:
             return self.labels
         stamp = fingerprint(device, user)
@@ -175,7 +175,8 @@ class Catalog:
                     and any(needle in s.casefold() for s in [pkg, *names])]
             return {"apps": rows[:200], "total": len(rows)}
         if name is not None:
-            labels = self.load(device, user, True)
+            # Package paths, versions and device configuration can stay fixed as labels change.
+            labels = self.load(device, user, validate=True, fresh=action != "info")
             matches = [pkg for pkg, names in labels.items() if name in names]
             if len(matches) != 1:
                 raise AppError("expected one exact app name")
