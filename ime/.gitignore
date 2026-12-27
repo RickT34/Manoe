@@ -1,0 +1,10 @@
+/build/
+*.jks
+*.keystore
+*.p12
+*.apk
+*.jar
+*.dex
+*.idsig
+*.class
+*.zip
