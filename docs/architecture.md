@@ -25,8 +25,8 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
 - **每设备 FIFO、一次性 Worker 与快照缓存（`execution.py`、`worker.py`、`snapshots.py`、`vision.py`）**：
   - 每个逻辑设备对应一个 `Lane`，串行排队（FIFO）并独占一个隔离 Python 子进程（通过 `socketpair` 通信）。
   - Worker 内封装 `SingleCallDevice`，关闭 `uiautomator2` 断线自动重试同一 RPC 的行为，避免点击或输入被重复执行。
-  - 每个 Worker 维护独立的内存快照缓存 `Snapshots`（最多 4 张、总像素 ≤ 32M、单帧 ≤ 16MP、TTL `120s`，绝不跨设备或跨传输共享）：`screenshot` 支持 `low/standard/high/original` 画质、`T/V/R` 目标标注与父快照 `region` 裁剪；基于 `snapshot_id` 的 `click`/`swipe` 执行前校验画面与局部触点防漂移；任一变更操作入执行或 `_revision` 变化/Worker 退出即清空缓存。
-  - 动作参数 `observe`（`"screenshot"` / `"annotated"`）在原动作完成且 IME/剪贴板恢复后于 `OBSERVATION_TIMEOUT`（`13s`）内等待 `wait_ms` 并尝试稳态采样；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
+  - 每个 Worker 维护独立的内存快照缓存 `Snapshots`（最多 4 张、总像素 ≤ 32M、单帧 ≤ 16MP、TTL `120s`，绝不跨设备或跨传输共享）：`screenshot` 支持 `low/standard/high/original` 画质、`T/V/R` 目标标注与父快照 `region` 裁剪；基于 `snapshot_id` 的 `click`/`swipe` 执行前按目标类型校验（默认必查包名/方向/分辨率/过期，`T*` 查控件签名与边界，`V*` 查局部像素，原始坐标允许像素变化；显式传 `strict_snapshot=true` 追加全屏与触点/路径像素校验）；任一变更操作入执行或 `_revision` 变化/Worker 退出即清空缓存。
+  - 动作参数 `observe`（`"screenshot"` / `"annotated"`）在原动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000ms`）单次固定等待后采集 1 帧截图（总预算 `10s + wait_ms`，不做自动稳态轮询，无 `settled` 字段）；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
   - 任意超时、取消或非预期异常会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
 - **可选 DroidBox IME v0.1 生命周期与打包（`ime/`、`backend/droidbox/ime.py`、`backend/Dockerfile`）**：
   - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=1`，无键盘 UI，Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
@@ -50,7 +50,7 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
 | TCP 目标断线重连退避 | `2s` 起步，指数退避至 `60s` | `backend/droidbox/core.py` |
 | 设备排队与旧 Worker 回收预算 | `5s`，队列上限 `32` | `backend/droidbox/execution.py` |
 | `screenshot` / `ui_tree` / `probe` 超时 | `10s` | `backend/droidbox/execution.py` |
-| 动作后观察（`observe`）超时与稳态等待 | 总预算 `13s`；基础等待 `wait_ms`（`0..2000ms`，默认 `500ms`）+ 稳态检测 `1.6s`（最多 5 × `120ms`） | `backend/droidbox/execution.py`, `snapshots.py`, `mcp.py` |
+| 动作后观察（`observe`）超时与等待 | `10s + wait_ms`（最长 `12s`）；`wait_ms` 为 `0..2000ms`（默认 `500ms`）单次固定等待后采 1 帧，无自动稳态轮询 | `backend/droidbox/execution.py`, `snapshots.py`, `mcp.py` |
 | Worker 快照缓存限额 | TTL `120s`，上限 `4` 张，总像素 ≤ `32,000,000`，单帧 ≤ `16,777,216`（16MP），标注上限 `24` | `backend/droidbox/snapshots.py`, `vision.py` |
 | `xpath_find` / `xpath_click` 超时 | `15s` | `backend/droidbox/execution.py` |
 | 其余 Worker 操作默认超时 | `30s`（`open_app` 前台等待 `10s`，单次 JSON-RPC 默认 `10s`） | `backend/droidbox/execution.py`, `worker.py` |
