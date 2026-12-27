@@ -34,6 +34,10 @@ def verify_target(data, uid, serial):
             or r.get("online") is not True or r.get("enabled") is not True or r.get("adb") != "device"
             or r.get("takeover") is not False or r.get("restore_pending") is not False):
         raise Stop("identity_or_availability")
+    transport = r.get("transport_id")
+    if not isinstance(transport, str) or not re.fullmatch(r"[1-9][0-9]*", transport):
+        raise Stop("invalid_transport")
+    return transport
 
 
 def listener(port):
@@ -76,7 +80,7 @@ class Runner:
         self.uid = uid
         self.serial = f"127.0.0.1:{redroid_port}"
         self.package = None
-        self.listed = self.verified = False
+        self.transport = self.product = None
         self.times = defaultdict(list)
         self.errors = Counter()
         self.samples = []
@@ -84,9 +88,20 @@ class Runner:
         self.bursts = 0
 
     async def call(self, session, key):
+        await self._request(session, "gate")
+        if key == "gate":
+            return
+        if key not in ("info", "recovery"):
+            await self._request(session, "product")
+            # A transport can change while device_info is in flight.
+            await self._request(session, "gate")
+        await self._request(session, key)
+
+    async def _request(self, session, key):
         start = monotonic()
         requests = {
             "gate": ("device_list", {}),
+            "product": ("device_info", {}),
             "info": ("device_info", {}),
             "invalid": ("device_info", {}),
             "recovery": ("device_info", {}),
@@ -99,8 +114,6 @@ class Runner:
         }
         tool, args = requests[key]
         if key != "gate":
-            if not self.verified and (key != "info" or not self.listed):
-                raise Stop("missing_identity")
             args["device_id"] = BAD if key == "invalid" else self.uid
         try:
             async with asyncio.timeout(10):
@@ -115,15 +128,20 @@ class Runner:
             elif result.isError:
                 raise ValueError
             elif key == "gate":
-                verify_target(data, self.uid, self.serial)
-                self.listed = True
-            elif key in ("info", "recovery"):
-                if not re.fullmatch(r"redroid(?:_[a-z0-9_]+)?", str(data.get("productName", ""))):
+                transport = verify_target(data, self.uid, self.serial)
+                if self.transport is not None and transport != self.transport:
+                    raise Stop("transport_changed")
+                self.transport = transport
+            elif key in ("product", "info", "recovery"):
+                product = data.get("productName")
+                if not isinstance(product, str) or not re.fullmatch(r"redroid(?:_[a-z0-9_]+)?", product):
                     raise Stop("not_redroid")
+                if self.product is not None and self.product != product:
+                    raise Stop("product_changed")
+                self.product = product
                 self.package = data["current_app"]["package"]
                 if not self.package or not data["width"] or not data["height"]:
                     raise ValueError
-                self.verified = True
             elif key == "current":
                 if not data.get("package"):
                     raise ValueError
@@ -144,7 +162,7 @@ class Runner:
         except Exception as exc:
             kind = "timeout" if isinstance(exc, (TimeoutError, httpx.TimeoutException)) else "unexpected"
             self.errors[key + "." + kind] += 1
-            if key in ("gate", "info", "invalid", "recovery") or sum(self.errors.values()) >= 8:
+            if key in ("gate", "product", "info", "invalid", "recovery") or sum(self.errors.values()) >= 8:
                 raise Stop("call_failed")
             return
         self.times[key].append(1000 * (monotonic() - start))
@@ -152,8 +170,7 @@ class Runner:
     async def exercise(self, sessions, seconds, rate, root):
         sample(root, self.samples)
         for s in sessions:
-            await self.call(s, "gate")
-        await self.call(sessions[0], "info")
+            await self.call(s, "info")
         self.times.clear()
         self.started = monotonic()
         deadline = self.started + seconds
@@ -167,13 +184,12 @@ class Runner:
             s = sessions[i % len(sessions)]
             count = 1
             if i and i % len(MIX) == 0:
-                await self.call(s, "gate")
                 sample(root, self.samples)
                 async with asyncio.TaskGroup() as group:
                     for client, op in zip(sessions, ("current", "compact", "image")):
                         group.create_task(self.call(client, op))
                 self.bursts += 1
-                count = 4
+                count = 3
             else:
                 await self.call(s, key)
                 if key == "invalid":
@@ -203,7 +219,8 @@ class Runner:
             await self.exercise(sessions, seconds, rate, root)
 
     def report(self, status):
-        good = [v for k, times in self.times.items() if k not in ("invalid", "gate") for v in times]
+        good = [v for k, times in self.times.items()
+                if k not in ("invalid", "gate", "product") for v in times]
         resources = {name: dict(first=v[0], peak=max(v), last=v[-1])
                      for name, v in zip(("rss_kib", "fds", "children"), zip(*self.samples))}
         return dict(status=status, elapsed_s=round(monotonic()-self.started, 2),
@@ -241,7 +258,7 @@ def main(argv=None):
     parser.add_argument("--mcp-port", type=int, required=True)
     parser.add_argument("--redroid-port", type=int, required=True)
     parser.add_argument("--seconds", type=int, required=True, help="20 to 86400")
-    parser.add_argument("--rate", type=float, default=1.5, help="Aggregate calls per second, 1 to 2")
+    parser.add_argument("--rate", type=float, default=1.5, help="Workload calls/s excluding checks, 1 to 2")
     parser.add_argument("--output", type=Path, required=True, help="New file outside the checkout")
     args = parser.parse_args(argv)
     if not re.fullmatch("[0-9a-f]{32}", args.device_id):

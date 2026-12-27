@@ -20,11 +20,18 @@ uv run --directory backend --locked python redroid_soak.py --run \
   --output "${TMPDIR:-/tmp}/droidbox-soak-$(date +%s).json"
 ```
 
-Use 20 to 86400 seconds and `--rate` 1 to 2 (default 1.5 aggregate requests/s).
-Three MCP sessions mix reads, bursts and invalid-ID recovery. The runner checks
-the singleton ID and alias before testing and at each burst, and verifies the
-Redroid product on device-info reads. It exits nonzero on unexpected errors.
+Use 20 to 86400 seconds and `--rate` 1 to 2 (default 1.5 workload calls/s).
+Three MCP sessions mix reads, bursts and invalid-ID recovery. The runner pins
+the first positive transport ID and exact Redroid product. Before each read,
+including each burst member, it checks the singleton ID, alias and transport.
+Device-info reads verify the product directly. Other operations get an extra
+product check and a second inventory check just before dispatch. A missing or
+changed identity stops the run. A reconnect requires a new run.
+
+MCP checks and workload calls are separate requests. Keep Core isolated because
+a device could change after the final check. Identity checks add traffic beyond
+the workload rate. The runner exits nonzero on unexpected errors.
 The single private JSON report contains counts, elapsed time and p50/p95 for
-successful reads, excluding preflight, inventory checks and expected rejections.
+successful reads, excluding preflight, identity checks and expected rejections.
 Linux listener RSS, descriptors and child counts are optional. Screenshots, UI
 content, identifiers, package names and raw errors stay out of the report.
