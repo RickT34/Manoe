@@ -12,6 +12,7 @@ class Simulation:
     def __init__(self):
         self.events = []
         self.block = asyncio.Event()
+        self.started = asyncio.Event()
         self.reap = asyncio.Event()
         self.reap.set()
 
@@ -28,6 +29,7 @@ class Simulation:
             async def call(self, method, args):
                 sim.events.append((serial, method))
                 if method == "slow":
+                    sim.started.set()
                     await sim.block.wait()
                 if method == "fail":
                     raise ConnectionError("private contents")
@@ -76,6 +78,7 @@ async def test_reap_and_never_replay(monkeypatch, reason, caplog):
                                          {"text": "private contents"}))
     await asyncio.sleep(0)
     if reason == "cancel":
+        await asyncio.wait_for(sim.started.wait(), 1)
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
@@ -90,6 +93,26 @@ async def test_reap_and_never_replay(monkeypatch, reason, caplog):
     assert [op for _, op in sim.events] == [
         "start", "fail" if reason == "fail" else "slow", "reaped", "start", "next"]
     assert "private contents" not in caplog.text
+
+
+async def test_disconnect_interrupts_active_and_discards_old_queued_work():
+    sim = Simulation()
+    lane = sim.lane("old")
+    async with asyncio.timeout(2):
+        active = asyncio.create_task(lane.call("slow", {}))
+        await sim.started.wait()
+        queued = asyncio.create_task(lane.call("queued", {}))
+        await asyncio.sleep(0)
+        assert len(lane.waiters) == 1
+        lane.bind(None, True)
+        lane.bind("new", True, "new")
+        for task in (active, queued):
+            with pytest.raises(Error, match="device changed"):
+                await task
+        assert not lane.active and not lane.waiters and lane.inflight is None
+        await lane.call("recovered", {})
+    assert sim.events == [("old", "start"), ("old", "slow"), ("old", "reaped"),
+                          ("new", "start"), ("new", "recovered")]
 
 
 @pytest.mark.parametrize("claim", [False, True])

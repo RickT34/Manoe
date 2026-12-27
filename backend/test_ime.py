@@ -4,6 +4,7 @@ import asyncio
 import base64
 import hashlib
 import re
+import shlex
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -51,6 +52,24 @@ class Android:
             return "Success"
         assert argv[2] == "shell"
         cmd = argv[3:]
+        if len(cmd) == 1 and ime._SEPARATOR in cmd[0]:
+            return "\n__DROIDBOX_NEXT__\n".join(
+                self.probe(tuple(shlex.split(part))) for part in cmd[0].split(ime._SEPARATOR))
+        if cmd[0] == "ime":
+            assert cmd[2:4] == ("--user", "10")
+            if cmd[1] == "enable":
+                self.enabled.add(cmd[-1])
+            if cmd[1] == "disable":
+                self.enabled.remove(cmd[-1])
+            if cmd[1] == "set":
+                if cmd[-1] == OLD:
+                    self.restoring.set()
+                    await self.allow_restore.wait()
+                self.current = cmd[-1]
+            return ""
+        return self.probe(cmd)
+
+    def probe(self, cmd):
         if cmd == ("am", "get-current-user"):
             return "10"
         if cmd == ("dumpsys", "input_method"):
@@ -65,26 +84,12 @@ class Android:
             if cmd[-1] == "android_id":
                 return self.android_id
             return self.current if cmd[-1] == "default_input_method" else ":".join(self.enabled)
-        if cmd[0] == "ime":
-            assert cmd[2:4] == ("--user", "10")
-            if cmd[1] == "enable":
-                self.enabled.add(cmd[-1])
-            if cmd[1] == "disable":
-                self.enabled.remove(cmd[-1])
-            if cmd[1] == "set":
-                if cmd[-1] == OLD:
-                    self.restoring.set()
-                    await self.allow_restore.wait()
-                self.current = cmd[-1]
-            return ""
         assert cmd == tuple(ime.provider("10", "ready"))
         return f"Result: Bundle[{{focus={TOKEN}, code=ready}}]"
 
     def shell2(self, cmd, timeout):
-        if cmd[0] == "am":
-            out = "10"
-        elif cmd[0] == "dumpsys":
-            out = self.focus
+        if cmd == ime._FOCUS:
+            out = "10\n__DROIDBOX_NEXT__\n" + self.focus
         else:
             assert cmd[:2] == ["content", "call"]
             self.mutations.append(cmd)
@@ -259,6 +264,36 @@ def test_limits_and_validation():
             ime.Session(None, invalid)
 
 
+async def test_warm_ime_round_trips_and_remote_verification(rig):
+    lane, device = rig
+    device.version = 2
+    await lane.call("input_text", ARGS)
+    # Baseline: 23 parent invocations. No mutations share a batch.
+    assert len(device.calls) <= 17
+    assert [a[4] for a in device.calls if a[3] == "ime"] == ["enable", "set", "set", "disable"]
+    device.digest = "unexpected"
+    with pytest.raises(Error, match="untrusted_apk"):
+        await lane.call("input_text", ARGS)
+    assert len(device.mutations) == 1
+    assert sum(a[3] == "sha256sum" for a in device.calls) == 2
+
+
+def test_digest_cache_replacement_and_partial_probe(tmp_path):
+    local = tmp_path / "local.apk"
+    local.write_bytes(b"alpha")
+    original = ime.apk_digest(local)
+    hits = ime._digest.cache_info().hits
+    assert ime.apk_digest(local) == original
+    assert ime._digest.cache_info().hits == hits + 1
+    replacement = tmp_path / "other.apk"
+    replacement.write_bytes(b"bravo")
+    replacement.replace(local)
+    assert ime.apk_digest(local) != original
+    for bad in ("", "only one", "one\n__DROIDBOX_NEXT__\n", "one\n__DROIDBOX_NEXT__\ntwo\n__DROIDBOX_NEXT__\nthree"):
+        with pytest.raises(ime.InputError, match="invalid_probe"):
+            ime.split_probe(bad, 2)
+
+
 @pytest.mark.parametrize("action", ["search", "done", "next", "go", "send", "enter"])
 async def test_explicit_editor_action_only_once(rig, action):
     lane, device = rig
@@ -404,7 +439,7 @@ async def test_preference_change_during_restore(rig, monkeypatch):
 
     async def switch(*cmd):
         reply = await run(*cmd)
-        if device.mutations and "enabled_input_methods" in cmd:
+        if device.mutations and "enabled_input_methods" in cmd[-1]:
             device.current = OTHER
         return reply
 

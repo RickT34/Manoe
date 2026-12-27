@@ -67,6 +67,7 @@ class Lane:
         self.pending_clip = None
         self.restoring = None
         self.worker = None
+        self.inflight = None
         self.reaping = None
         self.active = False
         self.waiters = deque()
@@ -112,9 +113,23 @@ class Lane:
             self.recycle()
 
     def recycle(self):
+        if self.inflight is not None:
+            self.inflight.cancel()
         if self.worker:
             self.reaping = asyncio.create_task(self.worker.close())
             self.worker = None
+
+    async def exchange(self, method, args):
+        # Closing a socket alone may leave an asyncio reader waiting until timeout.
+        task = self.inflight = asyncio.create_task(self.worker.call(method, args))
+        try:
+            return await task
+        except asyncio.CancelledError:
+            if asyncio.current_task().cancelling():
+                raise
+            raise Error("device changed, outcome unknown") from None
+        finally:
+            self.inflight = None
 
     async def reaped(self):
         if self.reaping:
@@ -152,7 +167,7 @@ class Lane:
         if not self.worker:
             self.worker = self.factory(transport)
         try:
-            await self.worker.call("clipboard_restore", {"previous": previous, "text": text})
+            await self.exchange("clipboard_restore", {"previous": previous, "text": text})
         except BaseException:
             self.recycle()
             raise
@@ -293,14 +308,14 @@ class Lane:
                     self.worker = self.factory(self.transport_id)
                 if method == "input_text" and args["method"] == "clipboard" and args["text"]:
                     transport = self.transport_id
-                    previous = await self.worker.call("clipboard_snapshot", {})
+                    previous = await self.exchange("clipboard_snapshot", {})
                     self.check()
                     if transport != self.transport_id or not self.worker:
                         raise Error("device changed")
                     args["previous"] = previous
                     if previous != args["text"]:
                         self.pending_clip = (transport, previous, args["text"])
-                result = await self.worker.call(method, args)
+                result = await self.exchange(method, args)
             if observation is not None:
                 result = dict(result, action_completed=True)
                 try:
@@ -310,7 +325,7 @@ class Lane:
                     if revision != self.epoch or self.worker is None:
                         raise Error("device changed")
                     async with asyncio.timeout(TIMEOUTS["screenshot"] + observation["wait_ms"] / 1000):
-                        frame = await self.worker.call("screenshot", dict(observation, _revision=revision))
+                        frame = await self.exchange("screenshot", dict(observation, _revision=revision))
                     if not frame.get("data") or not frame["meta"].get("snapshot_id") or not frame["mime"]:
                         raise Error("invalid observation")
                     if revision != self.epoch:

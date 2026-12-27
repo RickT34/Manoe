@@ -300,6 +300,20 @@ def test_wait_rejects_late_success(monkeypatch, condition):
         ui.wait_for(d, condition, 1, **query)
 
 
+def test_include_ui_uses_one_metadata_probe(monkeypatch):
+    d = Device()
+    d.adb_device = Mock()
+    d.adb_device.shell2.return_value = SimpleNamespace(
+        returncode=0, output="activity dump\n__DROIDBOX_IME__\nmInputShown=true")
+    parse = Mock(return_value={"package": "settings", "activity": ".Test", "pid": 100})
+    monkeypatch.setattr("uiautomator2._parse_foreground_app", parse)
+    d.app_current = Mock(side_effect=AssertionError("redundant app probe"))
+    meta = Snapshots().screenshot(d, include_ui=True)["meta"]["ui"]
+    assert meta["keyboard"] and meta["activity"] == ".Test" and "pid" not in meta
+    parse.assert_called_once_with("activity dump")
+    d.adb_device.shell2.assert_called_once()
+
+
 def test_password_mask_survives_nested_crops_without_ui():
     d, cache = Device(), Snapshots()
     d.adb_device = Mock()

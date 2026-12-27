@@ -3,8 +3,11 @@
 import asyncio
 import base64
 import hashlib
+import os
 import re
 import secrets
+import shlex
+from functools import lru_cache
 from pathlib import Path
 
 PACKAGE = "io.droidbox.ime"
@@ -16,6 +19,39 @@ REJECTIONS = {"not_ready", "stale_focus", "unsupported", "invalid", "duplicate"}
 
 class InputError(Exception):
     """Only static codes may cross the process boundary."""
+
+
+def _stamp(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=4)
+def _digest(path, stamp):
+    with path.open("rb") as source:
+        digest = hashlib.file_digest(source, "sha256").hexdigest()
+        if _stamp(os.fstat(source.fileno())) != stamp:
+            raise InputError("apk_changed")
+    return digest
+
+
+def apk_digest(path):
+    before = _stamp(path.stat())
+    digest = _digest(path, before)
+    if _stamp(path.stat()) != before:
+        raise InputError("apk_changed")
+    return digest
+
+
+# Each subcommand is a fixed probe. One failed probe fails the entire batch.
+_SEPARATOR = " && echo __DROIDBOX_NEXT__ && "
+_FOCUS = "am get-current-user" + _SEPARATOR + "dumpsys input_method"
+
+
+def split_probe(reply, count):
+    parts = reply.split("\n__DROIDBOX_NEXT__\n")
+    if len(parts) != count or not all(p.strip() for p in parts):
+        raise InputError("invalid_probe")
+    return tuple(p.strip() for p in parts)
 
 
 def edit_args(text, clear):
@@ -77,8 +113,11 @@ def dispatch(device, args):
             raise InputError("unknown")
         return result.output.strip()
 
-    if (read("am", "get-current-user") != user or
-            list(editor(read("dumpsys", "input_method"))) != args["editor"]):
+    probe = shell(_FOCUS, timeout=5)
+    if probe.returncode:
+        raise InputError("unknown")
+    active, dump = split_probe(probe.output, 2)
+    if active != user or list(editor(dump)) != args["editor"]:
         raise InputError("stale_focus")
     cmd = provider(user, args["action"])
     cmd += ["--extra", "request_id:s:" + secrets.token_hex(16),
@@ -142,18 +181,25 @@ class Session:
         path = (await self.shell("pm", "path", "--user", self.user, PACKAGE)).removeprefix("package:")
         if not re.fullmatch(r"/data/app/[A-Za-z0-9~_.=+/-]+/base\.apk", path):
             raise InputError("untrusted_apk")
-        digest = hashlib.sha256(self.apk.read_bytes()).hexdigest()
+        digest = await asyncio.to_thread(apk_digest, self.apk)
         if not (await self.shell("sha256sum", path)).startswith(digest + " "):
             raise InputError("untrusted_apk")
 
     async def setting(self, key):
         return await self.shell("settings", "--user", self.user, "get", "secure", key)
 
+    async def settings(self, *keys):
+        script = _SEPARATOR.join(shlex.join(["settings", "--user", self.user, "get", "secure", key])
+                                 for key in keys)
+        return split_probe(await self.shell(script), len(keys))
+
     async def selected(self):
         return await self.setting("default_input_method")
 
     async def identify(self):
-        android_id = await self.setting("android_id")
+        return self.identity_digest(await self.setting("android_id"))
+
+    def identity_digest(self, android_id):
         if (not re.fullmatch("[0-9a-f]{16}", android_id)
                 or android_id in {"0000000000000000", "9774d56d682e549c"}):
             return None
@@ -172,7 +218,10 @@ class Session:
         return await other.enabled() == self.original_enabled
 
     async def enabled(self):
-        value = await self.setting("enabled_input_methods")
+        return self.enabled_set(await self.setting("enabled_input_methods"))
+
+    @staticmethod
+    def enabled_set(value):
         if not value or value == "null":
             raise InputError("unknown_ime_state")
         return {entry.split(";")[0] for entry in value.split(":")}
@@ -182,24 +231,28 @@ class Session:
 
     async def prepare(self, text, clear):
         args = edit_args(text, clear)
-        self.user = await self.shell("am", "get-current-user")
+        self.user, dump = split_probe(await self.shell(_FOCUS), 2)
         if not re.fullmatch("[0-9]{1,9}", self.user):
             raise InputError("invalid_user")
-        original = editor(await self.shell("dumpsys", "input_method"))
+        original = editor(dump)
         await self.setup()
-        self.previous = await self.selected()
-        enabled = await self.enabled()
+        self.previous, value, android_id = await self.settings(
+            "default_input_method", "enabled_input_methods", "android_id")
+        enabled = self.enabled_set(value)
         self.original_enabled = enabled
-        self.identity = await self.identify()
+        self.identity = self.identity_digest(android_id)
         if not COMPONENT_RE.fullmatch(self.previous) or self.previous not in enabled:
             raise InputError("unknown_ime_state")
         if COMPONENT not in enabled:
             self.enabled_here = True
             await self.change("enable", COMPONENT)
-            if COMPONENT not in await self.enabled():
+            value, selected = await self.settings("enabled_input_methods", "default_input_method")
+            if COMPONENT not in self.enabled_set(value):
                 raise InputError("enable_failed")
+        else:
+            selected = await self.selected()
         if self.previous != COMPONENT:
-            if await self.selected() != self.previous:
+            if selected != self.previous:
                 raise InputError("preference_changed")
             self.selected_here = True
             await self.change("set", COMPONENT)
@@ -220,14 +273,16 @@ class Session:
         self.check_binding = None
         if not (self.enabled_here or self.selected_here):
             return
-        if self.selected_here and await self.selected() == COMPONENT:
-            if self.previous not in await self.enabled():
+        value, selected = await self.settings("enabled_input_methods", "default_input_method")
+        if self.selected_here and selected == COMPONENT:
+            if self.previous not in self.enabled_set(value):
                 raise InputError("restore_pending")
             if await self.selected() == COMPONENT:
                 await self.change("set", self.previous)
-            if await self.selected() == COMPONENT:
+            value, selected = await self.settings("enabled_input_methods", "default_input_method")
+            if selected == COMPONENT:
                 raise InputError("restore_pending")
-        if self.enabled_here and COMPONENT in await self.enabled():
+        if self.enabled_here and COMPONENT in self.enabled_set(value):
             if await self.selected() == COMPONENT:
                 raise InputError("restore_pending")
             await self.change("disable", COMPONENT)

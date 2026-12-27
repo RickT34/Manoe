@@ -67,9 +67,10 @@ class Registry:
                 WHERE serial=?
             """, (serial,)).fetchone()
             # Keep the saved binding offline until getprop can verify the transport.
-            if old and old["hardware"] and not hardware:
-                return None
-            known = self.db.execute("SELECT id FROM devices WHERE hardware=?", (hardware,)).fetchone()
+            if old and not hardware:
+                return None if old["hardware"] else old["id"]
+            known = (self.db.execute("SELECT id FROM devices WHERE hardware=?", (hardware,)).fetchone()
+                     if hardware else None)
             if known:
                 device_id = known["id"]
             elif old and (not hardware or old["hardware"] in (None, hardware)):

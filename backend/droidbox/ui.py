@@ -71,12 +71,25 @@ def compact(n):
     return item
 
 
+def foreground_and_keyboard(device):
+    from uiautomator2 import _parse_foreground_app
+
+    result = device.adb_device.shell2(
+        "dumpsys activity activities && echo __DROIDBOX_IME__ && dumpsys input_method", timeout=6)
+    activities, marker, ime = result.output.partition("\n__DROIDBOX_IME__\n")
+    app = _parse_foreground_app(activities) if marker and not result.returncode else None
+    if not marker or result.returncode:
+        ime = device.adb_device.shell2(["dumpsys", "input_method"], timeout=3).output
+    # Preserve the SDK window-focus fallback on nonstandard Android builds.
+    foreground = {k: app.get(k) for k in ("package", "activity")} if app else current(device)
+    shown = re.search(r"\b(?:mInputShown|inputShown)=(true|false)", ime)
+    return foreground, shown[1] == "true" if shown else None
+
+
 def summary(device, tree, region=None):
-    app = current(device)
+    app, keyboard = foreground_and_keyboard(device)
     nodes = [n for n in tree.iter() if visible(n)]
     focused = next((n for n in nodes if n.get("focused") == "true"), None)
-    keyboard = device.adb_device.shell2(["dumpsys", "input_method"], timeout=3)
-    shown = re.search(r"\b(?:mInputShown|inputShown)=(true|false)", keyboard.output)
     targets = []
     for n in nodes:
         if region:
@@ -86,7 +99,7 @@ def summary(device, tree, region=None):
         if any(n.get(k) for k in ("text", "content-desc", "resource-id")) or any(
                 n.get(f) == "true" for f in FLAGS):
             targets.append(compact(n))
-    return {**app, "keyboard": shown[1] == "true" if shown else None,
+    return {**app, "keyboard": keyboard,
             "dialog": any("dialog" in n.get("class", "").lower() or
                           n.get("resource-id", "").endswith("/alertTitle") for n in nodes),
             "focus": compact(focused) if focused is not None else None,

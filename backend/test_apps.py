@@ -17,10 +17,16 @@ def phone(tmp_path, monkeypatch):
     monkeypatch.setattr(apps, "DIRECTORY", tmp_path)
     d = Mock()
     d.apps = [{"package": "com.zhihu.android", "labels": ["Zhihu", "知乎"]}]
+    d.config = "config: zh-rCN"
+    d.path = "/data/app/one"
     d.app_list_running.return_value = ["com.zhihu.android"]
 
     def command(args, timeout):
-        if args[0] == "env":
+        if isinstance(args, str):
+            assert args.startswith("cmd package list packages -f --show-versioncode --user 0")
+            packages = [f"package:{d.path}/base.apk={app['package']} versionCode:42" for app in d.apps]
+            output = "\n".join([*packages, "__CONFIG__", d.config])
+        elif args[0] == "env":
             assert args[-2:] == ["io.droidbox.ime.AppCatalog", "0"]
             output = json.dumps(d.apps)
         elif args[:2] == ["am", "get-current-user"]:
@@ -47,6 +53,7 @@ def test_chinese_catalog_and_exact_mutation_refresh(phone):
     assert phone.adb_device.sync.push.call_count == 1
     apps_.run(phone, "open", name="知乎")
     phone.app_start.assert_called_once_with("com.zhihu.android")
+    assert phone.adb_device.sync.push.call_count == 1
     phone.apps.append({"package": "com.fake", "labels": ["知乎"]})
     for name in ("知乎", "知"):
         with pytest.raises(apps.AppError, match="exact"):
@@ -54,6 +61,48 @@ def test_chinese_catalog_and_exact_mutation_refresh(phone):
     assert phone.app_start.call_count == 1
     assert not any(call.args[0][:2] == ["am", "force-stop"]
                    for call in phone.adb_device.shell2.call_args_list)
+
+
+def test_warm_label_check_and_invalidation(phone):
+    catalog = apps.Catalog()
+    catalog.run(phone, "list")
+    for _ in range(5):
+        catalog.run(phone, "open", name="知乎")
+    assert phone.adb_device.sync.push.call_count == 1
+    phone.path = "/data/app/reinstalled"
+    catalog.run(phone, "open", name="知乎")
+    phone.config = "config: en-rUS"
+    catalog.run(phone, "open", name="Zhihu")
+    catalog.expires = 0
+    catalog.run(phone, "open", name="Zhihu")
+    assert phone.adb_device.sync.push.call_count == 4
+    phone.config = "malformed"
+    catalog.run(phone, "open", name="Zhihu")
+    catalog.run(phone, "open", name="Zhihu")
+    assert phone.adb_device.sync.push.call_count == 6
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_installed_helper_reused_only_with_current_digest(phone, verified, monkeypatch):
+    path = "/data/app/one/base.apk"
+    phone.apps.append({"package": apps.IME_PACKAGE, "labels": ["IME"]})
+    original = phone.adb_device.shell2.side_effect
+
+    def command(args, timeout):
+        if args == ["sha256sum", path]:
+            digest = apps.apk_digest(apps.APK) if verified else "wrong"
+            return SimpleNamespace(returncode=0, output=digest + "  " + path)
+        if args[0] == "env":
+            assert (args[1] == "CLASSPATH=" + path) is verified
+        return original(args, timeout)
+
+    phone.adb_device.shell2.side_effect = command
+    catalog = apps.Catalog()
+    catalog.run(phone, "list")
+    catalog.expires = 0
+    catalog.run(phone, "list")
+    assert phone.adb_device.sync.push.call_count == (0 if verified else 2)
+    assert sum(c.args[0][0] == "sha256sum" for c in phone.adb_device.shell2.call_args_list) == 2
 
 
 @pytest.mark.parametrize("package", ["../../evil", "a.b;id", "com.foo\n", "-r", "x$(whoami)"])

@@ -12,6 +12,7 @@ log = logging.getLogger("droidbox")
 class Core:
     def __init__(self, path=":memory:", configured="", adb=None, factory=Worker, ime_targets=""):
         self.registry = Registry(path, configured)
+        self.sources = self.registry.aliases()
         self.adb = adb or Adb()
         self.factory = factory
         self.ime_targets = {transport_key(target) for target in ime_targets.replace(",", " ").split()}
@@ -24,21 +25,26 @@ class Core:
 
     def refresh(self):
         self.devices = self.registry.devices()
+        self.owners = {s: key for key, row in self.devices.items() for s in row["aliases"]}
         for device_id in self.lanes.keys() - self.devices.keys():
             self.lanes[device_id].bind(None, False)
         for device_id, row in self.devices.items():
             if device_id not in self.lanes:
                 self.lanes[device_id] = Lane(device_id, self.factory, self.adb)
-            lane = self.lanes[device_id]
-            live = {self.online[s][2]: self.online[s][1] for s in row["aliases"] if s in self.online}
-            serial = lane.serial if lane.serial in live else next(iter(live), None)
-            lane.bind(serial, row["enabled"], live.get(serial))
-            lane.ime_allowed = bool(serial and transport_key(serial) in self.ime_targets)
-            row["serial"] = serial
-            row["transport_id"] = lane.transport_id
-            row["adb"] = "device" if serial else next(
-                (self.states[s][0] for s in row["aliases"] if s in self.states), "offline")
-            row["online"] = bool(serial)
+            self.sync_lane(device_id)
+
+    def sync_lane(self, device_id):
+        row = self.devices[device_id]
+        lane = self.lanes[device_id]
+        live = {self.online[s][2]: self.online[s][1] for s in row["aliases"] if s in self.online}
+        serial = lane.serial if lane.serial in live else next(iter(live), None)
+        lane.bind(serial, row["enabled"], live.get(serial))
+        lane.ime_allowed = bool(serial and transport_key(serial) in self.ime_targets)
+        row["serial"] = serial
+        row["transport_id"] = lane.transport_id
+        row["adb"] = "device" if serial else next(
+            (self.states[s][0] for s in row["aliases"] if s in self.states), "offline")
+        row["online"] = bool(serial)
 
     def listing(self):
         result = []
@@ -66,13 +72,18 @@ class Core:
         return self.devices[device_id]
 
     def add(self, serial):
-        device_id = self.registry.add(address(serial))
+        serial = address(serial)
+        device_id = self.registry.add(serial)
+        if self.sources.get(serial) != "env":
+            self.sources[serial] = "web"
         self.refresh()
         return self.devices[device_id]
 
     async def remove(self, serial):
         serial = address(serial)
         self.registry.remove(serial)
+        self.sources[serial] = "removed"
+        self.cancel_identity(serial)
         self.online.pop(serial, None)
         self.retry.pop(serial, None)
         self.refresh()
@@ -80,7 +91,7 @@ class Core:
         if job:
             job.cancel()
             await asyncio.gather(job, return_exceptions=True)
-        if self.registry.aliases().get(serial) == "removed":
+        if self.sources.get(serial) == "removed":
             await self.adb.disconnect(self.states[serial][2] if serial in self.states else serial)
 
     async def reconnect(self, device_id):
@@ -90,6 +101,7 @@ class Core:
         serial = lane.serial or self.devices[device_id]["aliases"][0]
         key = transport_key(serial)
         transport_id = lane.transport_id
+        self.cancel_identity(key)
         self.online.pop(key, None)
         self.retry.pop(key, None)
         lane.bind(None, lane.enabled)
@@ -111,40 +123,65 @@ class Core:
             except (OSError, Error):
                 log.warning("operation=%s status=failed", key[0])
 
+        def finished(task):
+            if self.jobs.get(key) is task:
+                self.jobs.pop(key)
+
         task = self.jobs[key] = asyncio.create_task(run())
-        task.add_done_callback(lambda _: self.jobs.pop(key, None))
+        task.add_done_callback(finished)
+
+    def cancel_identity(self, serial):
+        job = self.jobs.get(("identity", serial))
+        if job:
+            job.cancel()
 
     async def identify(self, serial, state):
         hardware = await self.adb.identity(state[1])
-        if (self.states.get(serial) == state and
-                self.registry.aliases().get(serial) != "removed"):
-            if self.registry.identify(serial, hardware) is None:
+        if (not asyncio.current_task().cancelling() and self.states.get(serial) == state
+                and self.sources.get(serial) != "removed"):
+            owner = self.registry.identify(serial, hardware)
+            if owner is None:
                 return
             self.online[serial] = state
             self.retry.pop(serial, None)
-            self.refresh()
+            if self.owners.get(serial) == owner:
+                self.sync_lane(owner)
+            else:
+                self.refresh()
 
     async def scan(self):
+        old = self.states
         try:
             self.states = await self.adb.devices()
         except OSError:
             self.states = {}
             log.warning("operation=discovery status=failed")
-        for serial, state in list(self.online.items()):
+        changed = set()
+        for serial, state in old.items():
             if self.states.get(serial) != state:
-                del self.online[serial]
-        self.refresh()
-        sources = self.registry.aliases()
+                self.online.pop(serial, None)
+                self.cancel_identity(serial)
+                changed.add(serial)
+        added = False
+        sources = self.sources
         for serial, state in self.states.items():
             if sources.get(serial) == "removed":
                 continue
             if serial not in sources:
                 # Count even an unidentified transport when choosing the default.
                 self.registry.identify(serial, None)
-                self.refresh()
+                sources[serial] = "adb"
+                added = True
+            if old.get(serial) != state:
+                changed.add(serial)
             if state[0] == "device" and state[1]:
                 if serial not in self.online:
                     self.schedule(("identity", serial), self.identify, serial, state)
+        if added:
+            self.refresh()
+        else:
+            for owner in {self.owners[s] for s in changed if s in self.owners}:
+                self.sync_lane(owner)
         now = time.monotonic()
         for serial, source in sources.items():
             if source not in ("env", "web") or self.states.get(serial, (None,))[0] == "device":

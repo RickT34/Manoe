@@ -12,7 +12,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from .ime import APK
+from .ime import APK, PACKAGE as IME_PACKAGE, apk_digest
 
 DIRECTORY = Path("/opt/droidbox/apks")
 MAX_APK = 256 * 1024 * 1024
@@ -75,18 +75,58 @@ def approved(package):
         raise AppError("APK unavailable or invalid") from None
 
 
+def fingerprint(device, user):
+    """One read-only round trip. Include installation paths to catch same-version updates."""
+    if not re.fullmatch("[0-9]{1,9}", user):
+        raise AppError("invalid Android user")
+    script = (f"cmd package list packages -f --show-versioncode --user {user}"
+              " && echo __CONFIG__ && cmd activity get-config")
+    result = device.adb_device.shell2(script, timeout=5)
+    packages, sep, config = result.output.partition("\n__CONFIG__\n")
+    if result.returncode or not sep or not config.startswith("config:"):
+        return None
+    paths = {}
+    for line in packages.splitlines():
+        match = re.fullmatch(r"package:(/.+)=([\w.]+) versionCode:\d+", line)
+        if not match or match[2] in paths:
+            return None
+        paths[match[2]] = match[1]
+    if not paths:
+        return None
+    return hashlib.sha256(result.output.encode()).digest(), paths
+
+
+@contextmanager
+def helper(device, stamp):
+    # The opted-in IME includes the same catalog entry point. Verify before each use.
+    path = stamp[1].get(IME_PACKAGE, "") if stamp else ""
+    if re.fullmatch(r"/data/app/[A-Za-z0-9~_.=+/-]+/base\.apk", path):
+        digest = apk_digest(APK)
+        if shell(device, "sha256sum", path).startswith(digest + " "):
+            yield path
+            return
+    with staged(device, APK) as remote:
+        yield remote
+
+
 class Catalog:
     def __init__(self):
         self.user = None
         self.expires = 0
         self.labels = {}
+        self.stamp = None
 
-    def load(self, device, user, refresh):
-        if not refresh and self.user == user and time.monotonic() < self.expires:
+    def load(self, device, user, validate):
+        warm = self.user == user and time.monotonic() < self.expires
+        if warm and not validate:
             return self.labels
+        stamp = fingerprint(device, user)
+        if warm and stamp and stamp == self.stamp and time.monotonic() < self.expires:
+            return self.labels
+        self.expires = 0
         if not APK.is_file():
             raise AppError("app catalog helper unavailable")
-        with staged(device, APK) as path:
+        with helper(device, stamp) as path:
             output = shell(device, "env", "CLASSPATH=" + path, "app_process", "/",
                            "io.droidbox.ime.AppCatalog", user)
         try:
@@ -104,6 +144,9 @@ class Catalog:
                 labels[pkg] = names
         except (ValueError, TypeError, KeyError):
             raise AppError("incomplete catalog") from None
+        if stamp and (labels.keys() != stamp[1].keys() or fingerprint(device, user) != stamp):
+            raise AppError("catalog changed during lookup")
+        self.stamp = stamp
         self.labels, self.user, self.expires = labels, user, time.monotonic() + 30
         return labels
 
