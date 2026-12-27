@@ -37,12 +37,19 @@ def changed(a, b, local=False):
     return sum(diff.histogram()[24:]) > diff.width * diff.height * (.035 if local else .018)
 
 
-def capture(device):
+def display_state(device):
     info = device.info
+    return info["displayRotation"], info["currentPackageName"]
+
+
+def capture(device):
+    state = display_state(device)
     frame = device.screenshot().convert("RGB")
+    if display_state(device) != state:
+        raise InvalidView("screen changed during capture")
     if frame.width * frame.height > 16_777_216:
         raise InvalidView("frame too large")
-    return frame, (info["displayRotation"], info["currentPackageName"])
+    return frame, state
 
 
 def settled(device, wait_ms):
@@ -168,7 +175,8 @@ class Snapshots:
             box = (max(0, x-28), max(0, y-28), min(current.width, x+29), min(current.height, y+29))
             if changed(view.frame.crop(box), current.crop(box), local=True):
                 raise InvalidView("touch area changed")
-        if view.expires <= time.monotonic() or tuple(device.window_size()) != current.size:
+        if (tuple(device.window_size()) != current.size or display_state(device) != view.state
+                or view.expires <= time.monotonic()):
             raise InvalidView("expired snapshot or display changed")
 
     def resolve(self, device, points, snapshot_id=None, target_id=None):

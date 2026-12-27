@@ -1,10 +1,14 @@
 import asyncio
 import base64
 import io
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import Mock
 
+import httpx
 import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 from mcp.server.fastmcp.exceptions import ToolError
 from PIL import Image, ImageDraw
 
@@ -70,6 +74,64 @@ async def rig(monkeypatch):
     core.refresh()
     yield core, local, mcp.build(core)
     await core.close()
+
+
+@asynccontextmanager
+async def sdk(api):
+    app = api.streamable_http_app()
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        async with streamable_http_client("http://test/mcp", http_client=http) as (rx, tx, _):
+            async with ClientSession(rx, tx) as session:
+                await session.initialize()
+                yield session
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_sdk_strict_arguments_before_dispatch(rig, monkeypatch, legacy):
+    core, local, api = rig
+    if legacy:
+        monkeypatch.setenv("DROIDBOX_LEGACY_TOOLS", "1")
+        api = mcp.build(core)
+    async with sdk(api) as client:
+        tools = (await client.list_tools()).tools
+        assert len(tools) == (12 if legacy else 10)
+        for tool in tools:
+            assert tool.inputSchema["additionalProperties"] is False
+            rejected = await client.call_tool(tool.name, {"deviceId": "wrong"})
+            assert rejected.isError and "Unknown argument" in rejected.content[0].text
+        for typo in ("snapshotId", "deviceId"):
+            result = await client.call_tool("click", {"x": 1, "y": 2, typo: "wrong"})
+            assert result.isError
+        assert not local.log
+        assert not (await client.call_tool("click", {"x": 1, "y": 2})).isError
+        local.device.jsonrpc.click.assert_called_once_with(1, 2)
+
+
+@pytest.mark.parametrize("stage", ["screenshot", "window_size"])
+@pytest.mark.parametrize("field,value", [("displayRotation", 2), ("currentPackageName", "other")])
+async def test_sdk_identity_race_with_identical_pixels(rig, monkeypatch, stage, field, value):
+    _, local, api = rig
+    device = local.device
+    original = getattr(device, stage)
+
+    def change_state():
+        result = original()
+        device.info[field] = value
+        return result
+
+    async with sdk(api) as client:
+        shot = await client.call_tool("screenshot", {"annotate": True})
+        sid = shot.structuredContent["snapshot_id"]
+        monkeypatch.setattr(device, stage, change_state)
+        for op, args in [("click", {"target_id": "T01"}), ("click", {"x": 1, "y": 2}),
+                         ("swipe", {"x1": 1, "y1": 2, "x2": 5, "y2": 8})]:
+            device.info[field] = 0 if field == "displayRotation" else "settings"
+            result = await client.call_tool(op, dict(args, snapshot_id=sid))
+            assert result.isError and "changed" in result.content[0].text
+        device.jsonrpc.click.assert_not_called()
+        device.jsonrpc.swipe.assert_not_called()
 
 
 async def test_surface_and_compatibility(rig, monkeypatch):

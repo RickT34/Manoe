@@ -3,6 +3,7 @@ import os
 from typing import Annotated, Literal
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent
 from pydantic import Field
 
@@ -17,9 +18,24 @@ XPath = Annotated[str, Field(min_length=1, max_length=4096)]
 Package = Annotated[str, Field(pattern=r"^[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+$", max_length=255)]
 
 
+class StrictFastMCP(FastMCP):
+    async def list_tools(self):
+        tools = await super().list_tools()
+        for tool in tools:
+            tool.inputSchema["additionalProperties"] = False
+        return tools
+
+    async def call_tool(self, name, arguments):
+        # FastMCP's generated argument models silently drop extra keys.
+        tool = self._tool_manager.get_tool(name)
+        if tool and arguments.keys() - tool.parameters.get("properties", {}).keys():
+            raise ToolError("Unknown argument. Use the exact names from tools/list.")
+        return await super().call_tool(name, arguments)
+
+
 def build(core):
     legacy = os.getenv("DROIDBOX_LEGACY_TOOLS") == "1"
-    server = FastMCP(
+    server = StrictFastMCP(
         "DroidBox", host="0.0.0.0", port=8000, streamable_http_path="/mcp",
         stateless_http=True, json_response=True,
         instructions="Use device_list ids. Omit device_id only with one enabled device. "
