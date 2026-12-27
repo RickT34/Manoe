@@ -54,7 +54,7 @@ def provider(user, method):
 
 def editor(dump):
     # Compare editor identity without retaining surrounding text or window titles.
-    block = re.search(r"\bmCurAttribute(?:\s*=|\s*:)(.*?)(?:\n\s*m[A-Z]|\Z)", dump, re.S)
+    block = re.search(r"\b(?:mCurAttribute|curEditorInfo)\s*[:=](.*?)(?:\n\s*(?:m[A-Z]|cur[A-Z])|\Z)", dump, re.S)
     if not block:
         raise InputError("no_editor")
     dump = block[1]
@@ -62,7 +62,8 @@ def editor(dump):
     field = re.search(r"\binputType=(0x[0-9a-fA-F]+|\d+)", dump)
     if not match or not field or not int(field[1], 0) or match[1] == "null":
         raise InputError("no_editor")
-    return match[1], match[2], field[1]
+    autofill = re.search(r"\bautofillId=([-\w:]+)", dump)
+    return match[1], match[2], field[1], autofill[1] if autofill else None
 
 
 def dispatch(device, args):
@@ -100,6 +101,7 @@ class Session:
         self.previous = None
         self.enabled_here = self.selected_here = False
         self.check_binding = None
+        self.identity = None
 
     async def run(self, *cmd):
         if self.check_binding and not self.check_binding():
@@ -139,6 +141,25 @@ class Session:
     async def selected(self):
         return await self.setting("default_input_method")
 
+    async def identify(self):
+        android_id = await self.setting("android_id")
+        if (not re.fullmatch("[0-9a-f]{16}", android_id)
+                or android_id in {"0000000000000000", "9774d56d682e549c"}):
+            return None
+        return hashlib.sha256((self.user + ":" + android_id).encode()).digest()
+
+    async def recovered(self, transport):
+        """Read-only attestation after an operator has restored the old configuration."""
+        if not self.identity or transport == self.transport_id:
+            return False
+        other = Session(self.adb, transport)
+        other.user = await other.shell("am", "get-current-user")
+        if other.user != self.user or await other.identify() != self.identity:
+            return False
+        if await other.selected() != self.previous:
+            return False
+        return await other.enabled() == self.original_enabled
+
     async def enabled(self):
         value = await self.setting("enabled_input_methods")
         if not value or value == "null":
@@ -157,6 +178,8 @@ class Session:
         await self.setup()
         self.previous = await self.selected()
         enabled = await self.enabled()
+        self.original_enabled = enabled
+        self.identity = await self.identify()
         if not COMPONENT_RE.fullmatch(self.previous) or self.previous not in enabled:
             raise InputError("unknown_ime_state")
         if COMPONENT not in enabled:

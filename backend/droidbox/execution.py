@@ -63,6 +63,7 @@ class Lane:
         self.adb = adb
         self.ime_allowed = False
         self.pending_ime = None
+        self.pending_clip = None
         self.restoring = None
         self.worker = None
         self.reaping = None
@@ -120,7 +121,7 @@ class Lane:
             self.reaping = None
 
     async def restore(self):
-        if self.pending_ime is None:
+        if self.pending_ime is None and self.pending_clip is None:
             return
         if self.restoring is None or self.restoring.done():
             self.restoring = asyncio.create_task(self._restore())
@@ -131,16 +132,54 @@ class Lane:
         try:
             await self.reaped()
             async with asyncio.timeout(8):
-                await self.pending_ime.restore()
+                if self.pending_clip:
+                    await self.restore_clip()
+                if self.pending_ime:
+                    await self.pending_ime.restore()
             self.pending_ime = None
             return True
         except Exception:
             log.warning("device=%s operation=ime_restore status=pending", self.id)
             return False
 
+    async def restore_clip(self):
+        transport, previous, text = self.pending_clip
+        if self.transport_id != transport:
+            # Never carry either clip across a transport change.
+            self.pending_clip = None
+            raise Error("clipboard_transport_lost")
+        if not self.worker:
+            self.worker = self.factory(transport)
+        try:
+            await self.worker.call("clipboard_restore", {"previous": previous, "text": text})
+        except BaseException:
+            self.recycle()
+            raise
+        self.pending_clip = None
+
     def wake(self):
         if not self.active and self.waiters and not self.waiters[0].done():
             self.waiters[0].set_result(None)
+
+    async def recover_ime(self, transport):
+        self.check()
+        if (not self.pending_ime or self.active or self.waiters or transport != self.transport_id
+                or self.restoring and not self.restoring.done()):
+            raise Error("recovery unavailable")
+        self.active = True
+        epoch = self.epoch
+        try:
+            try:
+                async with asyncio.timeout(8):
+                    verified = await self.pending_ime.recovered(transport)
+            except (OSError, InputError):
+                verified = False
+            if not verified or epoch != self.epoch:
+                raise Error("recovery not verified")
+            self.pending_ime = None
+            return {"ok": True}
+        finally:
+            self.leave()
 
     async def enter(self):
         loop = asyncio.get_running_loop()
@@ -243,6 +282,15 @@ class Lane:
                         args = {**args, "method": "clipboard"}
                 if not self.worker:
                     self.worker = self.factory(self.transport_id)
+                if method == "input_text" and args["method"] == "clipboard" and args["text"]:
+                    transport = self.transport_id
+                    previous = await self.worker.call("clipboard_snapshot", {})
+                    self.check()
+                    if transport != self.transport_id or not self.worker:
+                        raise Error("device changed")
+                    args["previous"] = previous
+                    if previous != args["text"]:
+                        self.pending_clip = (transport, previous, args["text"])
                 result = await self.worker.call(method, args)
             if self.worker is None:
                 raise Error("device changed")

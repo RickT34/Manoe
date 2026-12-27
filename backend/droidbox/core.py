@@ -45,6 +45,7 @@ class Core:
         for key, row in self.devices.items():
             lane = self.lanes[key]
             result.append(dict(row, heartbeat=lane.heartbeat, rpc=lane.rpc, busy=lane.active,
+                               restore_pending=lane.pending_ime is not None or lane.pending_clip is not None,
                                takeover=lane.leased or lane.claiming))
         return result
 

@@ -72,63 +72,91 @@ def connect(transport_id):
     return SingleCallDevice(PinnedDevice(adbutils.adb, transport_id=int(transport_id)))
 
 
-def clipboard_input(device, text, clear):
-    """Paste once, restoring the old text clip only if our clip is still current."""
-    def focused():
+def expected_edit(before, text, start, end):
+    # Android reports selection offsets in UTF-16 code units.
+    raw = before.encode("utf-16-le")
+    left, right = sorted((start * 2, end * 2))
+    if left < 0 or right > len(raw):
+        raise InputError("unknown_selection")
+    try:
+        return raw[:left].decode("utf-16-le") + text + raw[right:].decode("utf-16-le")
+    except UnicodeError:
+        raise InputError("unknown_selection") from None
+
+
+def clipboard_input(device, text, clear, previous):
+    from uiautomator2._selector import Selector
+
+    def snapshot():
         result = device.adb_device.shell2(["dumpsys", "input_method"], timeout=4)
         if result.returncode:
             raise InputError("no_editor")
-        return editor(result.output)
+        dump = result.output
+        target = editor(dump)
+        if not target[3] or target[3] in ("null", "-1"):
+            raise InputError("ambiguous_editor")
+        selector = Selector(focused=True, packageName=target[0])
+        value = device.jsonrpc.getText(selector)
+        selection = re.findall(r"\bmCursorSelStart=(-?\d+)\s+mCursorSelEnd=(-?\d+)", dump)
+        if len(selection) != 1 or not isinstance(value, str):
+            raise InputError("unknown_selection")
+        if value and ("hintText=" + value) in dump:
+            value = None
+        return target, value, tuple(map(int, selection[0]))
 
-    target = focused()
-    previous = device.clipboard if text else ""
-    if previous is None:
-        raise InputError("clipboard_unreadable")
-    from uiautomator2._selector import Selector
-    selector = Selector(focused=True, packageName=target[0])
-
-    def read():
-        try:
-            return device.jsonrpc.getText(selector)
-        except Exception:
-            return None
-
-    before = read()
-    if not text and not clear:
-        raise InputError("invalid_length")
-    try:
-        if text:
-            device.clipboard = text
-            if device.clipboard != text:
-                raise InputError("clipboard_write_failed")
-        if focused() != target:
-            raise InputError("stale_focus")
-        if clear:
-            if device.jsonrpc.clearInputText() is False or focused() != target:
-                raise InputError("unknown")
-        if text:
-            result = device.adb_device.shell2(["input", "keyevent", "KEYCODE_PASTE"], timeout=5)
-            if result.returncode:
-                raise InputError("unknown")
+    target, before, selection = snapshot()
+    if not clear and (before is None or not text):
+        raise InputError("unknown_selection")
+    expected = text if clear else expected_edit(before, text, *selection)
+    if text:
+        if device.clipboard != previous:
+            raise InputError("clipboard_changed")
+        device.clipboard = text
+        if device.clipboard != text:
+            raise InputError("clipboard_write_failed")
+    if snapshot() != (target, before, selection):
+        raise InputError("stale_focus")
+    if clear:
+        if device.jsonrpc.clearInputText() is False:
+            raise InputError("unknown")
         for _ in range(5):
             time.sleep(.1)
-            after = read()
-            if isinstance(after, str) and isinstance(before, str) and before != after and (
-                    after == text if clear else text in after and text not in before):
-                if focused() != target:
-                    raise InputError("unknown")
-                return {"ok": True, "method": "clipboard", "status": "verified"}
-        raise InputError("unknown")
-    finally:
-        if text:
-            try:
-                if device.clipboard == text:
-                    device.clipboard = previous
-            except Exception:
-                raise InputError("clipboard_restore_failed") from None
+            current, value, span = snapshot()
+            if current != target:
+                raise InputError("unknown")
+            if not value and span == (0, 0):
+                break
+        else:
+            raise InputError("unknown")
+    if text:
+        if device.clipboard != text:
+            raise InputError("unknown")
+        result = device.adb_device.shell2(["input", "keyevent", "KEYCODE_PASTE"], timeout=5)
+        if result.returncode:
+            raise InputError("unknown")
+    for _ in range(5):
+        time.sleep(.1)
+        current, after, _ = snapshot()
+        if current != target:
+            raise InputError("unknown")
+        if before != after and after == expected:
+            return {"ok": True, "method": "clipboard", "status": "verified"}
+    raise InputError("unknown")
 
 
 def execute(device, method, args):
+    if method == "clipboard_snapshot":
+        clip = device.clipboard
+        if not isinstance(clip, str):
+            raise Rejected("clipboard_unreadable")
+        return clip
+    if method == "clipboard_restore":
+        current = device.clipboard
+        if current == args["text"]:
+            device.clipboard = args["previous"]
+            if device.clipboard == current:
+                raise Rejected("clipboard_restore_failed")
+        return True
     if method in {"files", "upload", "download"}:
         return files(device.adb_device.sync, method, args)
     if method == "device_info":
@@ -166,7 +194,7 @@ def execute(device, method, args):
         try:
             if args.get("method") == "ime":
                 return dispatch(device, args)
-            return clipboard_input(device, args["text"], args["clear"])
+            return clipboard_input(device, args["text"], args["clear"], args.get("previous"))
         except InputError as exc:
             raise Rejected(str(exc)) from None
         except Exception:

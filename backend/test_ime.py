@@ -16,7 +16,8 @@ from droidbox.execution import Error, Lane
 OLD = "test.keyboard/.Normal"
 OTHER = "user.choice/.Keyboard"
 TOKEN = "ab" * 16
-FOCUS = "mCurAttribute:\n  inputType=0x20001 imeOptions=0x0\n  packageName=sample fieldId=123"
+FOCUS = ("curEditorInfo:\n  inputType=0x20001 imeOptions=0x0\n"
+         "  packageName=sample autofillId=1073741824 fieldId=123\n  mCursorSelStart=0 mCursorSelEnd=0")
 TEXT = "中文🙂\n'$(id)\"; & | \x60command\x60"
 ARGS = {"text": TEXT, "clear": False}
 
@@ -38,9 +39,10 @@ class Android:
         self.allow_restore = asyncio.Event()
         self.allow_restore.set()
         self.die = False
+        self.android_id = "abcdef1234567890"
 
     async def run(self, *argv):
-        assert argv[:2] == ("-t", "23")
+        assert argv[0] == "-t" and argv[1] in ("23", "24")
         self.calls.append(argv)
         if argv[2] == "install":
             assert argv[3:6] == ("-R", "--user", "10")
@@ -60,6 +62,8 @@ class Android:
         if cmd[0] == "sha256sum":
             return self.digest + "  /data/app/test/base.apk"
         if cmd[0] == "settings":
+            if cmd[-1] == "android_id":
+                return self.android_id
             return self.current if cmd[-1] == "default_input_method" else ":".join(self.enabled)
         if cmd[0] == "ime":
             assert cmd[2:4] == ("--user", "10")
@@ -88,6 +92,10 @@ class Android:
         return SimpleNamespace(returncode=0, output=out)
 
     async def call(self, method, args):
+        if method == "clipboard_snapshot":
+            return "old"
+        if method == "clipboard_restore":
+            return True
         assert method == "input_text"
         self.started.set()
         self.last_method = args["method"]
@@ -251,25 +259,103 @@ def test_limits_and_validation():
             ime.Session(None, invalid)
 
 
-@pytest.mark.parametrize("change", [True, False])
-def test_clipboard_keyevent_and_ownership(change):
+@pytest.mark.parametrize("failure", ["timeout", "cancel", "crash", "external"])
+async def test_parent_owns_clipboard_restore(failure, monkeypatch, caplog):
+    shared = SimpleNamespace(clipboard="previous")
+    started = asyncio.Event()
+    writes = []
+
+    class Worker:
+        def __init__(self, transport):
+            assert transport == "23"
+
+        async def call(self, method, args):
+            if method != "input_text":
+                return worker.execute(shared, method, args)
+            writes.append(method)
+            shared.clipboard = args["text"]
+            started.set()
+            if failure == "external":
+                shared.clipboard = "another app"
+            if failure in ("cancel", "timeout"):
+                await asyncio.sleep(5)
+            raise ConnectionError(TEXT)
+
+        async def close(self):
+            pass
+
+    lane = Lane("target", Worker)
+    lane.bind("test", True, "23")
+    monkeypatch.setitem(execution.TIMEOUTS, "input_text", .05)
+    task = asyncio.create_task(lane.call("input_text", ARGS))
+    await asyncio.wait_for(started.wait(), 1)
+    if failure == "cancel":
+        task.cancel()
+    with pytest.raises(asyncio.CancelledError if failure == "cancel" else Error):
+        await task
+    await lane.takeover()
+    assert shared.clipboard == ("another app" if failure == "external" else "previous")
+    assert writes == ["input_text"] and lane.pending_clip is None
+    assert TEXT not in caplog.text and "previous" not in caplog.text
+
+
+@pytest.mark.parametrize("after,changed", [("x", False), ("axc", True), ("axc", False)])
+def test_clipboard_selection_and_focus(after, changed, monkeypatch):
     d = Mock()
     d.clipboard = "old"
-    d.jsonrpc.getText.side_effect = ["", TEXT]
-    invoked = []
+    d.jsonrpc.getText.side_effect = ["a🙂c", "a🙂c"] + [after] * 5
+    focus = FOCUS.replace("SelStart=0", "SelStart=1").replace("SelEnd=0", "SelEnd=3")
+    pastes = []
 
     def shell(cmd, timeout):
         if cmd[0] == "input":
-            invoked.append(cmd)
-            assert d.clipboard == TEXT
-            if change:
-                d.clipboard = "new"
-        return SimpleNamespace(returncode=0, output=FOCUS)
+            pastes.append(cmd)
+        data = focus.replace("1073741824", "1234") if pastes and changed else focus
+        return SimpleNamespace(returncode=0, output=data)
 
     d.adb_device.shell2.side_effect = shell
-    assert worker.clipboard_input(d, TEXT, False)["status"] == "verified"
-    assert invoked == [["input", "keyevent", "KEYCODE_PASTE"]]
-    assert d.clipboard == ("new" if change else "old")
+    monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
+    if after == "axc" and not changed:
+        assert worker.clipboard_input(d, "x", False, "old")["status"] == "verified"
+    else:
+        with pytest.raises(ime.InputError, match="unknown"):
+            worker.clipboard_input(d, "x", False, "old")
+    assert pastes == [["input", "keyevent", "KEYCODE_PASTE"]]
+
+
+def test_ambiguous_clipboard_target():
+    d = Mock()
+    d.adb_device.shell2.return_value = SimpleNamespace(
+        returncode=0, output=FOCUS.replace("autofillId=1073741824 ", ""))
+    with pytest.raises(ime.InputError, match="ambiguous_editor"):
+        worker.clipboard_input(d, TEXT, False, "old")
+    assert d.adb_device.shell2.call_count == 1
+
+
+async def test_read_only_recovery_requires_matching_identity_and_state(rig):
+    lane, device = rig
+    pending = ime.Session(device, "23")
+    pending.original_enabled = {OLD}
+    pending.previous = OLD
+    pending.user = "10"
+    pending.identity = await pending.identify()
+    lane.pending_ime = pending
+    lane.bind("redroid:5555", True, "24")
+    device.android_id = "0123456789abcdef"
+    with pytest.raises(Error):
+        await lane.recover_ime("24")
+    device.android_id = "abcdef1234567890"
+    device.enabled.add(ime.COMPONENT)
+    with pytest.raises(Error):
+        await lane.recover_ime("24")
+    device.enabled.remove(ime.COMPONENT)
+    device.current = OTHER
+    with pytest.raises(Error):
+        await lane.recover_ime("24")
+    device.current = OLD
+    assert await lane.recover_ime("24") == {"ok": True}
+    assert lane.pending_ime is None and all(cmd[3] != "ime" for cmd in device.calls)
+    await lane.takeover()
 
 
 async def test_rebind_during_enable_aborts_before_dispatch(rig, monkeypatch):
@@ -313,7 +399,8 @@ def test_unverified_paste_restores_without_replay(monkeypatch):
     d.adb_device.shell2.return_value = SimpleNamespace(returncode=0, output=FOCUS)
     monkeypatch.setattr(worker.time, "sleep", lambda seconds: None)
     with pytest.raises(worker.Rejected, match="unknown"):
-        worker.execute(d, "input_text", ARGS)
+        worker.execute(d, "input_text", dict(ARGS, previous="original"))
+    worker.execute(d, "clipboard_restore", dict(text=TEXT, previous="original"))
     assert d.clipboard == "original"
     assert sum(c.args[0][0] == "input" for c in d.adb_device.shell2.call_args_list) == 1
 

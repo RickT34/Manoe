@@ -108,7 +108,8 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
   - 人工接管租约保存在 Core 内存中（TTL 30 秒，Web 持续续期），接管期间 MCP 工具与文件传输返回 `423`；
   - 文件传输仅限设备 `/storage/emulated/0/Download` 目录，单文件上限 `8 MiB`，不支持覆盖已有文件；
   - 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**，由调用方先确认画面或 UI 状态；
-  - `input_text` 默认使用经校验的剪贴板粘贴（会短暂覆盖剪贴板并尝试恢复）；DroidBox IME（v0.1）为按目标显式启用的测试签名组件，仅完成 JVM 与后端 mock 测试，**尚未完成真机/Android 端到端实测**，切勿将测试签名配置用于生产环境。
+  - `input_text` 默认使用剪贴板。插入时按选区比对完整文本，焦点或选区不明确时可能拒绝或返回未知结果，请勿自动重试。Core 在内存中保留原文本，工作进程退出后仍会检查剪贴板，仅在内容仍匹配本次写入时尝试恢复。剪贴板不可读时拒绝写入。按目标启用的 DroidBox IME 已在 Android 15 Redroid 多行测试框中验证，测试签名仅限测试环境。
+  - 若更换传输连接后仍显示 `restore_pending`，请先在设备上恢复之前的键盘和启用列表。管理员可在内部管理接口向 `POST /devices/{id}/recover-ime` 提交当前连接的 `{"transport_id":"数字编号"}`。Core 只读核对 Android 用户、Android ID 和原键盘配置，验证成功后解除阻塞，不会在新连接上自动改写设置。
 
 ## 进阶文档
 

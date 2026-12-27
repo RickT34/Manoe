@@ -70,6 +70,11 @@ def build(core):
         lane = core.resolve(request.path_params["id"])
         return JSONResponse(await lane.takeover(), headers={"Cache-Control": "no-store"})
 
+    async def recover_ime(request):
+        transport = (await fields(request)).get("transport_id")
+        lane = core.resolve(request.path_params["id"])
+        return JSONResponse(await lane.recover_ime(transport))
+
     async def lease(request):
         lane = core.resolve(request.path_params["id"])
         token = (await fields(request)).get("token")
@@ -101,6 +106,7 @@ def build(core):
         Route(prefix, edit, methods=["PATCH"]),
         Route(prefix + "/reconnect", reconnect, methods=["POST"]),
         Route(prefix + "/takeover", takeover, methods=["POST"]),
+        Route(prefix + "/recover-ime", recover_ime, methods=["POST"]),
         Route(prefix + "/renew", lease, methods=["POST"]),
         Route(prefix + "/release", lease, methods=["POST"]),
         Route(prefix + "/files", transfer),
