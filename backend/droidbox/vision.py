@@ -1,0 +1,137 @@
+"""Propose targets in native pixels, then draw in returned image pixels."""
+import re
+from xml.etree import ElementTree
+
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+LIMIT = 24
+
+
+def center(box):
+    x, y, r, b = box
+    return ((x + r) // 2, (y + b) // 2)
+
+
+def intersect(a, b):
+    return max(a[0], b[0]), max(a[1], b[1]), min(a[2], b[2]), min(a[3], b[3])
+
+
+def area(box):
+    return max(0, box[2] - box[0]) * max(0, box[3] - box[1])
+
+
+def controls(xml, size):
+    root = ElementTree.fromstring(xml)
+    boxes = set()
+    for node in root.iter():
+        if node.get("enabled") == "false" or node.get("visible-to-user") == "false":
+            continue
+        if not any(node.get(k) == "true" for k in ("clickable", "checkable", "long-clickable")):
+            continue
+        coords = tuple(map(int, re.findall(r"-?\d+", node.get("bounds", ""))))
+        if len(coords) != 4:
+            continue
+        box = intersect(coords, (0, 0, *size))
+        if area(box) and area(box) <= size[0] * size[1] * .65:
+            boxes.add(box)
+    return tuple(sorted(boxes, key=lambda b: (area(b), b))[:1024])
+
+
+def contours(image):
+    """Connected, slightly dilated edges on a bounded grayscale thumbnail."""
+    reduced = image.convert("L")
+    reduced.thumbnail((480, 480), Image.Resampling.BILINEAR)
+    w, h = reduced.size
+    if min(w, h) < 10:
+        return
+    edges = reduced.filter(ImageFilter.FIND_EDGES).point(lambda x: 255 if x > 70 else 0)
+    ImageDraw.Draw(edges).rectangle((0, 0, w-1, h-1), outline=0, width=2)
+    data = bytearray(edges.filter(ImageFilter.MaxFilter(3)).tobytes())
+    for i, value in enumerate(data):
+        if not value:
+            continue
+        data[i] = 0
+        stack = [i]
+        left = right = i % w
+        top = bottom = i // w
+        while stack:
+            p = stack.pop()
+            x, y = p % w, p // w
+            left, right, bottom = min(left, x), max(right, x), max(bottom, y)
+            for j in (p-1, p+1, p-w, p+w):
+                if data[j]:
+                    data[j] = 0
+                    stack.append(j)
+        bw, bh = right-left+1, bottom-top+1
+        if min(bw, bh) < max(7, min(w, h)*.025) or not .25 <= bw/bh <= 9:
+            continue
+        if bw*bh > w*h*.3:
+            continue
+        yield (left*image.width//w, top*image.height//h,
+               (right+1)*image.width//w, (bottom+1)*image.height//h)
+
+
+def propose(image, region, boxes):
+    x, y, r, b = region
+    picks = []
+
+    def add(kind, box):
+        clipped = intersect(region, box)
+        if area(clipped) < max(64, .8 * area(box)):
+            return
+        if min(clipped[2]-clipped[0], clipped[3]-clipped[1]) < 8:
+            return
+        for _, other in picks:
+            overlap = area(intersect(other, clipped))
+            if overlap > .65 * min(area(clipped), area(other)):
+                return
+        picks.append((kind, clipped))
+
+    for box in boxes:
+        add("T", box)
+        if len(picks) > LIMIT:
+            break
+    if len(picks) <= LIMIT:
+        for l, t, right, bottom in contours(image.crop(region)):
+            add("V", (x+l, y+t, x+right, y+bottom))
+            if len(picks) > LIMIT:
+                break
+    if not picks or len(picks) > LIMIT:
+        cols, rows = min(3, r-x), min(3, b-y)
+        return [("R", (x+(r-x)*i//cols, y+(b-y)*j//rows,
+                       x+(r-x)*(i+1)//cols, y+(b-y)*(j+1)//rows))
+                for j in range(rows) for i in range(cols)]
+    return sorted(picks, key=lambda p: (center(p[1])[1], center(p[1])[0]))
+
+
+def annotate(image, region, proposals):
+    x, y, r, b = region
+    w, h = image.size
+    draw = ImageDraw.Draw(image)
+    font = ImageFont.load_default(size=max(11, min(26, max(w, h)//75)))
+    palette = {"T": "#00e5bd", "V": "#ffd35c", "R": "#80bfff"}
+    labels, used = [], []
+    for index, (kind, native) in enumerate(proposals, 1):
+        label = f"{kind}{index:02}"
+        l, t, right, bottom = native
+        box = ((l-x)*w//(r-x), (t-y)*h//(b-y),
+               ((right-x)*w-1)//(r-x), ((bottom-y)*h-1)//(b-y))
+        l, t, right, bottom = box
+        if right < l or bottom < t:
+            continue
+        _, _, tw, th = draw.textbbox((0, 0), label, font=font)
+        tw, th = tw+6, th+5
+        for a, c in [(l, t), (right-tw, t), (l, bottom-th), (l, t-th), (right-tw, bottom-th)]:
+            a, c = max(0, min(a, w-tw)), max(0, min(c, h-th))
+            tag = (a, c, a+tw, c+th)
+            if not any(area(intersect(tag, prev)) for prev in used):
+                break
+        else:
+            continue
+        draw.rectangle(box, outline=palette[kind], width=2)
+        used.append(tag)
+        labels.append((label, native, box))
+    for (label, _, _), tag in zip(labels, used):
+        draw.rectangle(tag, fill=palette[label[0]])
+        draw.text((tag[0]+3, tag[1]+1), label, font=font, fill="#071823")
+    return labels

@@ -1,0 +1,194 @@
+"""One bounded observation cache per device worker, never shared across transports."""
+
+import base64
+import io
+import secrets
+import time
+from collections import OrderedDict
+from dataclasses import dataclass
+
+from PIL import Image, ImageChops
+
+from .vision import annotate, center, controls, propose
+
+PROFILES = {"low": (768, 70), "standard": (1280, 80), "high": (1920, 90), "original": (None, None)}
+TTL = 120
+CAPACITY = 4
+
+
+class InvalidView(Exception):
+    pass
+
+
+def check_point(point, size):
+    if not all(type(p) is int and 0 <= p < limit for p, limit in zip(point, size)):
+        raise InvalidView("pixel outside image")
+    return point
+
+
+def changed(a, b, local=False):
+    if a.size != b.size:
+        return True
+    if not local:
+        size = tuple(max(1, round(n * 400 / max(a.size))) for n in a.size)
+        a, b = a.resize(size), b.resize(size)
+    channels = ImageChops.difference(a, b).split()
+    diff = ImageChops.lighter(ImageChops.lighter(*channels[:2]), channels[2])
+    return sum(diff.histogram()[24:]) > diff.width * diff.height * (.035 if local else .018)
+
+
+def capture(device):
+    info = device.info
+    frame = device.screenshot().convert("RGB")
+    if frame.width * frame.height > 16_777_216:
+        raise InvalidView("frame too large")
+    return frame, (info["displayRotation"], info["currentPackageName"])
+
+
+def settled(device, wait_ms):
+    time.sleep(wait_ms / 1000)
+    deadline = time.monotonic() + 1.6
+    last, state = capture(device)
+    for _ in range(5):
+        time.sleep(.12)
+        current, now = capture(device)
+        if time.monotonic() > deadline:
+            return current, now, False
+        if state == now and not changed(last, current):
+            return current, now, True
+        last, state = current, now
+    return last, state, False
+
+
+@dataclass(frozen=True)
+class View:
+    frame: Image.Image
+    state: tuple
+    expires: float
+    region: tuple
+    size: tuple
+    labels: tuple
+    boxes: tuple | None
+
+    def point(self, point):
+        x, y = check_point(point, self.size)
+        l, t, r, b = self.region
+        w, h = self.size
+        return (l + (2*x+1)*(r-l)//(2*w), t + (2*y+1)*(b-t)//(2*h))
+
+    def crop(self, region):
+        if isinstance(region, str):
+            for label, box, _ in self.labels:
+                if label == region:
+                    return box
+            raise InvalidView("unknown region")
+        x, y, right, bottom = region
+        check_point((x, y), self.size)
+        check_point((right-1, bottom-1), self.size)
+        if x >= right or y >= bottom:
+            raise InvalidView("empty region")
+        l, t, r, b = self.region
+        w, h = self.size
+        return (l+x*(r-l)//w, t+y*(b-t)//h,
+                l+((right*(r-l)+w-1)//w), t+((bottom*(b-t)+h-1)//h))
+
+
+class Snapshots:
+    def __init__(self):
+        self.views = OrderedDict()
+        self.revision = None
+
+    def get(self, sid):
+        view = self.views.get(sid)
+        if view is None or view.expires <= time.monotonic():
+            self.views.pop(sid, None)
+            raise InvalidView("unknown or expired snapshot")
+        return view
+
+    def screenshot(self, device, quality="standard", annotate_view=False, region=None,
+                   snapshot_id=None, wait_ms=None):
+        stable = None
+        if snapshot_id is not None:
+            parent = self.get(snapshot_id)
+            frame, state, expires, boxes = parent.frame, parent.state, parent.expires, parent.boxes
+        else:
+            if wait_ms is None:
+                frame, state = capture(device)
+            else:
+                frame, state, stable = settled(device, wait_ms)
+            expires, boxes = time.monotonic()+TTL, None
+            parent = View(frame, state, expires, (0, 0, *frame.size), frame.size, (), None)
+        box = parent.region if region is None else parent.crop(region)
+        output = frame.crop(box)
+        limit, level = PROFILES[quality]
+        if limit:
+            if region is not None and box != (0, 0, *frame.size):
+                scale = min(4, limit/max(output.size))
+                output = output.resize(tuple(max(1, round(n*scale)) for n in output.size),
+                                       Image.Resampling.LANCZOS)
+            else:
+                output.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+        labels = ()
+        if annotate_view:
+            if boxes is None:
+                if snapshot_id is not None:
+                    self.validate(device, parent, [])
+                try:
+                    boxes = controls(device.dump_hierarchy(), frame.size)
+                except Exception:
+                    boxes = ()
+            labels = tuple(annotate(output, box, propose(frame, box, boxes)))
+        buffer = io.BytesIO()
+        if level:
+            output.save(buffer, "JPEG", quality=level)
+        else:
+            output.save(buffer, "PNG")
+        if expires <= time.monotonic():
+            raise InvalidView("snapshot expired")
+        sid = secrets.token_hex(12)
+        self.views[sid] = View(frame, state, expires, box, output.size, labels, boxes)
+        while len(self.views) > CAPACITY or sum(
+                v.frame.width*v.frame.height for v in self.views.values()) > 32_000_000:
+            self.views.popitem(last=False)
+        meta = {"snapshot_id": sid, "size": output.size, "source": box}
+        if stable is not None:
+            meta["settled"] = stable
+        if labels:
+            meta["labels"] = {label: pixels for label, _, pixels in labels}
+        return {"meta": meta, "mime": "image/jpeg" if level else "image/png",
+                "data": base64.b64encode(buffer.getvalue()).decode()}
+
+    def validate(self, device, view, points, target=None):
+        current, state = capture(device)
+        if state != view.state or changed(view.frame, current):
+            raise InvalidView("screen changed")
+        if target and changed(view.frame.crop(target), current.crop(target), local=True):
+            raise InvalidView("target changed")
+        for x, y in points:
+            box = (max(0, x-28), max(0, y-28), min(current.width, x+29), min(current.height, y+29))
+            if changed(view.frame.crop(box), current.crop(box), local=True):
+                raise InvalidView("touch area changed")
+        if view.expires <= time.monotonic() or tuple(device.window_size()) != current.size:
+            raise InvalidView("expired snapshot or display changed")
+
+    def resolve(self, device, points, snapshot_id=None, target_id=None):
+        if snapshot_id is None:
+            if target_id is not None:
+                raise InvalidView("target requires snapshot")
+            size = device.window_size()
+            return [check_point(p, size) for p in points]
+        view = self.get(snapshot_id)
+        box = None
+        if target_id is not None:
+            box = next((b for label, b, _ in view.labels if label == target_id and label[0] != "R"), None)
+            if box is None or points:
+                raise InvalidView("unknown or ambiguous target")
+            resolved = [center(box)]
+        else:
+            resolved = [view.point(p) for p in points]
+        checks = resolved.copy()
+        if len(resolved) == 2:
+            (x, y), (tx, ty) = resolved
+            checks.extend((x+(tx-x)*i//4, y+(ty-y)*i//4) for i in (1, 2, 3))
+        self.validate(device, view, checks, box)
+        return resolved

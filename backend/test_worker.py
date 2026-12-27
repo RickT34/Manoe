@@ -44,7 +44,9 @@ def test_actions():
     d.window_size.return_value = (720, 1280)
     d.screenshot.return_value = Image.new("RGB", (2, 1))
     assert execute(d, "probe", {}) == {"width": 720, "height": 1280}
-    assert base64.b64decode(execute(d, "screenshot", {})).startswith(b"\x89PNG")
+    d.info = {"displayRotation": 0, "currentPackageName": "test"}
+    shot = execute(d, "screenshot", {"quality": "original"})
+    assert base64.b64decode(shot["data"]).startswith(b"\x89PNG")
     node = Mock(attrib={"text": "Settings"}, bounds=(10, 20, 40, 60))
     d.jsonrpc.click.return_value = True
     d.app_wait.return_value = 123
@@ -69,6 +71,7 @@ def test_rejected_action_never_replayed(method, args):
     d = Mock()
     d.xpath.return_value.all.return_value = [Mock(bounds=(0, 0, 8, 10))]
     d.jsonrpc.click.return_value = d.jsonrpc.swipe.return_value = False
+    d.window_size.return_value = (720, 1280)
     d.app_wait.return_value = 0
     with pytest.raises(Rejected):
         execute(d, method, args)

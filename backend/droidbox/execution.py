@@ -17,6 +17,7 @@ QUEUE_SECONDS = 5
 MAX_WAITERS = 32
 LEASE_SECONDS = 30
 TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15}
+OBSERVATION_TIMEOUT = 13
 
 
 class Error(Exception):
@@ -257,13 +258,17 @@ class Lane:
         if not self.active and not self.waiters and time.monotonic() >= self.next_probe:
             await self.call("probe", {})
 
-    async def call(self, method, args):
+    async def call(self, method, args, *, observation=None):
         self.check()
         await self.enter()
+        revision = self.epoch
+        restore_attempted = False
         start = time.monotonic()
         status = "cancelled"
         try:
             self.check()
+            if method in {"screenshot", "click", "swipe"}:
+                args = dict(args, _revision=revision)
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
                 if method == "input_text":
                     backend = args.get("method", "auto")
@@ -292,6 +297,30 @@ class Lane:
                     if previous != args["text"]:
                         self.pending_clip = (transport, previous, args["text"])
                 result = await self.worker.call(method, args)
+            if observation is not None:
+                result = dict(result, action_completed=True)
+                try:
+                    restore_attempted = True
+                    await self.restore()
+                    self.check()
+                    if revision != self.epoch or self.worker is None:
+                        raise Error("device changed")
+                    async with asyncio.timeout(OBSERVATION_TIMEOUT):
+                        frame = await self.worker.call("screenshot", dict(observation, _revision=revision))
+                    if not frame.get("data") or not frame["meta"].get("snapshot_id") or not frame["mime"]:
+                        raise Error("invalid observation")
+                    if revision != self.epoch:
+                        raise Error("device changed")
+                    result["frame"] = frame
+                except Exception as exc:
+                    if not isinstance(exc, Error):
+                        self.recycle()
+                    result.update(observation_error="timeout" if isinstance(exc, TimeoutError) else "unavailable",
+                                  settled=False, retry=False)
+                    if self.pending_ime or self.pending_clip:
+                        result["restore_pending"] = True
+                status = "ok"
+                return result
             if self.worker is None:
                 raise Error("device changed")
             if method in ("probe", "device_info"):
@@ -319,7 +348,8 @@ class Lane:
             raise Error(f"worker {status}, outcome unknown", 504 if status == "timeout" else 502) from None
         finally:
             try:
-                await self.restore()
+                if not restore_attempted:
+                    await self.restore()
             finally:
                 self.leave()
                 log.info("device=%s operation=%s status=%s elapsed_ms=%d",

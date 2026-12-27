@@ -1,7 +1,6 @@
 """The worker owns the device connection. Unexpected errors end the process."""
 
 import base64
-import io
 import json
 import re
 import socket
@@ -10,6 +9,7 @@ import sys
 import time
 
 from .ime import InputError, dispatch, editor
+from .snapshots import InvalidView, Snapshots, check_point
 
 DOWNLOAD = "/storage/emulated/0/Download"
 FILE_LIMIT = 8 << 20
@@ -144,7 +144,9 @@ def clipboard_input(device, text, clear, previous):
     raise InputError("unknown")
 
 
-def execute(device, method, args):
+def execute(device, method, args, views=None):
+    if views is None:
+        views = Snapshots()
     if method == "clipboard_snapshot":
         clip = device.clipboard
         if not isinstance(clip, str):
@@ -160,16 +162,16 @@ def execute(device, method, args):
     if method in {"files", "upload", "download"}:
         return files(device.adb_device.sync, method, args)
     if method == "device_info":
-        return device.info
+        info = device.info
+        width, height = device.window_size()
+        return dict(info, width=width, height=height)
     if method in {"probe", "window_size"}:
         width, height = device.window_size()
         if method == "probe" and not device.info:
             raise ConnectionError
         return {"width": width, "height": height}
     if method == "screenshot":
-        out = io.BytesIO()
-        device.screenshot().save(out, format="PNG")
-        return base64.b64encode(out.getvalue()).decode()
+        return views.screenshot(device, **args)
     if method == "ui_tree":
         return device.dump_hierarchy()
     if method in {"xpath_find", "xpath_click"}:
@@ -181,14 +183,19 @@ def execute(device, method, args):
         left, top, right, bottom = matches[0].bounds
         if right <= left or bottom <= top:
             raise Rejected("no clickable match")
-        if device.jsonrpc.click((left + right) // 2, (top + bottom) // 2) is not True:
+        point = check_point(((left+right)//2, (top+bottom)//2), device.window_size())
+        if device.jsonrpc.click(*point) is not True:
             raise Rejected("click rejected")
     elif method == "click":
-        if device.jsonrpc.click(args["x"], args["y"]) is not True:
+        points = [(args["x"], args["y"])] if "x" in args else []
+        point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"))
+        if device.jsonrpc.click(*point) is not True:
             raise Rejected("click rejected")
     elif method == "swipe":
         steps = max(2, int(args["duration"] * 200))
-        if device.jsonrpc.swipe(args["fx"], args["fy"], args["tx"], args["ty"], steps) is not True:
+        points = [(args["fx"], args["fy"]), (args["tx"], args["ty"])]
+        first, last = views.resolve(device, points, args.get("snapshot_id"))
+        if device.jsonrpc.swipe(*first, *last, steps) is not True:
             raise Rejected("swipe rejected")
     elif method == "input_text":
         try:
@@ -211,12 +218,33 @@ def execute(device, method, args):
     return {"ok": True}
 
 
+def request(device, views, method, args):
+    revision = args.pop("_revision", views.revision)
+    if revision != views.revision:
+        views.views.clear()
+        views.revision = revision
+    mutate = method in ("click", "xpath_click", "swipe", "input_text", "key", "open_app", "upload")
+    try:
+        result = execute(device, method, args, views)
+    except InvalidView as exc:
+        # Rejected before dispatch. Other clients may still have valid views.
+        raise Rejected(str(exc)) from None
+    except Rejected:
+        if mutate:
+            views.views.clear()
+        raise
+    if mutate:
+        views.views.clear()
+    return result
+
+
 def serve(channel, device):
+    views = Snapshots()
     with channel.makefile("rb") as requests:
         for line in requests:
             method, args = json.loads(line)
             try:
-                reply = {"result": execute(device, method, args)}
+                reply = {"result": request(device, views, method, args)}
             except Rejected as exc:
                 reply = {"error": str(exc)}
             channel.sendall(json.dumps(reply).encode() + b"\n")

@@ -42,7 +42,8 @@ class FakeWorker:
     async def call(self, method, args):
         self.calls.append(method)
         if method == "screenshot":
-            return base64.b64encode(b"image").decode()
+            return {"data": base64.b64encode(b"image").decode(),
+                    "mime": "image/jpeg", "meta": {"snapshot_id": "fixture"}}
         return {"transport_id": self.transport_id}
 
     async def close(self):
@@ -323,12 +324,13 @@ async def test_streamable_protocol_with_shared_lease():
                          clientInfo={"name": "test", "version": "1"})
         client.headers["MCP-Protocol-Version"] = init["protocolVersion"]
         assert {tool["name"] for tool in (await rpc("tools/list"))["tools"]} == {
-            "device_list", "device_info", "window_size", "ui_tree", "screenshot",
-            "xpath_find", "xpath_click", "click", "swipe", "input_text", "key", "open_app",
+            "device_list", "device_info", "ui_tree", "screenshot",
+            "xpath_find", "click", "swipe", "input_text", "key", "open_app",
         }
         shot = await rpc("tools/call", name="screenshot", arguments={})
         image, = shot["content"]
-        assert image["type"] == "image" and image["mimeType"] == "image/png"
+        assert image["type"] == "image" and image["mimeType"] == "image/jpeg"
+        assert shot["structuredContent"]["snapshot_id"] == "fixture"
         assert base64.b64decode(image["data"]) == b"image"
         lane = core.resolve(None)
         await lane.takeover()

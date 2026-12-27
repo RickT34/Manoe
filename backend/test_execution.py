@@ -156,6 +156,8 @@ from droidbox.worker import serve
 class Device:
     info = {"pid": os.getpid()}
     def window_size(self):
+        return (720, 1280)
+    def dump_hierarchy(self):
         time.sleep(60)
 serve(socket.socket(fileno=int(sys.argv[1])), Device())
 """
@@ -171,9 +173,9 @@ serve(socket.socket(fileno=int(sys.argv[1])), Device())
         first = await lane.call("device_info", {})
         assert await lane.call("device_info", {}) == first
         process = lane.worker.process
-        monkeypatch.setitem(execution.TIMEOUTS, "window_size", 0.03)
+        monkeypatch.setitem(execution.TIMEOUTS, "ui_tree", 0.03)
         with pytest.raises(Error, match="timeout"):
-            await lane.call("window_size", {})
+            await lane.call("ui_tree", {})
         assert await lane.call("device_info", {}) != first
         assert process.returncode is not None
     finally:

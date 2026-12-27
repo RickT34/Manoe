@@ -1,0 +1,243 @@
+import asyncio
+import base64
+import io
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from mcp.server.fastmcp.exceptions import ToolError
+from PIL import Image, ImageDraw
+
+from droidbox import execution, mcp, snapshots, vision, worker
+from droidbox.core import Core
+from droidbox.snapshots import InvalidView, Snapshots
+
+XML = """<hierarchy>
+<node clickable="true" bounds="[80,90][240,190]"/>
+<node clickable="true" bounds="[81,92][241,189]"/>
+<node clickable="true" enabled="false" bounds="[400,450][550,650]"/>
+</hierarchy>"""
+
+
+class Device:
+    def __init__(self, size=(600, 800)):
+        self.frame = Image.new("RGB", size, "white")
+        self.info = {"displayRotation": 0, "currentPackageName": "settings"}
+        self.jsonrpc = Mock()
+        self.jsonrpc.click.return_value = self.jsonrpc.swipe.return_value = True
+
+    def window_size(self):
+        return self.frame.size
+
+    def screenshot(self):
+        return self.frame
+
+    def dump_hierarchy(self):
+        return XML
+
+    def xpath(self, value):
+        assert value == "//*"
+        return SimpleNamespace(all=lambda: [SimpleNamespace(bounds=(80, 90, 240, 190))])
+
+
+class Local:
+    def __init__(self, device):
+        self.device = device
+        self.cache = Snapshots()
+        self.log = []
+        self.pause = None
+
+    async def call(self, method, args):
+        self.log.append(method)
+        if self.pause is not None and method == "screenshot":
+            await self.pause.wait()
+        try:
+            return worker.request(self.device, self.cache, method, args)
+        except worker.Rejected as e:
+            raise execution.Error(str(e)) from None
+
+    async def close(self):
+        pass
+
+
+@pytest.fixture
+async def rig(monkeypatch):
+    monkeypatch.delenv("DROIDBOX_LEGACY_TOOLS", raising=False)
+    dev = Device()
+    local = Local(dev)
+    core = Core(configured="fake:5555", factory=lambda _: local)
+    core.online["fake:5555"] = ("device", "42", "fake:5555")
+    core.refresh()
+    yield core, local, mcp.build(core)
+    await core.close()
+
+
+async def test_surface_and_compatibility(rig, monkeypatch):
+    core, local, api = rig
+    tools = {t.name: t.inputSchema for t in await api.list_tools()}
+    assert len(tools) == 10
+    assert tools["screenshot"]["properties"]["quality"]["default"] == "standard"
+    assert tools["click"]["properties"]["wait_ms"]["default"] == 500
+    assert "observe" in tools["input_text"]["properties"]
+    assert worker.execute(local.device, "device_info", {})["width"] == 600
+    monkeypatch.setenv("DROIDBOX_LEGACY_TOOLS", "1")
+    compat = mcp.build(core)
+    assert {t.name for t in await compat.list_tools()} == set(tools) | {"window_size", "xpath_click"}
+    await compat.call_tool("xpath_click", {"xpath": "//*"})
+    await api.call_tool("click", {"xpath": "//*"})
+    assert local.device.jsonrpc.click.call_count == 2
+
+
+@pytest.mark.parametrize("args", [
+    {}, {"x": 1}, {"x": 1, "y": 0, "xpath": "//*"}, {"viewport": "test"},
+    {"target_id": "T01"}, {"xpath": "//*", "snapshot_id": "fake"},
+    {"x": 600, "y": 0}, {"x": .5, "y": .2}, {"x": 0, "y": -1},
+    {"x": True, "y": 1}, {"x": 0, "y": 0, "wait_ms": 3000},
+])
+async def test_invalid_click_never_dispatches(rig, args):
+    _, local, api = rig
+    with pytest.raises(ToolError):
+        await api.call_tool("click", args)
+    local.device.jsonrpc.click.assert_not_called()
+
+
+@pytest.mark.parametrize("quality,edge,format_", [
+    ("low", 768, "JPEG"), ("standard", 1280, "JPEG"), ("high", 1920, "JPEG"), ("original", 2400, "PNG")
+])
+def test_quality(quality, edge, format_):
+    d = Device((1200, 2400))
+    shot = Snapshots().screenshot(d, quality)
+    image = Image.open(io.BytesIO(base64.b64decode(shot["data"])))
+    assert image.size == (edge//2, edge) and image.format == format_
+    assert "labels" not in shot["meta"]
+
+
+async def test_clients_zoom_and_swipe_mapping(rig):
+    _, local, api = rig
+    local.device.frame = Image.new("RGB", (1280, 2560), "white")
+    first = await api.call_tool("screenshot", {})
+    assert len(first.content) == 1 and first.content[0].type == "image"
+    assert "data" not in first.structuredContent
+    sid = first.structuredContent["snapshot_id"]
+    b = (await api.call_tool("screenshot", {"quality": "low"})).structuredContent
+    assert sid != b["snapshot_id"]
+    zoom = (await api.call_tool("screenshot", {
+        "snapshot_id": sid, "region": [100, 200, 200, 400],
+    })).structuredContent
+    assert tuple(zoom["source"]) == (200, 400, 400, 800)
+    assert tuple(zoom["size"]) == (640, 1280)
+    with pytest.raises(ToolError):
+        await api.call_tool("click", {"snapshot_id": b["snapshot_id"], "x": 384, "y": 7})
+    await api.call_tool("swipe", dict(snapshot_id=zoom["snapshot_id"], x1=0, y1=0, x2=639, y2=1279))
+    local.device.jsonrpc.swipe.assert_called_once_with(200, 400, 399, 799, 100)
+    with pytest.raises(ToolError):
+        await api.call_tool("click", {"snapshot_id": sid, "x": 0, "y": 0})
+
+
+def test_labels_overlap_blending_and_fallback():
+    cache, d = Snapshots(), Device()
+    ImageDraw.Draw(d.frame).rectangle((320, 450, 540, 570), outline="black", width=6)
+    shot = cache.screenshot(d, annotate_view=True)["meta"]
+    assert set(shot["labels"]) == {"T01", "V02"}
+    sid = shot["snapshot_id"]
+    # The smaller, more specific UI control wins over its overlapping parent.
+    assert cache.resolve(d, [], sid, "T01") == [(161, 140)]
+    assert cache.screenshot(d, region="T01", snapshot_id=sid)["meta"]["source"] == (81, 92, 241, 189)
+    assert d.frame.getpixel((80, 90)) == (255, 255, 255)
+    d.frame = Image.new("RGB", (600, 800))
+    d.dump_hierarchy = lambda: "<empty/>"
+    blank = cache.screenshot(d, annotate_view=True)["meta"]
+    assert len(blank["labels"]) == 9
+    with pytest.raises(InvalidView):
+        cache.resolve(d, [], blank["snapshot_id"], "R01")
+    dense = [(20*i, 20, 20*i+15, 50) for i in range(29)]
+    assert all(k == "R" for k, _ in vision.propose(d.frame, (0, 0, 600, 800), dense))
+
+
+@pytest.mark.parametrize("reason", ["rotation", "local", "global", "package", "size", "expired"])
+def test_stale_snapshot(reason, monkeypatch):
+    d, cache = Device(), Snapshots()
+    sid = cache.screenshot(d)["meta"]["snapshot_id"]
+    if reason == "rotation":
+        d.info["displayRotation"] = 2
+    if reason == "local":
+        ImageDraw.Draw(d.frame).rectangle((91, 91, 109, 109), fill="black")
+    if reason == "global":
+        ImageDraw.Draw(d.frame).rectangle((200, 200, 590, 790), fill="black")
+    if reason == "size":
+        d.frame = d.frame.rotate(90, expand=True)
+    if reason == "package":
+        d.info["currentPackageName"] = "other"
+    if reason == "expired":
+        deadline = cache.views[sid].expires
+        monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: deadline))
+    with pytest.raises(InvalidView):
+        cache.resolve(d, [(100, 100)], sid)
+
+
+async def test_eviction_takeover_and_rebind(rig):
+    core, local, api = rig
+    lane = core.resolve(None)
+    ids = [(await api.call_tool("screenshot", {})).structuredContent["snapshot_id"] for _ in range(5)]
+    assert len(local.cache.views) == 4 and ids[0] not in local.cache.views
+    lease = await lane.takeover()
+    lane.lease(lease["token"], release=True)
+    with pytest.raises(ToolError):
+        await api.call_tool("click", dict(x=3, y=3, snapshot_id=ids[-1]))
+    current = (await api.call_tool("screenshot", {})).structuredContent
+    lane.bind("fake:5555", True, "99")
+    with pytest.raises(ToolError):
+        await api.call_tool("click", dict(x=3, y=3, snapshot_id=current["snapshot_id"]))
+    local.device.jsonrpc.click.assert_not_called()
+
+
+async def test_observation_timeout_is_not_action_failure(rig, monkeypatch):
+    _, local, api = rig
+    local.pause = asyncio.Event()
+    monkeypatch.setattr(execution, "OBSERVATION_TIMEOUT", .04)
+    action = asyncio.create_task(api.call_tool("click", dict(x=3, y=5, observe="annotated")))
+    await asyncio.sleep(.01)
+    following = asyncio.create_task(api.call_tool("click", dict(x=10, y=10)))
+    result = await action
+    assert result.structuredContent == dict(ok=True, action_completed=True, settled=False,
+                                             observation_error="timeout", retry=False)
+    await following
+    assert local.log == ["click", "screenshot", "click"]
+    assert local.device.jsonrpc.click.call_count == 2
+
+
+async def test_observation_worker_failure(rig, monkeypatch):
+    _, local, api = rig
+    monkeypatch.setattr(local.device, "screenshot", Mock(side_effect=ConnectionError))
+    r = await api.call_tool("click", dict(x=3, y=5, observe="screenshot", wait_ms=0))
+    assert r.structuredContent["action_completed"] and not r.structuredContent["retry"]
+    assert r.structuredContent["observation_error"] == "unavailable"
+    local.device.jsonrpc.click.assert_called_once_with(3, 5)
+
+
+async def test_snapshot_target_strictly_scoped(rig):
+    _, local, api = rig
+    r = await api.call_tool("screenshot", {"annotate": True})
+    sid = r.structuredContent["snapshot_id"]
+    with pytest.raises(ToolError):
+        await api.call_tool("click", {"target_id": "T99", "snapshot_id": sid})
+    await api.call_tool("click", {"target_id": "T01", "snapshot_id": sid})
+    local.device.jsonrpc.click.assert_called_once_with(161, 140)
+
+
+async def test_default_settle_and_fresh_snapshot(rig, monkeypatch):
+    _, local, api = rig
+    waits = []
+    clock = SimpleNamespace(sleep=waits.append, monotonic=lambda: 1.)
+    monkeypatch.setattr(snapshots, "time", clock)
+    black = Image.new("RGB", (600, 800))
+    local.device.screenshot = Mock(side_effect=[local.device.frame, black, black])
+    r = await api.call_tool("click", {"x": 1, "y": 2, "observe": "annotated"})
+    assert waits == [.5, .12, .12]
+    assert r.structuredContent["settled"] and r.structuredContent["action_completed"]
+    assert r.content[0].mimeType == "image/jpeg"
+    assert "T01" in r.structuredContent["labels"]
+    local.device.screenshot = Mock(side_effect=[black, local.device.frame]*3)
+    r = await api.call_tool("click", {"x": 1, "y": 2, "observe": "screenshot", "wait_ms": 0})
+    assert r.structuredContent["settled"] is False
+    assert waits[3] == 0

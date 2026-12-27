@@ -6,6 +6,7 @@ services:
     environment:
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
       DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
+      DROIDBOX_LEGACY_TOOLS: "${DROIDBOX_LEGACY_TOOLS:-0}"
     volumes:
       - ./data/core:/data
       - ./data/adb:/root/.android
