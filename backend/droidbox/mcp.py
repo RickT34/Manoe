@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import CallToolResult, ImageContent, TextContent
-from pydantic import Field
+from pydantic import Field, StrictBool
 
 from .execution import Error
 
@@ -107,17 +107,22 @@ def build(core):
     async def click(x: Pixel | None = None, y: Pixel | None = None, device_id: str | None = None,
                     xpath: XPath | None = None, target_id: str | None = None,
                     snapshot_id: str | None = None, observe: Observe = "none",
-                    quality: Quality = "standard", wait_ms: Wait = 500) -> CallToolResult:
+                    quality: Quality = "standard", wait_ms: Wait = 500,
+                    strict_snapshot: StrictBool = False) -> CallToolResult:
         """Tap by XPath, by snapshot_id + target_id, or by x,y pixels
-        (snapshot pixels with snapshot_id, native otherwise)."""
+        (snapshot pixels with snapshot_id, native otherwise). Snapshot coordinates allow
+        changing pixels. T checks control identity and bounds, V checks local pixels.
+        strict_snapshot adds global and local pixel checks."""
+        if strict_snapshot and not snapshot_id:
+            raise ValueError("strict_snapshot requires snapshot_id")
         if xpath is not None and all(v is None for v in (x, y, target_id, snapshot_id)):
             return await xpath_click(xpath, device_id, observe, quality, wait_ms)
         if xpath is None and target_id is None and x is not None and y is not None:
             return await act(device_id, "click", observe, quality, wait_ms,
-                             x=x, y=y, snapshot_id=snapshot_id)
+                             x=x, y=y, snapshot_id=snapshot_id, strict_snapshot=strict_snapshot)
         if xpath is None and x is None and y is None and target_id and snapshot_id:
             return await act(device_id, "click", observe, quality, wait_ms,
-                             target_id=target_id, snapshot_id=snapshot_id)
+                             target_id=target_id, snapshot_id=snapshot_id, strict_snapshot=strict_snapshot)
         raise ValueError("choose exactly one complete click mode")
 
     @server.tool()
@@ -125,10 +130,14 @@ def build(core):
                     duration: Annotated[float, Field(gt=0, le=10)] = 0.5,
                     device_id: str | None = None, snapshot_id: str | None = None,
                     observe: Observe = "none", quality: Quality = "standard",
-                    wait_ms: Wait = 500) -> CallToolResult:
-        """Swipe in snapshot pixels or native pixels without snapshot_id. Duration in seconds."""
+                    wait_ms: Wait = 500, strict_snapshot: StrictBool = False) -> CallToolResult:
+        """Swipe in snapshot pixels or native pixels without snapshot_id. Duration in seconds.
+        Snapshot coordinates allow changing pixels. strict_snapshot adds screen and path pixel checks."""
+        if strict_snapshot and not snapshot_id:
+            raise ValueError("strict_snapshot requires snapshot_id")
         return await act(device_id, "swipe", observe, quality, wait_ms, fx=x1, fy=y1,
-                         tx=x2, ty=y2, duration=duration, snapshot_id=snapshot_id)
+                         tx=x2, ty=y2, duration=duration, snapshot_id=snapshot_id,
+                         strict_snapshot=strict_snapshot)
 
     @server.tool()
     async def input_text(text: str, clear: bool = False,

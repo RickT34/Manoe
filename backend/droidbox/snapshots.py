@@ -9,7 +9,7 @@ from dataclasses import dataclass
 
 from PIL import Image, ImageChops
 
-from .vision import annotate, center, controls, propose
+from .vision import annotate, center, controls, intersect, propose
 
 PROFILES = {"low": (768, 70), "standard": (1280, 80), "high": (1920, 90), "original": (None, None)}
 TTL = 120
@@ -50,21 +50,6 @@ def capture(device):
     if frame.width * frame.height > 16_777_216:
         raise InvalidView("frame too large")
     return frame, state
-
-
-def settled(device, wait_ms):
-    time.sleep(wait_ms / 1000)
-    deadline = time.monotonic() + 1.6
-    last, state = capture(device)
-    for _ in range(5):
-        time.sleep(.12)
-        current, now = capture(device)
-        if time.monotonic() > deadline:
-            return current, now, False
-        if state == now and not changed(last, current):
-            return current, now, True
-        last, state = current, now
-    return last, state, False
 
 
 @dataclass(frozen=True)
@@ -114,15 +99,13 @@ class Snapshots:
 
     def screenshot(self, device, quality="standard", annotate_view=False, region=None,
                    snapshot_id=None, wait_ms=None):
-        stable = None
         if snapshot_id is not None:
             parent = self.get(snapshot_id)
             frame, state, expires, boxes = parent.frame, parent.state, parent.expires, parent.boxes
         else:
-            if wait_ms is None:
-                frame, state = capture(device)
-            else:
-                frame, state, stable = settled(device, wait_ms)
+            if wait_ms is not None:
+                time.sleep(wait_ms / 1000)
+            frame, state = capture(device)
             expires, boxes = time.monotonic()+TTL, None
             parent = View(frame, state, expires, (0, 0, *frame.size), frame.size, (), None)
         box = parent.region if region is None else parent.crop(region)
@@ -144,7 +127,8 @@ class Snapshots:
                     boxes = controls(device.dump_hierarchy(), frame.size)
                 except Exception:
                     boxes = ()
-            labels = tuple(annotate(output, box, propose(frame, box, boxes),
+            proposals = propose(frame, box, (bounds for bounds, _ in boxes))
+            labels = tuple(annotate(output, box, proposals,
                                     full_frame=box == (0, 0, *frame.size)))
         buffer = io.BytesIO()
         if level:
@@ -159,20 +143,27 @@ class Snapshots:
                 v.frame.width*v.frame.height for v in self.views.values()) > 32_000_000:
             self.views.popitem(last=False)
         meta = {"snapshot_id": sid, "size": output.size, "source": box}
-        if stable is not None:
-            meta["settled"] = stable
         if labels:
             meta["labels"] = {label: pixels for label, _, pixels in labels}
         return {"meta": meta, "mime": "image/jpeg" if level else "image/png",
                 "data": base64.b64encode(buffer.getvalue()).decode()}
 
-    def validate(self, device, view, points, target=None):
+    def validate(self, device, view, points, target=None, *, strict=True, kind=None):
         current, state = capture(device)
-        if state != view.state or changed(view.frame, current):
+        if state != view.state or current.size != view.frame.size or (strict and changed(view.frame, current)):
             raise InvalidView("screen changed")
-        if target and changed(view.frame.crop(target), current.crop(target), local=True):
+        if kind == "T":
+            try:
+                now = dict(controls(device.dump_hierarchy(), current.size))
+            except Exception:
+                raise InvalidView("cannot verify control") from None
+            matches = [(box, sig) for box, sig in view.boxes if intersect(view.region, box) == target]
+            if len(matches) != 1 or now.get(matches[0][0]) != matches[0][1]:
+                raise InvalidView("control changed")
+        pixels = strict or kind == "V"
+        if pixels and target and changed(view.frame.crop(target), current.crop(target), local=True):
             raise InvalidView("target changed")
-        for x, y in points:
+        for x, y in points if pixels else ():
             box = (max(0, x-28), max(0, y-28), min(current.width, x+29), min(current.height, y+29))
             if changed(view.frame.crop(box), current.crop(box), local=True):
                 raise InvalidView("touch area changed")
@@ -180,10 +171,10 @@ class Snapshots:
                 or view.expires <= time.monotonic()):
             raise InvalidView("expired snapshot or display changed")
 
-    def resolve(self, device, points, snapshot_id=None, target_id=None):
+    def resolve(self, device, points, snapshot_id=None, target_id=None, strict_snapshot=False):
         if snapshot_id is None:
-            if target_id is not None:
-                raise InvalidView("target requires snapshot")
+            if target_id is not None or strict_snapshot:
+                raise InvalidView("target or strict mode requires snapshot")
             size = device.window_size()
             return [check_point(p, size) for p in points]
         view = self.get(snapshot_id)
@@ -199,5 +190,6 @@ class Snapshots:
         if len(resolved) == 2:
             (x, y), (tx, ty) = resolved
             checks.extend((x+(tx-x)*i//4, y+(ty-y)*i//4) for i in (1, 2, 3))
-        self.validate(device, view, checks, box)
+        self.validate(device, view, checks, box, strict=strict_snapshot,
+                      kind=target_id[0] if target_id else None)
         return resolved

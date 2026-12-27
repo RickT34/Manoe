@@ -1,4 +1,5 @@
 """Propose targets in native pixels, then draw in returned image pixels."""
+import hashlib
 import re
 from xml.etree import ElementTree
 
@@ -22,7 +23,7 @@ def area(box):
 
 def controls(xml, size):
     root = ElementTree.fromstring(xml)
-    boxes = set()
+    boxes = {}
     for node in root.iter():
         if node.get("enabled") == "false" or node.get("visible-to-user") == "false":
             continue
@@ -33,8 +34,14 @@ def controls(xml, size):
             continue
         box = intersect(coords, (0, 0, *size))
         if area(box) and area(box) <= size[0] * size[1] * .65:
-            boxes.add(box)
-    return tuple(sorted(boxes, key=lambda b: (area(b), b))[:1024])
+            # Rows often carry their identity in child labels. Ignore transient
+            # focus, drawing order and animated child geometry.
+            keys = ("package", "class", "resource-id", "text", "content-desc",
+                    "clickable", "checkable", "long-clickable", "checked", "selected")
+            identity = [tuple(child.get(k) for k in keys) for child in node.iter()]
+            signature = hashlib.sha256(repr(identity).encode()).digest()
+            boxes.setdefault(box, []).append(signature)
+    return tuple((b, tuple(boxes[b])) for b in sorted(boxes, key=lambda b: (area(b), b))[:1024])
 
 
 def contours(image):

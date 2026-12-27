@@ -17,7 +17,6 @@ QUEUE_SECONDS = 5
 MAX_WAITERS = 32
 LEASE_SECONDS = 30
 TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15}
-OBSERVATION_TIMEOUT = 13
 
 
 class Error(Exception):
@@ -305,7 +304,7 @@ class Lane:
                     self.check()
                     if revision != self.epoch or self.worker is None:
                         raise Error("device changed")
-                    async with asyncio.timeout(OBSERVATION_TIMEOUT):
+                    async with asyncio.timeout(TIMEOUTS["screenshot"] + observation["wait_ms"] / 1000):
                         frame = await self.worker.call("screenshot", dict(observation, _revision=revision))
                     if not frame.get("data") or not frame["meta"].get("snapshot_id") or not frame["mime"]:
                         raise Error("invalid observation")
@@ -316,7 +315,7 @@ class Lane:
                     if not isinstance(exc, Error):
                         self.recycle()
                     result.update(observation_error="timeout" if isinstance(exc, TimeoutError) else "unavailable",
-                                  settled=False, retry=False)
+                                  retry=False)
                     if self.pending_ime or self.pending_clip:
                         result["restore_pending"] = True
                 status = "ok"

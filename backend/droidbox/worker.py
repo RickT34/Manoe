@@ -188,13 +188,15 @@ def execute(device, method, args, views=None):
             raise Rejected("click rejected")
     elif method == "click":
         points = [(args["x"], args["y"])] if "x" in args else []
-        point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"))
+        point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"),
+                               strict_snapshot=args.get("strict_snapshot", False))
         if device.jsonrpc.click(*point) is not True:
             raise Rejected("click rejected")
     elif method == "swipe":
         steps = max(2, int(args["duration"] * 200))
         points = [(args["fx"], args["fy"]), (args["tx"], args["ty"])]
-        first, last = views.resolve(device, points, args.get("snapshot_id"))
+        first, last = views.resolve(device, points, args.get("snapshot_id"),
+                                    strict_snapshot=args.get("strict_snapshot", False))
         if device.jsonrpc.swipe(*first, *last, steps) is not True:
             raise Rejected("swipe rejected")
     elif method == "input_text":

@@ -140,6 +140,9 @@ async def test_surface_and_compatibility(rig, monkeypatch):
     assert len(tools) == 10
     assert tools["screenshot"]["properties"]["quality"]["default"] == "standard"
     assert tools["click"]["properties"]["wait_ms"]["default"] == 500
+    for name in ("click", "swipe"):
+        assert tools[name]["properties"]["strict_snapshot"]["default"] is False
+        assert tools[name]["properties"]["strict_snapshot"]["type"] == "boolean"
     assert "observe" in tools["input_text"]["properties"]
     assert worker.execute(local.device, "device_info", {})["width"] == 600
     monkeypatch.setenv("DROIDBOX_LEGACY_TOOLS", "1")
@@ -250,7 +253,7 @@ def test_stale_snapshot(reason, monkeypatch):
         deadline = cache.views[sid].expires
         monkeypatch.setattr(snapshots, "time", SimpleNamespace(monotonic=lambda: deadline))
     with pytest.raises(InvalidView):
-        cache.resolve(d, [(100, 100)], sid)
+        cache.resolve(d, [(100, 100)], sid, strict_snapshot=reason in ("local", "global"))
 
 
 async def test_eviction_takeover_and_rebind(rig):
@@ -272,12 +275,12 @@ async def test_eviction_takeover_and_rebind(rig):
 async def test_observation_timeout_is_not_action_failure(rig, monkeypatch):
     _, local, api = rig
     local.pause = asyncio.Event()
-    monkeypatch.setattr(execution, "OBSERVATION_TIMEOUT", .04)
-    action = asyncio.create_task(api.call_tool("click", dict(x=3, y=5, observe="annotated")))
+    monkeypatch.setitem(execution.TIMEOUTS, "screenshot", .04)
+    action = asyncio.create_task(api.call_tool("click", dict(x=3, y=5, observe="annotated", wait_ms=0)))
     await asyncio.sleep(.01)
     following = asyncio.create_task(api.call_tool("click", dict(x=10, y=10)))
     result = await action
-    assert result.structuredContent == dict(ok=True, action_completed=True, settled=False,
+    assert result.structuredContent == dict(ok=True, action_completed=True,
                                              observation_error="timeout", retry=False)
     await following
     assert local.log == ["click", "screenshot", "click"]
@@ -303,19 +306,70 @@ async def test_snapshot_target_strictly_scoped(rig):
     local.device.jsonrpc.click.assert_called_once_with(161, 140)
 
 
-async def test_default_settle_and_fresh_snapshot(rig, monkeypatch):
+@pytest.mark.parametrize("observe,delay,expected", [
+    ("none", 2000, []), ("annotated", None, [.5]), ("screenshot", 0, [0]),
+    ("screenshot", 2000, [2]), ("annotated", 125, [.125]),
+])
+async def test_single_observation(rig, monkeypatch, observe, delay, expected):
     _, local, api = rig
     waits = []
     clock = SimpleNamespace(sleep=waits.append, monotonic=lambda: 1.)
     monkeypatch.setattr(snapshots, "time", clock)
-    black = Image.new("RGB", (600, 800))
-    local.device.screenshot = Mock(side_effect=[local.device.frame, black, black])
-    r = await api.call_tool("click", {"x": 1, "y": 2, "observe": "annotated"})
-    assert waits == [.5, .12, .12]
-    assert r.structuredContent["settled"] and r.structuredContent["action_completed"]
+    local.device.screenshot = Mock(return_value=local.device.frame)
+    args = {"x": 1, "y": 2, "observe": observe}
+    if delay is not None:
+        args["wait_ms"] = delay
+    r = await api.call_tool("click", args)
+    assert waits == expected and local.device.screenshot.call_count == len(expected)
+    assert "settled" not in r.structuredContent
+    if observe == "none":
+        return
+    assert r.structuredContent["action_completed"]
     assert r.content[0].mimeType == "image/jpeg"
-    assert "T01" in r.structuredContent["labels"]
-    local.device.screenshot = Mock(side_effect=[black, local.device.frame]*3)
-    r = await api.call_tool("click", {"x": 1, "y": 2, "observe": "screenshot", "wait_ms": 0})
-    assert r.structuredContent["settled"] is False
-    assert waits[3] == 0
+    if observe == "annotated":
+        assert "T01" in r.structuredContent["labels"]
+
+
+@pytest.mark.parametrize("op,args", [
+    ("click", dict(x=12, y=20)), ("swipe", dict(x1=10, y1=15, x2=200, y2=100)),
+])
+async def test_video_coordinates(rig, op, args):
+    _, local, api = rig
+    with pytest.raises(ToolError):
+        await api.call_tool(op, dict(args, strict_snapshot=True))
+    assert not local.log
+    sid = (await api.call_tool("screenshot", {})).structuredContent["snapshot_id"]
+    local.device.frame = Image.new("RGB", (600, 800), "black")
+    with pytest.raises(ToolError, match="screen changed"):
+        await api.call_tool(op, dict(args, snapshot_id=sid, strict_snapshot=True))
+    await api.call_tool(op, dict(args, snapshot_id=sid))
+    assert getattr(local.device.jsonrpc, op).call_count == 1
+
+
+def test_ui_identity_independent_of_animation():
+    d, cache = Device(), Snapshots()
+    xml = '<node clickable="true" resource-id="play" bounds="[20,30][140,90]"><node text="Play"/></node>'
+    d.dump_hierarchy = lambda: xml
+    sid = cache.screenshot(d, annotate_view=True)["meta"]["snapshot_id"]
+    d.frame = Image.new("RGB", d.frame.size, "black")
+    assert cache.resolve(d, [], sid, "T01") == [(80, 60)]
+    with pytest.raises(InvalidView):
+        cache.resolve(d, [], sid, "T01", strict_snapshot=True)
+    for new in (xml.replace("Play", "Delete"), xml.replace("play", "delete"),
+                xml.replace("20,30", "21,30"), "<empty/>", "bad xml"):
+        d.dump_hierarchy = lambda: new
+        with pytest.raises(InvalidView):
+            cache.resolve(d, [], sid, "T01")
+
+
+def test_visual_target_local_change_only():
+    d, cache = Device(), Snapshots()
+    d.dump_hierarchy = lambda: "<empty/>"
+    draw = ImageDraw.Draw(d.frame)
+    draw.rectangle((50, 60, 180, 130), outline="black", width=5)
+    sid = cache.screenshot(d, annotate_view=True)["meta"]["snapshot_id"]
+    draw.rectangle((0, 350, 599, 799), fill="black")
+    assert cache.resolve(d, [], sid, "V01")
+    draw.rectangle((60, 70, 170, 120), fill="black")
+    with pytest.raises(InvalidView):
+        cache.resolve(d, [], sid, "V01")
