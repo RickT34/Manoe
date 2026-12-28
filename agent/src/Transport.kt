@@ -4,13 +4,10 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
-import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
 import javax.net.ssl.X509TrustManager
@@ -38,11 +35,7 @@ internal class Transport(
     private val lan: Network? = if (target.mode == Mode.LAN_HTTP && !target.loopback)
         network.activeNetwork else null
 ) {
-    private companion object {
-        val watchdog = ScheduledThreadPoolExecutor(1).apply { removeOnCancelPolicy = true }
-    }
-    @Volatile private var active: HttpURLConnection? = null
-    @Volatile private var cancelled = false
+    private val requests = HttpPost()
     private val sockets by lazy { SSLContext.getInstance("TLS").apply {
         // The manually confirmed DER fingerprint is the only trust anchor, including for
         // self-signed Core leaves. Keep the platform HTTPS hostname verifier intact.
@@ -81,50 +74,12 @@ internal class Transport(
         Transport(network, target, token, lan).post("stop", json("session_id" to id))
     }
 
-    fun cancel() {
-        cancelled = true
-        active?.let { connection -> Thread { runCatching { connection.disconnect() } }.start() }
-    }
+    fun cancel() = requests.cancel()
 
     fun post(route: String, body: JSONObject = JSONObject()): JSONObject {
         check((route == "pair") == (token == null))
         val bytes = body.toString().toByteArray()
         require(bytes.size <= if (route == "result") 12 shl 20 else 4096)
-        val conn = connect(route)
-        active = conn
-        // A read timeout alone does not bound a trickling reply or a blocked upload.
-        val limit = if (route == "poll") 19L else 14L
-        val timer = watchdog.schedule({ if (active === conn) cancel() }, limit, TimeUnit.SECONDS)
-        try {
-            check(!cancelled)
-            conn.instanceFollowRedirects = false
-            conn.useCaches = false
-            conn.connectTimeout = 4500
-            conn.readTimeout = if (route == "poll") 16500 else 8000
-            conn.requestMethod = "POST"
-            conn.doOutput = true
-            conn.setFixedLengthStreamingMode(bytes.size)
-            conn.setRequestProperty("Connection", "close")
-            conn.setRequestProperty("Content-Type", "application/json")
-            if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token)
-            conn.outputStream.use { check(!cancelled); it.write(bytes) }
-            check(conn.responseCode == 200)
-            val data = ByteArrayOutputStream()
-            conn.inputStream.use { input ->
-                val block = ByteArray(4096)
-                while (true) {
-                    val n = input.read(block)
-                    if (n < 0) break
-                    check(!cancelled && data.size() + n <= if (route == "poll") 131072 else 4096)
-                    data.write(block, 0, n)
-                }
-            }
-            check(!cancelled)
-            return JSONObject(data.toString("UTF-8"))
-        } finally {
-            active = null
-            timer.cancel(false)
-            conn.disconnect()
-        }
+        return requests.send(connect(route), route, bytes, token) { JSONObject(it) }
     }
 }

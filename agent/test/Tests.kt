@@ -21,6 +21,7 @@ private fun decodeQr(text: String, turns: Int = 0, inverted: Boolean = false): S
 }
 
 fun main() {
+    checkHttpPost()
     checkPreviewGeometry()
     checkWindowGuards()
     fun rejects(action: () -> Unit) = check(runCatching(action).isFailure)

@@ -1,4 +1,4 @@
-# DroidBox Agent 0.4.0
+# DroidBox Agent 0.4.1
 
 A separate, opt-in Android client for [Agent v1](../backend/AGENT_PROTOCOL.md). Web uses `/ui/`, MCP uses `/mcp` and the Agent posts only to `/agent/v1/` on the same origin. The IME remains a separate offline APK.
 
