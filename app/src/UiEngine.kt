@@ -1,0 +1,350 @@
+package io.droidbox.agent
+
+import org.w3c.dom.Document
+import org.w3c.dom.Element
+import org.w3c.dom.Node
+import org.w3c.dom.NodeList
+import org.xml.sax.InputSource
+import java.io.StringReader
+import java.security.MessageDigest
+import javax.xml.parsers.DocumentBuilderFactory
+import javax.xml.xpath.XPathConstants
+import javax.xml.xpath.XPathFactory
+
+internal class UiEngineError(val code: String, message: String = code) : Exception(message)
+
+internal data class Box(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width: Int get() = maxOf(0, right - left)
+    val height: Int get() = maxOf(0, bottom - top)
+    val area: Long get() = width.toLong() * height.toLong()
+    val centerX: Int get() = (left + right) / 2
+    val centerY: Int get() = (top + bottom) / 2
+
+    fun intersect(other: Box): Box = Box(
+        maxOf(left, other.left),
+        maxOf(top, other.top),
+        minOf(right, other.right),
+        minOf(bottom, other.bottom)
+    )
+
+    fun toJsonArray(): JArr = jArr(left, top, right, bottom)
+    fun centerJson(): JArr = jArr(centerX, centerY)
+}
+
+internal data class UiNode(
+    val tag: String,
+    val attrs: Map<String, String>,
+    val children: List<UiNode>,
+    val bounds: Box
+) {
+    fun attr(name: String): String? = attrs[name]
+
+    fun iter(): Sequence<UiNode> = sequence {
+        yield(this@UiNode)
+        for (c in children) yieldAll(c.iter())
+    }
+
+    fun iterNodes(): Sequence<UiNode> = iter().filter { it.tag == "node" }
+}
+
+internal data class ParsedHierarchy(
+    val xml: String,
+    val document: Document,
+    val root: UiNode
+)
+
+internal data class SelectorSpec(
+    val text: String? = null,
+    val textContains: String? = null,
+    val description: String? = null,
+    val descriptionContains: String? = null,
+    val label: String? = null,
+    val labelContains: String? = null,
+    val resourceId: String? = null,
+    val className: String? = null,
+    val index: Int? = null
+) {
+    companion object {
+        private val allowedKeys = setOf(
+            "text", "text_contains", "description", "description_contains",
+            "label", "label_contains", "resource_id", "class_name", "index"
+        )
+
+        fun fromJson(obj: JObj): SelectorSpec {
+            val unknown = obj.keys() - allowedKeys
+            if (unknown.isNotEmpty()) {
+                throw IllegalArgumentException("unknown selector field(s): ${unknown.joinToString(",")}")
+            }
+            fun strField(key: String): String? {
+                val v = obj.strOrNull(key) ?: return null
+                if (v.isEmpty() || v.length > 512) {
+                    throw IllegalArgumentException("selector.$key must be 1..512 chars")
+                }
+                return v
+            }
+            val index = obj.intOrNull("index")
+            if (index != null && index !in 0..65535) {
+                throw IllegalArgumentException("selector.index must be 0..65535")
+            }
+            val spec = SelectorSpec(
+                text = strField("text"),
+                textContains = strField("text_contains"),
+                description = strField("description"),
+                descriptionContains = strField("description_contains"),
+                label = strField("label"),
+                labelContains = strField("label_contains"),
+                resourceId = strField("resource_id"),
+                className = strField("class_name"),
+                index = index
+            )
+            if (spec.text == null && spec.textContains == null &&
+                spec.description == null && spec.descriptionContains == null &&
+                spec.label == null && spec.labelContains == null &&
+                spec.resourceId == null && spec.className == null
+            ) {
+                throw IllegalArgumentException("selector needs a filter")
+            }
+            return spec
+        }
+    }
+}
+
+internal object UiEngine {
+    private val FIELDS = listOf(
+        "text" to "text",
+        "description" to "content-desc",
+        "resource_id" to "resource-id",
+        "class_name" to "class"
+    )
+    private val FLAGS = listOf(
+        "clickable", "long-clickable", "checkable", "checked",
+        "selected", "scrollable", "focused", "password"
+    )
+    private val REDACT_ATTRS = listOf("text", "content-desc", "hint", "hintText", "description", "value")
+    private val BOUNDS_NUM = Regex("-?\\d+")
+
+    fun parseBounds(raw: String?): Box {
+        if (raw.isNullOrEmpty()) return Box(0, 0, 0, 0)
+        val nums = BOUNDS_NUM.findAll(raw).map { it.value.toIntOrNull() ?: 0 }.toList()
+        return if (nums.size == 4) Box(nums[0], nums[1], nums[2], nums[3]) else Box(0, 0, 0, 0)
+    }
+
+    fun parseHierarchy(raw: String): ParsedHierarchy {
+        if (raw.isEmpty() || raw.contains("<!DOCTYPE", ignoreCase = true) || raw.contains("<!ENTITY", ignoreCase = true)) {
+            throw UiEngineError("invalid_hierarchy", "invalid hierarchy")
+        }
+        val dbf = DocumentBuilderFactory.newInstance().apply {
+            isNamespaceAware = false
+            isExpandEntityReferences = false
+            runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+            runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+            runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+            runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+        }
+        val doc = try {
+            dbf.newDocumentBuilder().parse(InputSource(StringReader(raw)))
+        } catch (_: Exception) {
+            throw UiEngineError("invalid_hierarchy", "invalid hierarchy")
+        }
+        val rootEl = doc.documentElement ?: throw UiEngineError("invalid_hierarchy", "invalid hierarchy")
+        redactElement(rootEl, false)
+        val rootNode = buildNode(rootEl)
+        return ParsedHierarchy(raw, doc, rootNode)
+    }
+
+    private fun redactElement(el: Element, inPassword: Boolean) {
+        val isPwd = inPassword || el.getAttribute("password") == "true"
+        if (isPwd) {
+            for (k in REDACT_ATTRS) {
+                if (el.hasAttribute(k)) el.removeAttribute(k)
+            }
+        }
+        var child: Node? = el.firstChild
+        while (child != null) {
+            if (child is Element) {
+                redactElement(child, isPwd)
+            } else if (isPwd && child.nodeType == Node.TEXT_NODE) {
+                child.textContent = ""
+            }
+            child = child.nextSibling
+        }
+    }
+
+    private fun buildNode(el: Element): UiNode {
+        val attrs = LinkedHashMap<String, String>()
+        val named = el.attributes
+        for (i in 0 until named.length) {
+            val item = named.item(i)
+            attrs[item.nodeName] = item.nodeValue.orEmpty()
+        }
+        val children = ArrayList<UiNode>()
+        var child: Node? = el.firstChild
+        while (child != null) {
+            if (child is Element) children.add(buildNode(child))
+            child = child.nextSibling
+        }
+        return UiNode(el.tagName, attrs, children, parseBounds(attrs["bounds"]))
+    }
+
+    fun visible(node: UiNode): Boolean {
+        val b = node.bounds
+        return node.attr("visible-to-user") != "false" && b.right > maxOf(b.left, 0) && b.bottom > maxOf(b.top, 0)
+    }
+
+    fun compact(node: UiNode): JObj {
+        val item = JObj()
+        for ((outKey, xmlAttr) in FIELDS) {
+            val v = node.attr(xmlAttr)
+            if (!v.isNullOrEmpty()) item.put(outKey, v.take(160))
+        }
+        val hint = node.attr("hint")?.takeIf { it.isNotEmpty() } ?: node.attr("hintText")?.takeIf { it.isNotEmpty() }
+        if (hint != null) item.put("hint", hint.take(160))
+        item.put("bounds", node.bounds.toJsonArray())
+        item.put("center", node.bounds.centerJson())
+        val flags = ArrayList<String>()
+        for (f in FLAGS) {
+            if (node.attr(f) == "true") flags.add(f)
+        }
+        if (node.attr("enabled") == "false") flags.add("disabled")
+        if (flags.isNotEmpty()) item.put("flags", jArrFromList(flags))
+        return item
+    }
+
+    fun summary(pkg: String, activity: String, keyboard: Boolean?, root: UiNode, region: Box? = null): JObj {
+        val visibleNodes = root.iter().filter(::visible).toList()
+        val focused = visibleNodes.firstOrNull { it.attr("focused") == "true" }
+        val targets = ArrayList<JObj>()
+        for (n in visibleNodes) {
+            if (region != null) {
+                val cx = n.bounds.centerX
+                val cy = n.bounds.centerY
+                if (cx !in region.left until region.right || cy !in region.top until region.bottom) continue
+            }
+            val hasInfo = !n.attr("text").isNullOrEmpty() ||
+                !n.attr("content-desc").isNullOrEmpty() ||
+                !n.attr("hint").isNullOrEmpty() ||
+                !n.attr("hintText").isNullOrEmpty() ||
+                !n.attr("resource-id").isNullOrEmpty()
+            val hasFlag = FLAGS.any { n.attr(it) == "true" }
+            if (hasInfo || hasFlag) {
+                targets.add(compact(n))
+            }
+        }
+        val hasDialog = visibleNodes.any { n ->
+            n.attr("class").orEmpty().contains("dialog", ignoreCase = true) ||
+                n.attr("resource-id").orEmpty().endsWith("/alertTitle")
+        }
+        return jObj(
+            "package" to pkg,
+            "activity" to activity,
+            "keyboard" to keyboard,
+            "dialog" to hasDialog,
+            "focus" to focused?.let(::compact),
+            "targets" to jArrFromList(targets.take(80)),
+            "truncated" to (targets.size > 80)
+        )
+    }
+
+    private fun matchesSelector(n: UiNode, s: SelectorSpec): Boolean {
+        val text = n.attr("text").orEmpty()
+        val desc = n.attr("content-desc").orEmpty()
+        val hint = n.attr("hint")?.takeIf { it.isNotEmpty() } ?: n.attr("hintText").orEmpty()
+        if (s.text != null && n.attr("text") != s.text) return false
+        if (s.description != null && n.attr("content-desc") != s.description) return false
+        if (s.resourceId != null && n.attr("resource-id") != s.resourceId) return false
+        if (s.className != null && n.attr("class") != s.className) return false
+        if (s.textContains != null && !text.contains(s.textContains)) return false
+        if (s.descriptionContains != null && !desc.contains(s.descriptionContains)) return false
+        if (s.label != null && s.label != text && s.label != desc && s.label != hint) return false
+        if (s.labelContains != null &&
+            !text.contains(s.labelContains) &&
+            !desc.contains(s.labelContains) &&
+            !hint.contains(s.labelContains)
+        ) return false
+        return true
+    }
+
+    fun match(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): List<UiNode> {
+        if ((selector == null) == (xpath == null)) {
+            throw UiEngineError("invalid_selector", "choose one selector or XPath")
+        }
+        if (xpath != null) {
+            val nodeList = try {
+                val xp = XPathFactory.newInstance().newXPath()
+                xp.evaluate(xpath, tree.document, XPathConstants.NODESET) as? NodeList
+                    ?: throw UiEngineError("invalid_xpath", "XPath must return elements")
+            } catch (e: UiEngineError) {
+                throw e
+            } catch (_: Exception) {
+                throw UiEngineError("invalid_xpath", "invalid XPath")
+            }
+            val matched = ArrayList<UiNode>(nodeList.length)
+            for (i in 0 until nodeList.length) {
+                val item = nodeList.item(i)
+                if (item !is Element) {
+                    throw UiEngineError("invalid_xpath", "XPath must return elements")
+                }
+                val uiNode = buildNode(item)
+                if (visible(uiNode)) matched.add(uiNode)
+            }
+            return matched
+        }
+        val spec = selector!!
+        val nodes = tree.root.iter().filter { visible(it) && matchesSelector(it, spec) }.toList()
+        val idx = spec.index ?: return nodes
+        return if (idx in nodes.indices) listOf(nodes[idx]) else emptyList()
+    }
+
+    fun singleCenter(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): Pair<Int, Int> {
+        val found = match(tree, selector, xpath)
+        if (found.size != 1) {
+            throw UiEngineError(
+                "ambiguous_or_missing_target",
+                "expected one visible target; specify selector.index or indexed XPath"
+            )
+        }
+        if (found[0].attr("enabled") == "false") {
+            throw UiEngineError("target_disabled", "target disabled")
+        }
+        return found[0].bounds.centerX to found[0].bounds.centerY
+    }
+
+    data class ControlSignature(val box: Box, val signatures: List<String>)
+
+    private val SIG_KEYS = listOf(
+        "package", "class", "resource-id", "text", "content-desc",
+        "clickable", "checkable", "long-clickable", "checked", "selected"
+    )
+
+    fun controls(root: UiNode, width: Int, height: Int): List<ControlSignature> {
+        val display = Box(0, 0, width, height)
+        val maxArea = width.toLong() * height.toLong() * 65L / 100L
+        val grouped = LinkedHashMap<Box, MutableList<String>>()
+        for (node in root.iter()) {
+            if (node.attr("enabled") == "false" || node.attr("visible-to-user") == "false") continue
+            val interactive = node.attr("clickable") == "true" ||
+                node.attr("checkable") == "true" ||
+                node.attr("long-clickable") == "true"
+            if (!interactive) continue
+            val clipped = node.bounds.intersect(display)
+            if (clipped.area <= 0 || clipped.area > maxArea) continue
+            val sb = StringBuilder()
+            for (child in node.iter()) {
+                for (k in SIG_KEYS) {
+                    sb.append(child.attr(k).orEmpty()).append('\u001f')
+                }
+                sb.append('\u001e')
+            }
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(sb.toString().toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            grouped.getOrPut(clipped) { ArrayList() }.add(digest)
+        }
+        return grouped.entries
+            .sortedWith(compareBy<Map.Entry<Box, MutableList<String>>> { it.key.area }
+                .thenBy { it.key.left }.thenBy { it.key.top }
+                .thenBy { it.key.right }.thenBy { it.key.bottom })
+            .take(1024)
+            .map { ControlSignature(it.key, it.value.toList()) }
+    }
+}

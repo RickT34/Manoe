@@ -1,0 +1,277 @@
+package io.droidbox.agent
+
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.SocketException
+import java.net.URLDecoder
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+internal class McpHttpServer(
+    private val bindHost: String,
+    private val port: Int,
+    private val keys: ApiKeyManager,
+    private val engine: McpEngine,
+    private val healthSupplier: () -> JObj,
+    private val onCallLog: (McpCallLog) -> Unit = {}
+) {
+    private val running = AtomicBoolean(false)
+    @Volatile private var socket: ServerSocket? = null
+    @Volatile private var acceptThread: Thread? = null
+    @Volatile private var pool: ExecutorService? = null
+
+    val isRunning: Boolean get() = running.get()
+    val boundPort: Int get() = socket?.localPort ?: port
+
+    fun start() {
+        if (!running.compareAndSet(false, true)) return
+        try {
+            val srv = ServerSocket(port, 32, InetAddress.getByName(bindHost))
+            srv.reuseAddress = true
+            socket = srv
+            val workers = Executors.newFixedThreadPool(6) { r ->
+                Thread(r, "droidbox-mcp-worker").apply { isDaemon = true }
+            }
+            pool = workers
+            val thread = Thread({
+                while (running.get()) {
+                    val client = try {
+                        srv.accept()
+                    } catch (_: SocketException) {
+                        break
+                    } catch (_: Exception) {
+                        if (!running.get()) break
+                        continue
+                    }
+                    workers.execute { handleClient(client) }
+                }
+            }, "droidbox-mcp-accept").apply { isDaemon = true }
+            acceptThread = thread
+            thread.start()
+        } catch (e: Exception) {
+            running.set(false)
+            runCatching { socket?.close() }
+            socket = null
+            pool?.shutdownNow()
+            pool = null
+            throw e
+        }
+    }
+
+    fun stop() {
+        if (!running.compareAndSet(true, false)) return
+        runCatching { socket?.close() }
+        socket = null
+        pool?.shutdownNow()
+        pool = null
+        acceptThread = null
+    }
+
+    private fun handleClient(client: Socket) {
+        client.use { sock ->
+            sock.soTimeout = 15_000
+            val input = BufferedInputStream(sock.getInputStream())
+            val output = sock.getOutputStream()
+            val req = try {
+                readHttpRequest(input) ?: return
+            } catch (e: HttpTooLarge) {
+                writeResponse(output, 413, "Payload Too Large", "application/json", """{"error":"payload_too_large"}""")
+                return
+            } catch (_: Exception) {
+                writeResponse(output, 400, "Bad Request", "application/json", """{"error":"bad_request"}""")
+                return
+            }
+
+            val rawTarget = req.target
+            val path = rawTarget.substringBefore('?')
+            val query = parseQuery(rawTarget.substringAfter('?', ""))
+
+            if (path == "/health") {
+                if (req.method != "GET") {
+                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "GET"))
+                    return
+                }
+                val payload = JsonCodec.stringify(healthSupplier())
+                writeResponse(output, 200, "OK", "application/json; charset=utf-8", payload)
+                return
+            }
+
+            if (path != "/mcp") {
+                writeResponse(output, 404, "Not Found", "application/json", """{"error":"not_found"}""")
+                return
+            }
+
+            when (req.method) {
+                "OPTIONS" -> {
+                    writeResponse(output, 204, "No Content", null, "", mapOf("Allow" to "POST, DELETE, OPTIONS"))
+                    return
+                }
+                "DELETE" -> {
+                    writeResponse(output, 204, "No Content", null, "")
+                    return
+                }
+                "GET" -> {
+                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"))
+                    return
+                }
+                "POST" -> {}
+                else -> {
+                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"))
+                    return
+                }
+            }
+
+            val auth = req.headers["authorization"] ?: ""
+            val token = if (auth.startsWith("Bearer ", ignoreCase = true)) auth.substring(7).trim() else ""
+            val keyRecord = keys.verify(token)
+            if (keyRecord == null) {
+                writeResponse(
+                    output, 401, "Unauthorized", "application/json",
+                    """{"error":"unauthorized"}""",
+                    mapOf("WWW-Authenticate" to """Bearer realm="DroidBox"""")
+                )
+                return
+            }
+
+            val started = System.currentTimeMillis()
+            val (responseJson, opName) = engine.handleJsonRpc(req.body)
+            val elapsed = System.currentTimeMillis() - started
+            if (opName !in setOf("ping", "notifications/initialized")) {
+                val ok = responseJson == null || !responseJson.contains("\"isError\":true") && !responseJson.contains("\"error\":{")
+                runCatching {
+                    onCallLog(McpCallLog(started, keyRecord.name, opName, ok, elapsed))
+                }
+            }
+
+            if (responseJson == null) {
+                writeResponse(output, 202, "Accepted", null, "")
+            } else {
+                writeResponse(output, 200, "OK", "application/json; charset=utf-8", responseJson)
+            }
+        }
+    }
+
+    private class HttpTooLarge : Exception()
+    private data class HttpRequest(
+        val method: String,
+        val target: String,
+        val headers: Map<String, String>,
+        val body: String
+    )
+
+    private fun readLine(input: InputStream, maxLen: Int = 8192): String? {
+        val out = ByteArrayOutputStream(128)
+        while (true) {
+            val b = input.read()
+            if (b == -1) return if (out.size() == 0) null else out.toString("ISO-8859-1")
+            if (b == '\n'.code) break
+            if (b != '\r'.code) {
+                if (out.size() >= maxLen) throw HttpTooLarge()
+                out.write(b)
+            }
+        }
+        return out.toString("ISO-8859-1")
+    }
+
+    private fun readHttpRequest(input: InputStream): HttpRequest? {
+        val requestLine = readLine(input) ?: return null
+        val parts = requestLine.split(' ')
+        if (parts.size < 2) throw IllegalArgumentException("bad request line")
+        val method = parts[0].uppercase()
+        val target = parts[1]
+        val headers = LinkedHashMap<String, String>()
+        var headerCount = 0
+        while (true) {
+            val line = readLine(input) ?: break
+            if (line.isEmpty()) break
+            if (++headerCount > 64) throw IllegalArgumentException("too many headers")
+            val colon = line.indexOf(':')
+            if (colon > 0) {
+                val k = line.substring(0, colon).trim().lowercase()
+                val v = line.substring(colon + 1).trim()
+                headers[k] = v
+            }
+        }
+        val maxBody = 1_048_576
+        val te = headers["transfer-encoding"].orEmpty().lowercase()
+        val bodyBytes = if (te.contains("chunked")) {
+            val buf = ByteArrayOutputStream()
+            while (true) {
+                val sizeLine = readLine(input) ?: throw IllegalArgumentException("eof in chunked")
+                val chunkLen = sizeLine.substringBefore(';').trim().toIntOrNull(16)
+                    ?: throw IllegalArgumentException("bad chunk size")
+                if (chunkLen == 0) {
+                    while (true) {
+                        val trailer = readLine(input) ?: break
+                        if (trailer.isEmpty()) break
+                    }
+                    break
+                }
+                if (buf.size() + chunkLen > maxBody) throw HttpTooLarge()
+                val chunk = readExact(input, chunkLen)
+                buf.write(chunk)
+                readLine(input) // trailing CRLF
+            }
+            buf.toByteArray()
+        } else {
+            val len = headers["content-length"]?.toIntOrNull() ?: 0
+            if (len < 0) throw IllegalArgumentException("negative content-length")
+            if (len > maxBody) throw HttpTooLarge()
+            if (len == 0) ByteArray(0) else readExact(input, len)
+        }
+        return HttpRequest(method, target, headers, String(bodyBytes, Charsets.UTF_8))
+    }
+
+    private fun readExact(input: InputStream, count: Int): ByteArray {
+        val buf = ByteArray(count)
+        var offset = 0
+        while (offset < count) {
+            val n = input.read(buf, offset, count - offset)
+            if (n < 0) throw IllegalArgumentException("unexpected EOF")
+            offset += n
+        }
+        return buf
+    }
+
+    private fun parseQuery(raw: String): Map<String, String> {
+        if (raw.isEmpty()) return emptyMap()
+        val map = LinkedHashMap<String, String>()
+        for (pair in raw.split('&')) {
+            if (pair.isEmpty()) continue
+            val eq = pair.indexOf('=')
+            val k = if (eq >= 0) pair.substring(0, eq) else pair
+            val v = if (eq >= 0) pair.substring(eq + 1) else ""
+            runCatching {
+                map[URLDecoder.decode(k, "UTF-8").lowercase()] = URLDecoder.decode(v, "UTF-8")
+            }
+        }
+        return map
+    }
+
+    private fun writeResponse(
+        output: java.io.OutputStream,
+        status: Int,
+        reason: String,
+        contentType: String?,
+        body: String,
+        extraHeaders: Map<String, String> = emptyMap()
+    ) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder(256)
+        sb.append("HTTP/1.1 ").append(status).append(' ').append(reason).append("\r\n")
+        if (contentType != null) sb.append("Content-Type: ").append(contentType).append("\r\n")
+        sb.append("Content-Length: ").append(bytes.size).append("\r\n")
+        sb.append("Cache-Control: no-store\r\n")
+        sb.append("Connection: close\r\n")
+        for ((k, v) in extraHeaders) sb.append(k).append(": ").append(v).append("\r\n")
+        sb.append("\r\n")
+        output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
+        if (bytes.isNotEmpty()) output.write(bytes)
+        output.flush()
+    }
+}

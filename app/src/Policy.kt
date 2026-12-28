@@ -1,0 +1,540 @@
+package io.droidbox.agent
+
+import java.net.URI
+import java.net.URL
+import java.net.URLDecoder
+import java.security.MessageDigest
+
+internal val secretPattern = Regex("[A-Za-z0-9_-]{43}")
+internal val idPattern = Regex("[a-f0-9]{32}")
+
+internal class Rejected(val code: String, val detail: String? = null) : Exception()
+internal fun requireSafe(ok: Boolean, code: String = "protected_screen", detail: String? = null) {
+    if (!ok) throw Rejected(code, detail)
+}
+
+internal fun sessionCapabilities(sdk: Int): List<String> {
+    require(sdk >= 30)
+    return listOf("info", "tree", "screenshot", "apps", "tap", "swipe", "input", "key", "open")
+}
+
+internal data class TargetScreen(val pkg: String, val width: Int, val height: Int, val rotation: Int) {
+    init {
+        require(packagePattern.matches(pkg) && width in 1..16384 && height in 1..16384 && rotation in 0..3)
+    }
+
+    fun matches(other: TargetScreen?) = other != null && pkg == other.pkg &&
+        width == other.width && height == other.height && rotation == other.rotation
+
+    fun contains(x: Int, y: Int) = x in 0 until width && y in 0 until height
+    fun fits(w: Int, h: Int) = w == width && h == height && w.toLong() * h <= 16_777_216
+}
+
+internal enum class SecurityPolicy(val wire: String) {
+    STRICT("strict"),
+    BALANCED("balanced"),
+    FULL_ACCESS("full-access");
+
+    companion object {
+        fun fromWire(value: String?): SecurityPolicy = when (value) {
+            "balanced" -> BALANCED
+            "full-access", "lab" -> FULL_ACCESS
+            else -> STRICT
+        }
+    }
+}
+
+internal const val WIN_APPLICATION = 1
+internal const val WIN_INPUT_METHOD = 2
+internal const val WIN_SYSTEM = 3
+internal const val WIN_ACCESSIBILITY_OVERLAY = 4
+internal const val WIN_SPLIT_SCREEN_DIVIDER = 5
+internal const val WIN_MAGNIFICATION_OVERLAY = 6
+
+internal fun windowTypeName(type: Int): String = when (type) {
+    WIN_APPLICATION -> "application"
+    WIN_INPUT_METHOD -> "input_method"
+    WIN_SYSTEM -> "system"
+    WIN_ACCESSIBILITY_OVERLAY -> "accessibility_overlay"
+    WIN_SPLIT_SCREEN_DIVIDER -> "split_screen_divider"
+    WIN_MAGNIFICATION_OVERLAY -> "magnification_overlay"
+    else -> "type_$type"
+}
+
+// Only redundant foreground metadata reads can share a check. Never authorize content
+// or an action from an earlier capture, even if the app has kept the same window.
+internal data class Frame(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width get() = right - left
+    val height get() = bottom - top
+    val isEmpty get() = left >= right || top >= bottom
+    val area get() = if (isEmpty) 0L else width.toLong() * height.toLong()
+
+    fun intersect(other: Frame): Frame? {
+        val l = maxOf(left, other.left)
+        val t = maxOf(top, other.top)
+        val r = minOf(right, other.right)
+        val b = minOf(bottom, other.bottom)
+        return if (l < r && t < b) Frame(l, t, r, b) else null
+    }
+
+    fun union(other: Frame) = Frame(
+        minOf(left, other.left), minOf(top, other.top),
+        maxOf(right, other.right), maxOf(bottom, other.bottom)
+    )
+}
+
+internal data class WindowInfoData(
+    val id: Int,
+    val type: Int,
+    val layer: Int,
+    val active: Boolean,
+    val focused: Boolean,
+    val displayId: Int,
+    val pip: Boolean,
+    val frame: Frame
+)
+
+internal data class OverlapResult(
+    val bounds: Frame,
+    val ime: Frame?,
+    val rejectedDetail: String? = null
+)
+
+internal fun selectFocusedWindow(
+    windows: List<WindowInfoData>,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Pair<WindowInfoData?, String?> {
+    val focusedApp = windows.singleOrNull { it.active && it.focused && it.type == WIN_APPLICATION }
+    if (focusedApp != null) return focusedApp to null
+    if (policy == SecurityPolicy.BALANCED) {
+        windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }?.let { return it to null }
+        windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }?.let { return it to null }
+    } else if (policy == SecurityPolicy.FULL_ACCESS) {
+        val fallback = windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }
+            ?: windows.singleOrNull { it.active && it.type == WIN_APPLICATION }
+            ?: windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }
+        if (fallback != null) return fallback to null
+    }
+    val active = windows.firstOrNull { it.active && it.focused } ?: windows.firstOrNull { it.active }
+    val detail = if (active != null) "active_type=${windowTypeName(active.type)}" else "windows=${windows.size}"
+    return null to detail
+}
+
+internal fun evaluateOverlaps(
+    window: WindowInfoData,
+    others: List<WindowInfoData>,
+    initialBounds: Frame,
+    screen: TargetScreen,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): OverlapResult {
+    var left = initialBounds.left
+    var top = initialBounds.top
+    var right = initialBounds.right
+    var bottom = initialBounds.bottom
+    var ime: Frame? = null
+
+    fun currentBounds() = Frame(left, top, right, bottom)
+
+    for (other in others) {
+        if (other.id == window.id) continue
+        val rect = other.frame
+        if (other.type == WIN_INPUT_METHOD) {
+            if (policy == SecurityPolicy.STRICT) {
+                if (ime != null || rect.isEmpty) {
+                    return OverlapResult(currentBounds(), ime, "type=input_method")
+                }
+                ime = rect
+            } else if (!rect.isEmpty) {
+                ime = ime?.union(rect) ?: rect
+            }
+            continue
+        }
+        if (other.type == WIN_SYSTEM && !rect.isEmpty) {
+            when {
+                rect.top == 0 && rect.height < screen.height / 10 ->
+                    top = maxOf(top, rect.bottom)
+                rect.bottom == screen.height && rect.height < screen.height / 10 ->
+                    bottom = minOf(bottom, rect.top)
+                rect.left == 0 && rect.width < screen.width / 10 ->
+                    left = maxOf(left, rect.right)
+                rect.right == screen.width && rect.width < screen.width / 10 ->
+                    right = minOf(right, rect.left)
+                else -> {
+                    if (policy == SecurityPolicy.FULL_ACCESS) continue
+                    val cur = currentBounds()
+                    val hit = rect.intersect(cur) ?: continue
+                    if (policy == SecurityPolicy.STRICT) {
+                        return OverlapResult(cur, ime, "type=system")
+                    }
+                    if (other.layer >= window.layer && hit.area * 100 >= cur.area * 35) {
+                        return OverlapResult(cur, ime, "type=system")
+                    }
+                }
+            }
+            continue
+        }
+        if (policy == SecurityPolicy.FULL_ACCESS) continue
+        val cur = currentBounds()
+        val hit = rect.intersect(cur)
+        if (policy == SecurityPolicy.STRICT) {
+            if (hit != null || other.layer >= window.layer) {
+                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
+            }
+        } else {
+            if (rect.isEmpty || other.layer < window.layer || hit == null) continue
+            if (hit.area * 100 >= cur.area * 35) {
+                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
+            }
+        }
+    }
+    return OverlapResult(currentBounds(), ime, null)
+}
+
+internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
+                              val bounds: Frame, val ime: Frame?, val window: Frame = bounds)
+
+internal class ForegroundCheck(val window: WindowKey, val time: Long) {
+    fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..1500L
+    fun reusable(op: String, current: WindowKey, now: Long) =
+        op == "info" && fresh(current, now) && now - time <= 600L
+}
+
+internal fun isSystemUiPackage(pkg: String): Boolean {
+    val p = pkg.lowercase()
+    return p == "com.android.systemui" || p.endsWith(".systemui")
+}
+
+internal fun isEscapeKey(key: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean = when (key) {
+    "home" -> true
+    "back" -> policy == SecurityPolicy.BALANCED || policy == SecurityPolicy.FULL_ACCESS
+    else -> false
+}
+
+internal fun acceptsWindow(
+    pkg: String,
+    op: String,
+    dashboardFocused: Boolean,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean = when {
+    pkg == "io.droidbox.agent" -> dashboardFocused && (op == "open" || op == "info")
+    policy == SecurityPolicy.FULL_ACCESS -> true
+    policy == SecurityPolicy.BALANCED && isSystemUiPackage(pkg) ->
+        op in setOf("info", "tree", "screenshot", "key", "open")
+    else -> !protectedPackage(pkg, policy)
+}
+
+internal fun acceptsNodePackage(
+    nodePkg: String?,
+    rootPkg: String,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean {
+    if (nodePkg == null || nodePkg == rootPkg) return true
+    return when (policy) {
+        SecurityPolicy.STRICT -> false
+        SecurityPolicy.BALANCED -> !protectedPackage(nodePkg, policy)
+        SecurityPolicy.FULL_ACCESS -> nodePkg.lowercase() != "io.droidbox.agent"
+    }
+}
+
+internal fun acceptsNodeWindow(
+    nodeWindowId: Int,
+    rootWindowId: Int,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean = when (policy) {
+    SecurityPolicy.STRICT -> nodeWindowId == rootWindowId
+    SecurityPolicy.BALANCED, SecurityPolicy.FULL_ACCESS ->
+        nodeWindowId == rootWindowId || nodeWindowId < 0
+}
+
+internal data class SessionSettings(
+    val autoReconnect: Boolean = true,
+    val autoStart: Boolean = true,
+    val keepOnLock: Boolean = true
+)
+
+internal fun reconnectDelayMs(attempt: Int, serverDisabled: Boolean = false): Long {
+    if (serverDisabled) return 30_000L
+    return when {
+        attempt <= 0 -> 2_000L
+        attempt == 1 -> 4_000L
+        attempt == 2 -> 8_000L
+        attempt == 3 -> 15_000L
+        else -> 30_000L
+    }
+}
+
+internal fun captureWait(last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
+    val wait = maxOf(0L, last + (if (retry) 600 else 400) - now)
+    return wait.takeIf { now + it + 50 < deadline }
+}
+
+// Window captures can be window-local. Only probes may accept that exact geometry.
+internal inline fun visibleCapture(sdk: Int, pixels: Boolean, key: WindowKey, width: Int, height: Int,
+                                   pixel: (Int, Int) -> Int): Boolean {
+    val local = !key.screen.fits(width, height)
+    val frame = key.window
+    if (local && (sdk < 34 || pixels || width != frame.right - frame.left ||
+            height != frame.bottom - frame.top || width.toLong() * height > 16_777_216)) return false
+    val x0 = if (local) frame.left else 0
+    val y0 = if (local) frame.top else 0
+    val r = key.bounds
+    if (r.left < x0 || r.top < y0 || r.right - x0 > width || r.bottom - y0 > height) return false
+    val ime = key.ime
+    return visibleInterior(r.left, r.top, r.right, r.bottom) { x, y ->
+        if (ime != null && x in ime.left until ime.right && y in ime.top until ime.bottom) null
+        else pixel(x - x0, y - y0)
+    }
+}
+
+// A successful capture can still be blank on either API. Compare relative intensity
+// within the app, trimming isolated pixels so dark themes and sparse text work.
+internal inline fun visibleInterior(left: Int, top: Int, right: Int, bottom: Int,
+                                    pixel: (Int, Int) -> Int?): Boolean {
+    val w = right - left
+    val h = bottom - top
+    if (w < 48 || h < 48) return false
+    val histogram = IntArray(256)
+    var samples = 0
+    for (row in 0 until 64) {
+        val y = top + h * (row + 8) / 80
+        for (col in 0 until 64) {
+            val p = pixel(left + w * (col + 8) / 80, y) ?: continue
+            if (p ushr 24 < 240) continue
+            histogram[maxOf(p shr 16 and 255, p shr 8 and 255, p and 255)]++
+            samples++
+        }
+    }
+    if (samples < 64) return false
+    var low = 0
+    var high = 255
+    var below = 0
+    var above = 0
+    while (below + histogram[low] < 6) below += histogram[low++]
+    while (above + histogram[high] < 6) above += histogram[high--]
+    return high - low >= 8
+}
+
+internal fun expected(fields: Map<String, Any>): TargetScreen {
+    require(fields.keys == setOf("package", "width", "height", "rotation"))
+    return TargetScreen(fields["package"] as? String ?: throw IllegalArgumentException(),
+        fields["width"] as? Int ?: throw IllegalArgumentException(),
+        fields["height"] as? Int ?: throw IllegalArgumentException(),
+        fields["rotation"] as? Int ?: throw IllegalArgumentException())
+}
+
+internal fun TargetScreen.permits(request: TargetScreen?, current: TargetScreen) =
+    matches(request) && matches(current)
+internal val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*")
+
+internal enum class Mode { LAN_HTTP, HTTPS, PINNED_HTTPS }
+
+private fun localIPv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = parts.map {
+        val value = it.toIntOrNull() ?: return false
+        if (value !in 0..255 || it != value.toString()) return false
+        value
+    }
+    return when (octets[0]) {
+        10, 127 -> true
+        172 -> octets[1] in 16..31
+        192 -> octets[1] == 168
+        else -> false
+    }
+}
+
+internal class Target(val origin: String, val pin: String? = null) {
+    val mode: Mode
+    val loopback: Boolean
+
+    init {
+        require(origin.all { it in '!'..'~' } && '%' !in origin)
+        require(pin == null || pin.matches(Regex("[0-9a-f]{64}")))
+        val uri = URI(origin)
+        val host = requireNotNull(uri.host)
+        require(uri.rawUserInfo == null && host != "0.0.0.0")
+        require(uri.port == -1 || uri.port in 1..65535)
+        require(origin == uri.scheme + "://" + host +
+            (if (uri.port == -1) "" else ":" + uri.port))
+        mode = when (uri.scheme) {
+            "http" -> {
+                require(pin == null && localIPv4(host))
+                Mode.LAN_HTTP
+            }
+            "https" -> if (pin == null) Mode.HTTPS else Mode.PINNED_HTTPS
+            else -> throw IllegalArgumentException()
+        }
+        loopback = mode == Mode.LAN_HTTP && host.startsWith("127.")
+    }
+
+    fun matches(der: ByteArray): Boolean {
+        val pin = pin ?: return false
+        val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+        return MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(der))
+    }
+
+    fun endpoint(route: String): URL {
+        require(route in setOf("pair", "session", "poll", "result", "stop", "revoke"))
+        return URL("$origin/agent/v1/$route")
+    }
+
+    fun canPair(trustedLan: Boolean) = mode != Mode.LAN_HTTP || trustedLan
+}
+
+internal class Invite(val target: Target, val code: String) {
+    companion object {
+        fun parse(raw: String): Invite {
+            require(raw.length in 1..2048 && raw.startsWith("droidbox://pair?"))
+            require(raw.all { it in '!'..'~' } && '#' !in raw && raw.count { it == '?' } == 1)
+            val parts = raw.substringAfter('?').split('&')
+            require(parts.size in 2..3 && parts.all { '=' in it })
+            val fields = parts.associate { it.substringBefore('=') to it.substringAfter('=', "") }
+            require(fields.size == parts.size)
+            require(fields.keys == setOf("url", "code") || fields.keys == setOf("url", "pin", "code"))
+            val code = fields.getValue("code")
+            require(secretPattern.matches(code))
+            val url = URLDecoder.decode(fields.getValue("url"), "UTF-8")
+            return Invite(Target(url, fields["pin"]), code)
+        }
+    }
+}
+
+internal class Ledger {
+    private val seen = HashSet<String>()
+    fun begin(id: String, timeoutMs: Any?, waitMs: Any?, sent: Long, received: Long): Long {
+        check(idPattern.matches(id) && timeoutMs is Int && timeoutMs in 1..45000)
+        check(waitMs is Int && waitMs in 0..19000 && received >= sent && sent >= 0)
+        // Timestamps in ns. Round the round trip up and accept only the server's
+        // floored idle interval. Charge both network directions against the budget.
+        val rtt = (received - sent + 999999) / 1000000
+        check(waitMs <= rtt && rtt <= 19000)
+        val remaining = timeoutMs - (rtt - waitMs)
+        check(remaining > 0)
+        // End the session at capacity. Eviction would permit re-execution.
+        check(seen.size < 16384 && seen.add(id))
+        return received / 1000000 + remaining
+    }
+}
+
+internal fun gestureBudget(deadline: Long, now: Long, duration: Int): Long {
+    require(duration in 1..10000)
+    val remaining = deadline - now
+    check(remaining > duration + 100L)
+    return minOf(remaining, duration + 1500L)
+}
+
+internal class PendingGesture {
+    private val done = java.util.concurrent.CompletableFuture<Boolean>()
+    fun complete(success: Boolean) = done.complete(success)
+    fun await(timeout: Long) {
+        check(done.get(timeout, java.util.concurrent.TimeUnit.MILLISECONDS))
+    }
+}
+
+internal fun replacement(old: String, start: Int, end: Int, text: String, clear: Boolean): String? {
+    if (text.length > 16384) return null
+    if (clear) return text
+    // On Android 11+, empty/hint-only EditTexts frequently report selection (-1, -1).
+    if (old.isEmpty() && ((start == -1 && end == -1) || (start == 0 && end == 0))) return text
+    fun boundary(i: Int) = i in 0..old.length && !(i > 0 && i < old.length &&
+        Character.isSurrogatePair(old[i - 1], old[i]))
+    if (!boundary(start) || !boundary(end) || old.length > 65536) return null
+    return old.replaceRange(minOf(start, end), maxOf(start, end), text)
+}
+
+internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean {
+    val p = pkg.lowercase()
+    if (p == "io.droidbox.agent") return true
+    if (policy == SecurityPolicy.FULL_ACCESS) return false
+    if (policy == SecurityPolicy.BALANCED && isSystemUiPackage(p)) return false
+    return p == "android" || "settings" in p.split('.') ||
+        listOf("permissioncontroller", "packageinstaller", "systemui", "keyguard", "credential",
+            "authenticator", "password", "securitycenter", "biometric", "keychain", "wallet",
+            "com.google.android.gms", "com.android.vending").any { it in p }
+}
+
+internal fun safeDiagnosticPackage(pkg: String): String {
+    val p = pkg.lowercase()
+    if (!packagePattern.matches(pkg)) return "redacted"
+    val nonSensitivePrefixes = listOf(
+        "android", "com.android.", "com.google.android.", "com.miui.", "com.xiaomi.",
+        "com.lbe.", "io.droidbox."
+    )
+    val privateHints = listOf("password", "wallet", "authenticator", "keychain", "credential", "bank")
+    return if (nonSensitivePrefixes.any { p == it || p.startsWith(it) } &&
+        privateHints.none { it in p }) pkg else "redacted"
+}
+
+internal fun sensitive(label: String): Boolean = listOf(
+    "password", "passcode", "passkey", "credential", "permission", "grantpermissions",
+    "biometric", "keyguard", "confirmdevice", "twofactor", "verification code", "one-time code",
+    "otp", "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
+).any { label.contains(it, ignoreCase = true) }
+
+internal fun explicitSensitiveDialog(label: String): Boolean = listOf(
+    "grantpermissions", "confirmdevice", "biometric", "keyguard",
+    "授权请求", "允许访问", "权限请求", "指纹验证", "安全验证"
+).any { label.contains(it, ignoreCase = true) }
+
+internal data class ServerConfig(
+    val port: Int = 18080,
+    val bindAll: Boolean = true,
+    val autoStart: Boolean = true,
+    val keepOnLock: Boolean = true
+) {
+    val bindHost: String get() = if (bindAll) "0.0.0.0" else "127.0.0.1"
+    val validPort: Boolean get() = port in 1024..65535
+}
+
+internal data class PermissionStatus(
+    val accessibility: Boolean,
+    val notifications: Boolean,
+    val batteryUnrestricted: Boolean,
+    val camera: Boolean = false,
+    val hasCamera: Boolean = false
+) {
+    val coreReady get() = accessibility && notifications
+    val missingCore: List<String> get() = buildList {
+        if (!accessibility) add("无障碍服务")
+        if (!notifications) add("前台通知")
+    }
+}
+
+internal data class ToolAvailability(
+    val name: String,
+    val summary: String,
+    val available: Boolean,
+    val requirement: String
+)
+
+internal fun evaluateTools(
+    perms: PermissionStatus,
+    policy: SecurityPolicy,
+    sdk: Int
+): List<ToolAvailability> {
+    val caps = if (sdk >= 30) sessionCapabilities(sdk).toSet() else emptySet()
+    val ready = perms.coreReady
+    val requirement = when {
+        !perms.accessibility && !perms.notifications -> "需开启无障碍服务和前台通知"
+        !perms.accessibility -> "需开启无障碍服务"
+        !perms.notifications -> "需开启前台通知"
+        else -> "已就绪"
+    }
+    val keySummary = when (policy) {
+        SecurityPolicy.STRICT -> "系统按键（home/back/recent/通知栏；受保护页仅放行 home）"
+        SecurityPolicy.BALANCED -> "系统按键（home/back/recent/通知栏；支持 home/back 脱困）"
+        SecurityPolicy.FULL_ACCESS -> "系统按键（home/back/recent/通知栏；full-access 全面放行）"
+    }
+    val appHint = if (perms.batteryUnrestricted) "应用列表、前台查询与打开应用"
+    else "应用列表、前台查询与打开应用（建议关闭电池优化并允许后台弹出界面）"
+    return listOf(
+        ToolAvailability("device_list / device_info", "设备状态、分辨率、安全策略与能力清单", ready && "info" in caps, requirement),
+        ToolAvailability("screenshot", "脱敏截屏、T/V/R 精准标注、0-1000 网格与多档压图", ready && "screenshot" in caps, requirement),
+        ToolAvailability("ui_tree / find / wait_for", "紧凑控件树、选择器/XPath 查找与条件等待", ready && "tree" in caps, requirement),
+        ToolAvailability("click / swipe / batch", "点击、长按、双击、滑动、norm1000 与多步批处理", ready && "tap" in caps && "swipe" in caps, requirement),
+        ToolAvailability("input_text", "焦点输入框文字输入（密码框受保护）", ready && "input" in caps, requirement),
+        ToolAvailability("key", keySummary, ready && "key" in caps, requirement),
+        ToolAvailability("app (list/current/info/open)", appHint, ready && "apps" in caps && "open" in caps, requirement),
+    )
+}

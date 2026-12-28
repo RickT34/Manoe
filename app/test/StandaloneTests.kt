@@ -1,0 +1,394 @@
+package io.droidbox.agent
+
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URL
+import java.util.concurrent.atomic.AtomicInteger
+
+private class FakeRenderer : ImageRenderer {
+    override fun annotate(
+        image: PixelImage,
+        region: Box,
+        proposals: List<Proposal>,
+        fullFrame: Boolean
+    ): List<AnnotatedLabel> {
+        val placed = Vision.computeLabels(image.width, image.height, region, proposals, fullFrame) { label ->
+            (label.length * 7) to 12
+        }
+        return placed.map { it.first }
+    }
+
+    override fun drawGrid(image: PixelImage, region: Box, fullWidth: Int, fullHeight: Int, subtle: Boolean) {
+        // Mark a deterministic pixel so tests can verify grid ran.
+        if (image.pixels.isNotEmpty()) image.pixels[0] = 0xff00e5bd.toInt()
+    }
+
+    override fun encodeJpeg(image: PixelImage, quality: Int): ByteArray {
+        // Synthetic byte payload proportional to pixel count and quality so budget stepping is exercised.
+        val size = maxOf(64, (image.width * image.height * quality) / 3000)
+        return ByteArray(size) { (it and 0xff).toByte() }
+    }
+
+    override fun encodePng(image: PixelImage): ByteArray = ByteArray(1024) { 0x42 }
+}
+
+private class FakeDeviceBackend : DeviceBackend {
+    var ready = true
+    var currentPkg = "com.example.demo"
+    var currentActivity = ".MainActivity"
+    var width = 1080
+    var height = 2400
+    var rotation = 0
+    var policy = SecurityPolicy.BALANCED
+    val recorded = ArrayList<String>()
+    var xml: String = """
+        <hierarchy rotation="0">
+          <node index="0" text="Search Notes" content-desc="搜索笔记" resource-id="com.example.demo:id/search"
+                class="android.widget.EditText" package="com.example.demo" clickable="true" enabled="true"
+                focused="true" visible-to-user="true" bounds="[40,120][1040,240]" />
+          <node index="1" text="" content-desc="安装" resource-id="com.example.demo:id/install"
+                class="android.widget.Button" package="com.example.demo" clickable="true" enabled="true"
+                visible-to-user="true" bounds="[800,300][1020,400]" />
+          <node index="2" text="secret123" content-desc="pwd" resource-id="com.example.demo:id/pwd"
+                class="android.widget.EditText" package="com.example.demo" clickable="true" enabled="true"
+                password="true" visible-to-user="true" bounds="[40,500][600,600]" />
+        </hierarchy>
+    """.trimIndent()
+    var failSecondTap = false
+    private var tapCount = 0
+
+    private fun makeImage(): PixelImage {
+        val pixels = IntArray(width * height) { 0xff101820.toInt() }
+        // Draw a high-contrast visual icon box (no a11y node) at [100..260, 800..960] so V01 detects it.
+        for (y in 800 until 960) {
+            val row = y * width
+            for (x in 100 until 260) {
+                pixels[row + x] = 0xfff8fafc.toInt()
+            }
+        }
+        return PixelImage(width, height, pixels)
+    }
+
+    private fun currentInfo() = DeviceInfoSnapshot(
+        model = "RedroidTest",
+        sdk = 31,
+        width = width,
+        height = height,
+        rotation = rotation,
+        screenOn = true,
+        pkg = currentPkg,
+        activity = currentActivity,
+        policy = policy.wire
+    )
+
+    override fun isAccessibilityReady(): Boolean = ready
+
+    override fun deviceMetadata() = DeviceMeta(
+        model = "RedroidTest",
+        sdk = 31,
+        width = width,
+        height = height,
+        policy = policy,
+        capabilities = sessionCapabilities(31)
+    )
+
+    override fun info(deadlineMs: Long): DeviceInfoSnapshot = currentInfo()
+    override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> = xml to currentInfo()
+    override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> = makeImage() to currentInfo()
+    override fun apps(deadlineMs: Long): List<Pair<String, String>> = listOf(
+        "com.example.demo" to "Demo App",
+        "com.android.calculator2" to "Calculator"
+    )
+
+    override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {
+        tapCount++
+        if (failSecondTap && tapCount == 2) throw Rejected("display_changed", "expected_mismatch")
+        recorded.add("tap:$x,$y,$durationMs")
+    }
+
+    override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {
+        recorded.add("swipe:$x1,$y1,$x2,$y2,$durationMs")
+    }
+
+    override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {
+        recorded.add("input:$text:$clear")
+    }
+
+    override fun key(keyName: String, deadlineMs: Long) {
+        recorded.add("key:$keyName")
+        if (keyName == "home") currentPkg = "com.android.launcher3"
+    }
+
+    override fun openApp(pkg: String, deadlineMs: Long) {
+        recorded.add("open:$pkg")
+        currentPkg = pkg
+    }
+}
+
+private fun postHttp(
+    url: String,
+    body: String,
+    token: String? = null,
+    method: String = "POST",
+    extraHeaders: Map<String, String> = emptyMap()
+): Pair<Int, String> {
+    val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = method
+        connectTimeout = 5000
+        readTimeout = 5000
+        if (token != null) setRequestProperty("Authorization", "Bearer $token")
+        for ((k, v) in extraHeaders) setRequestProperty(k, v)
+        if (method == "POST") {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/json")
+            outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+        }
+    }
+    val code = conn.responseCode
+    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+    val text = stream?.use { it.readBytes().toString(Charsets.UTF_8) }.orEmpty()
+    conn.disconnect()
+    return code to text
+}
+
+internal fun checkStandaloneMcp() {
+    // 1. JsonCodec round-trip & strictness
+    val parsed = JsonCodec.parseObject("""{"a":1,"b":true,"c":"你好\n\"x\"","d":[1,2.5,null]}""")
+    check(parsed.intOrNull("a") == 1 && parsed.boolOrNull("b") == true && parsed.str("c") == "你好\n\"x\"")
+    check(JsonCodec.parseObject(JsonCodec.stringify(parsed)).str("c") == "你好\n\"x\"")
+    check(runCatching { JsonCodec.parse("""{"a":1} trailing""") }.isFailure)
+
+    // 2. UiEngine redaction, compact summary, label_contains, xpath
+    val backend = FakeDeviceBackend()
+    val tree = UiEngine.parseHierarchy(backend.xml)
+    val summary = UiEngine.summary("com.example.demo", ".MainActivity", null, tree.root)
+    val targets = summary.arrOrNull("targets")!!
+    check(targets.size == 3)
+    val pwdTarget = targets[2] as JObj
+    check(!pwdTarget.has("text") && !pwdTarget.has("description"))
+    val foundInstall = UiEngine.match(tree, SelectorSpec(labelContains = "安装"))
+    check(foundInstall.size == 1 && foundInstall[0].bounds.centerX == 910 && foundInstall[0].bounds.centerY == 350)
+    val foundXpath = UiEngine.match(tree, xpath = "//node[@resource-id='com.example.demo:id/search']")
+    check(foundXpath.size == 1)
+    check(runCatching { UiEngine.parseHierarchy("<!DOCTYPE foo><hierarchy/>") }.isFailure)
+
+    // 3. Vision contours & proposals (T + V) & budget encoder
+    val renderer = FakeRenderer()
+    val img = backend.capturePixelImage(0).first
+    val boxes = UiEngine.controls(tree.root, img.width, img.height).map { it.box }
+    val proposals = Vision.propose(img, Box(0, 0, img.width, img.height), boxes)
+    check(proposals.any { it.kind == "T" })
+    check(proposals.any { it.kind == "V" })
+    val (_, tinyBytes) = Vision.encodeJpegBudget(renderer, img.thumbnail(512), 50, Vision.DEFAULT_TINY_MAX_BYTES)
+    check(tinyBytes.size <= Vision.DEFAULT_TINY_MAX_BYTES)
+
+    // 4. ApiKeyManager
+    val keys = ApiKeyManager()
+    val k1 = keys.create("dsh")
+    val k2 = keys.create("claude")
+    check(k1.token.startsWith("dbx_") && keys.verify(k1.token)?.id == k1.id)
+    check(keys.verify("dbx_wrong") == null)
+    check(keys.revoke(k2.id) && keys.verify(k2.token) == null)
+
+    // 5. McpEngine: all 12 tools + error handling
+    val engine = McpEngine(backend, renderer, sleeper = {})
+
+    fun callTool(name: String, args: JObj = JObj()): JObj {
+        val rpc = jObj(
+            "jsonrpc" to "2.0", "id" to 1, "method" to "tools/call",
+            "params" to jObj("name" to name, "arguments" to args)
+        )
+        val (resp, _) = engine.handleJsonRpc(JsonCodec.stringify(rpc))
+        return JsonCodec.parseObject(resp!!).objOrNull("result")!!
+    }
+
+    // tools/list returns all 12 tools
+    val (listResp, _) = engine.handleJsonRpc("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
+    val toolList = JsonCodec.parseObject(listResp!!).objOrNull("result")!!.arrOrNull("tools")!!
+    check(toolList.size == 12)
+
+    // device_list & device_info
+    val devList = callTool("device_list")
+    check(devList.boolOrNull("isError") == false)
+    val devInfo = callTool("device_info").objOrNull("structuredContent")!!
+    check(devInfo.str("currentPackageName") == "com.example.demo" && devInfo.str("securityPolicy") == "balanced")
+
+    // ui_tree compact & raw
+    val compactUi = callTool("ui_tree", jObj("compact" to true)).objOrNull("structuredContent")!!
+    check(compactUi.arrOrNull("targets")!!.size == 3)
+    val rawUi = callTool("ui_tree", jObj("compact" to false))
+    check(rawUi.boolOrNull("isError") == false)
+
+    // find
+    val findRes = callTool("find", jObj("selector" to jObj("label_contains" to "搜索")))
+    check(findRes.objOrNull("structuredContent")!!.arrOrNull("result")!!.size == 1)
+
+    // screenshot with annotate + click by target_id + screenshot with grid
+    val shot = callTool("screenshot", jObj("annotate" to true, "quality" to "low"))
+    val shotMeta = shot.objOrNull("structuredContent")!!
+    val sid = shotMeta.str("snapshot_id")
+    val labels = shotMeta.objOrNull("labels")!!
+    val firstT = labels.keys().first { it.startsWith("T") }
+    val clickT = callTool("click", jObj("snapshot_id" to sid, "target_id" to firstT))
+    check(clickT.boolOrNull("isError") == false)
+
+    val gridShot = callTool("screenshot", jObj("grid" to true))
+    check(gridShot.objOrNull("structuredContent")!!.str("coord_grid") == "norm1000")
+
+    // click norm1000 & selector
+    check(callTool("click", jObj("x" to 500, "y" to 500, "coord_space" to "norm1000")).boolOrNull("isError") == false)
+    check(callTool("click", jObj("selector" to jObj("label" to "安装"))).boolOrNull("isError") == false)
+
+    // swipe norm1000 & direction
+    check(callTool("swipe", jObj("x1" to 500, "y1" to 800, "x2" to 500, "y2" to 200, "coord_space" to "norm1000")).boolOrNull("isError") == false)
+    check(callTool("swipe", jObj("direction" to "up")).boolOrNull("isError") == false)
+
+    // input_text
+    val inp = callTool("input_text", jObj("text" to "hello"))
+    check(inp.boolOrNull("isError") == false && inp.objOrNull("structuredContent")!!.str("method") == "accessibility")
+    val badInp = callTool("input_text", jObj("text" to "hi", "method" to "ime"))
+    check(badInp.boolOrNull("isError") == true && badInp.objOrNull("structuredContent")!!.str("code") == "unsupported_agent_capability")
+
+    // app list/current/info/open
+    check(callTool("app", jObj("action" to "list", "query" to "calc")).objOrNull("structuredContent")!!.intOrNull("total") == 1)
+    check(callTool("app", jObj("action" to "open", "name" to "Calculator")).boolOrNull("isError") == false)
+    check(backend.currentPkg == "com.android.calculator2")
+    check(callTool("app", jObj("action" to "current")).objOrNull("structuredContent")!!.str("package") == "com.android.calculator2")
+
+    // wait_for foreground & timeout
+    check(callTool("wait_for", jObj("condition" to "foreground", "package" to "com.android.calculator2", "timeout" to 1)).boolOrNull("isError") == false)
+    val timeoutRes = callTool("wait_for", jObj("condition" to "foreground", "package" to "com.other.app", "timeout" to 0.05))
+    check(timeoutRes.boolOrNull("isError") == true && timeoutRes.objOrNull("structuredContent")!!.str("code") == "wait_timeout")
+
+    // key
+    check(callTool("key", jObj("key" to "home")).boolOrNull("isError") == false)
+    check(backend.currentPkg == "com.android.launcher3")
+
+    // batch (success + partial failure without replay)
+    val batchOk = callTool(
+        "batch",
+        jObj(
+            "steps" to jArr(
+                jObj("action" to "tap", "x" to 500, "y" to 500, "coord_space" to "norm1000"),
+                jObj("action" to "sleep", "ms" to 10),
+                jObj("action" to "key", "key" to "back")
+            ),
+            "observe" to "screenshot",
+            "wait_stable" to true
+        )
+    )
+    check(batchOk.boolOrNull("isError") == false && batchOk.objOrNull("structuredContent")!!.intOrNull("completed") == 3)
+
+    // Unknown argument rejection
+    val badArg = callTool("device_info", jObj("bogus" to 1))
+    check(badArg.boolOrNull("isError") == true)
+
+    // 6. Real loopback HTTP Server test (auth, initialize, tools/list, tools/call, /health, 405, 401)
+    val server = McpHttpServer(
+        bindHost = "127.0.0.1",
+        port = 0,
+        keys = keys,
+        engine = engine,
+        healthSupplier = { jObj("ok" to true, "server" to "droidbox-standalone") }
+    )
+    server.start()
+    try {
+        val base = "http://127.0.0.1:${server.boundPort}"
+        val (hCode, hBody) = postHttp("$base/health", "", method = "GET")
+        check(hCode == 200 && hBody.contains("droidbox-standalone"))
+
+        val (getMcpCode, _) = postHttp("$base/mcp", "", token = k1.token, method = "GET")
+        check(getMcpCode == 405)
+
+        val initReq = """{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"""
+        val (noAuthCode, _) = postHttp("$base/mcp", initReq)
+        check(noAuthCode == 401)
+
+        val (initCode, initBody) = postHttp("$base/mcp", initReq, token = k1.token)
+        check(initCode == 200 && initBody.contains("\"protocolVersion\":\"2025-03-26\""))
+
+        val (notifCode, _) = postHttp("$base/mcp", """{"jsonrpc":"2.0","method":"notifications/initialized"}""", token = k1.token)
+        check(notifCode == 202)
+
+        val callReq = """{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"device_list","arguments":{}}}"""
+        val (callCode, callBody) = postHttp("$base/mcp", callReq, token = k1.token)
+        check(callCode == 200 && callBody.contains("\"driver\":\"standalone\""))
+    } finally {
+        server.stop()
+    }
+
+    // 7. MiniHarness multi-turn tool-calling test against mock OpenAI HTTP server
+    val llmTurn = AtomicInteger(0)
+    val mockLlm = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val mockThread = Thread {
+        repeat(2) {
+            val sock = mockLlm.accept()
+            sock.use { s ->
+                val inp = BufferedInputStream(s.getInputStream())
+                val headerBuf = ByteArrayOutputStream()
+                var prev = 0
+                var len = 0
+                while (true) {
+                    val b = inp.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    val cur = headerBuf.toString("ISO-8859-1")
+                    if (cur.endsWith("\r\n\r\n")) {
+                        for (line in cur.split("\r\n")) {
+                            if (line.lowercase().startsWith("content-length:")) {
+                                len = line.substringAfter(':').trim().toInt()
+                            }
+                        }
+                        break
+                    }
+                    prev = b
+                }
+                val reqBytes = ByteArray(len)
+                var off = 0
+                while (off < len) {
+                    val n = inp.read(reqBytes, off, len - off)
+                    if (n < 0) break
+                    off += n
+                }
+                val reqStr = String(reqBytes, Charsets.UTF_8)
+                val turn = llmTurn.incrementAndGet()
+                val replyBody = if (turn == 1) {
+                    check(reqStr.contains("\"tools\""))
+                    """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"screenshot","arguments":"{\"quality\":\"tiny\"}"}}]}}]}"""
+                } else {
+                    check(reqStr.contains("data:image/jpeg;base64,"))
+                    """{"choices":[{"message":{"role":"assistant","content":"屏幕检查完成，一切正常。"}}]}"""
+                }
+                val bytes = replyBody.toByteArray(Charsets.UTF_8)
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                s.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+                s.getOutputStream().write(bytes)
+                s.getOutputStream().flush()
+            }
+        }
+    }.apply { isDaemon = true }
+    mockThread.start()
+    try {
+        // Verify default maxSteps = 0 (unlimited) runs cleanly until completion
+        check(LlmConfig().maxSteps == 0)
+        val harness = MiniHarness(
+            engine = engine,
+            config = LlmConfig(
+                baseUrl = "http://127.0.0.1:${mockLlm.localPort}/v1",
+                apiKey = "sk-test",
+                model = "mock-vl",
+                vision = true,
+                maxSteps = 0
+            )
+        )
+        val res = harness.run("帮我看一眼当前屏幕")
+        check(res.ok && res.stepsUsed == 2 && res.finalText.contains("一切正常"))
+    } finally {
+        runCatching { mockLlm.close() }
+    }
+
+    println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")
+}

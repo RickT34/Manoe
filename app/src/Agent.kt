@@ -1,0 +1,578 @@
+package io.droidbox.agent
+
+import android.app.Application
+import android.app.KeyguardManager
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import org.json.JSONObject
+import java.net.Inet4Address
+import java.net.NetworkInterface
+import java.util.concurrent.Executors
+
+internal const val CHANNEL = "mcp_server"
+internal const val NOTICE = 42
+internal val capabilities = sessionCapabilities(Build.VERSION.SDK_INT)
+
+class Stop : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val agent = context.applicationContext as Agent
+        agent.stopHarness()
+        agent.stop("已通过通知栏停止 MCP 服务。", userInitiated = true)
+    }
+}
+
+class Boot : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            (context.applicationContext as Agent).onSystemTrigger("boot")
+        }
+    }
+}
+
+class Agent : Application() {
+    private val handler = Handler(Looper.getMainLooper())
+    private val harnessExecutor = Executors.newSingleThreadExecutor()
+    private val vault by lazy { Vault(this) }
+    private val nm by lazy { getSystemService(NotificationManager::class.java) }
+
+    internal var changed: (() -> Unit)? = null
+    @Volatile internal var policy: SecurityPolicy = SecurityPolicy.STRICT
+        private set
+    @Volatile internal var config: ServerConfig = ServerConfig()
+        private set
+    @Volatile internal var llmConfig: LlmConfig = LlmConfig()
+        private set
+    @Volatile internal var desiredActive: Boolean = false
+        private set
+    @Volatile internal var bridge: Bridge? = null
+    @Volatile internal var dashboardFocused = false
+    @Volatile private var httpServer: McpHttpServer? = null
+    @Volatile private var activeHarness: MiniHarness? = null
+    @Volatile internal var harnessRunning: Boolean = false
+        private set
+    @Volatile internal var harnessStatus: String = ""
+        private set
+
+    internal val running: Boolean get() = httpServer?.isRunning == true
+    internal val boundPort: Int get() = httpServer?.boundPort ?: config.port
+    internal var stopping = false
+        private set
+    internal var busy = false
+        private set
+    internal var message = ""
+        private set
+
+    private var outstanding: PendingGesture? = null
+    internal lateinit var keyManager: ApiKeyManager
+        private set
+    internal lateinit var mcpEngine: McpEngine
+        private set
+
+    private val callLogsLock = Any()
+    private val callLogs = ArrayDeque<McpCallLog>()
+    private val harnessLogsLock = Any()
+    private val harnessLogs = ArrayDeque<HarnessStepEntry>()
+
+    override fun onCreate() {
+        super.onCreate()
+        nm.cancel(NOTICE)
+        nm.createNotificationChannel(
+            NotificationChannel(CHANNEL, "DroidBox MCP 服务", NotificationManager.IMPORTANCE_LOW)
+        )
+        policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.STRICT)
+        config = runCatching { vault.loadConfig() }.getOrDefault(ServerConfig())
+        llmConfig = runCatching { vault.loadLlmConfig() }.getOrDefault(LlmConfig())
+        desiredActive = runCatching { vault.loadDesiredActive() }.getOrDefault(false)
+
+        val storedKeys = runCatching { vault.loadApiKeys() }.getOrDefault(emptyList())
+        keyManager = ApiKeyManager(
+            initial = storedKeys,
+            onChanged = { list -> runCatching { vault.saveApiKeys(list) } }
+        )
+        keyManager.ensureDefault()
+
+        mcpEngine = McpEngine(
+            backend = LocalBackend(),
+            renderer = AndroidRenderer()
+        )
+
+        val screen = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        if (!config.keepOnLock && running) {
+                            stop("屏幕已关闭，MCP 服务已暂停。", userInitiated = false)
+                        }
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        if (desiredActive && config.autoStart && !running && !stopping) {
+                            start(fromAuto = true)
+                        }
+                    }
+                }
+            }
+        }
+        registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
+    }
+
+    internal fun notifications() = nm.areNotificationsEnabled() &&
+        (nm.getNotificationChannel(CHANNEL)?.importance ?: 0) >= NotificationManager.IMPORTANCE_LOW
+
+    internal fun unlocked() = getSystemService(PowerManager::class.java).isInteractive &&
+        !getSystemService(KeyguardManager::class.java).isKeyguardLocked
+
+    internal fun recentCalls(): List<McpCallLog> = synchronized(callLogsLock) { callLogs.toList() }
+    internal fun recentHarnessSteps(): List<HarnessStepEntry> = synchronized(harnessLogsLock) { harnessLogs.toList() }
+
+    private fun recordCall(entry: McpCallLog) {
+        synchronized(callLogsLock) {
+            callLogs.addFirst(entry)
+            while (callLogs.size > 12) callLogs.removeLast()
+        }
+        handler.post { changed?.invoke() }
+    }
+
+    private fun recordHarnessStep(entry: HarnessStepEntry) {
+        synchronized(harnessLogsLock) {
+            harnessLogs.addFirst(entry)
+            while (harnessLogs.size > 20) harnessLogs.removeLast()
+        }
+        harnessStatus = entry.summary
+        handler.post {
+            if (running) nm.notify(NOTICE, buildNotification())
+            changed?.invoke()
+        }
+    }
+
+    internal fun setPolicy(next: SecurityPolicy) {
+        if (running || harnessRunning || busy || policy == next) return
+        if (runCatching { vault.savePolicy(next) }.isFailure) {
+            message = "无法保存安全策略设置。"
+            changed?.invoke()
+            return
+        }
+        policy = next
+        bridge?.newSession()
+        changed?.invoke()
+    }
+
+    internal fun updateConfig(next: ServerConfig) {
+        if (running || busy || config == next) return
+        if (!next.validPort) {
+            message = "端口必须在 1024..65535 之间。"
+            changed?.invoke()
+            return
+        }
+        if (runCatching { vault.saveConfig(next) }.isFailure) {
+            message = "无法保存服务设置。"
+            changed?.invoke()
+            return
+        }
+        config = next
+        if (!next.autoStart && !running) {
+            setDesiredActive(false)
+        }
+        message = ""
+        changed?.invoke()
+    }
+
+    internal fun updateLlmConfig(next: LlmConfig): Boolean {
+        if (harnessRunning) return false
+        if (runCatching { vault.saveLlmConfig(next) }.isFailure) {
+            message = "无法加密保存模型 API 配置。"
+            changed?.invoke()
+            return false
+        }
+        llmConfig = next
+        message = "模型配置已加密保存。"
+        changed?.invoke()
+        return true
+    }
+
+    internal fun createApiKey(name: String): ApiKeyRecord {
+        val created = keyManager.create(name)
+        message = "已创建密钥「${created.name}」。"
+        changed?.invoke()
+        return created
+    }
+
+    internal fun revokeApiKey(id: String) {
+        if (keyManager.list().size <= 1) {
+            message = "至少保留一把可用 API 密钥，请先创建新密钥后再吊销。"
+            changed?.invoke()
+            return
+        }
+        if (keyManager.revoke(id)) {
+            message = "已吊销 API 密钥。"
+            changed?.invoke()
+        }
+    }
+
+    private fun setDesiredActive(active: Boolean) {
+        desiredActive = active
+        runCatching { vault.saveDesiredActive(active) }
+    }
+
+    internal fun onSystemTrigger(source: String) {
+        handler.post {
+            if (!desiredActive || !config.autoStart || running || stopping || busy) return@post
+            if (bridge == null || !notifications()) return@post
+            if (!config.keepOnLock && !unlocked()) return@post
+            message = if (source == "boot") "开机自启动：已恢复本地 MCP 服务。" else "无障碍服务已恢复：已自动启动 MCP 服务。"
+            start(fromAuto = true)
+        }
+    }
+
+    internal fun onBridgeLost(reason: String) {
+        handler.post {
+            stopHarness()
+            message = if (running) "$reason（无障碍断开期间 MCP 工具暂不可用）" else reason
+            if (running) nm.notify(NOTICE, buildNotification())
+            changed?.invoke()
+        }
+    }
+
+    internal fun lanAddresses(): List<String> {
+        val preferred = ArrayList<String>()
+        val others = ArrayList<String>()
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback || iface.isVirtual) continue
+                val addrs = iface.inetAddresses
+                while (addrs.hasMoreElements()) {
+                    val addr = addrs.nextElement()
+                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                        val ip = addr.hostAddress ?: continue
+                        val n = iface.name.lowercase()
+                        if (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("en")) {
+                            preferred.add(ip)
+                        } else {
+                            others.add(ip)
+                        }
+                    }
+                }
+            }
+        }
+        return (preferred + others).distinct()
+    }
+
+    internal fun primaryLanUrl(): String {
+        val ip = lanAddresses().firstOrNull()
+        return if (ip != null) "http://$ip:$boundPort/mcp" else "http://<手机局域网IP>:$boundPort/mcp"
+    }
+
+    internal fun loopbackUrl(): String = "http://127.0.0.1:$boundPort/mcp"
+
+    internal fun buildAgentConfigPrompt(key: ApiKeyRecord): String {
+        val url = if (config.bindAll) primaryLanUrl() else loopbackUrl()
+        val extra = if (config.bindAll) "\n如果是运行在这台手机本机的 Agent（如 dsh / Termux），请将 url 改为：${loopbackUrl()}" else ""
+        return """请帮我把下面这台 Android 手机上的 DroidBox Streamable HTTP MCP 服务器添加到你的 MCP 配置中，并用 device_list 验收连通性：$extra
+
+```json
+{
+  "url": "$url",
+  "headers": {
+    "Authorization": "Bearer ${key.token}"
+  }
+}
+```"""
+    }
+
+    internal fun buildNotification(): Notification {
+        val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        val halt = PendingIntent.getBroadcast(this, 1, Intent(this, Stop::class.java), immutable)
+        val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
+        val title = when {
+            harnessRunning -> "DroidBox AI 任务执行中"
+            bridge == null -> "DroidBox MCP · 等待无障碍服务"
+            else -> "DroidBox MCP 服务运行中"
+        }
+        val text = when {
+            harnessRunning && harnessStatus.isNotEmpty() -> harnessStatus
+            config.bindAll -> "${primaryLanUrl()} · 127.0.0.1:$boundPort"
+            else -> loopbackUrl()
+        }
+        return Notification.Builder(this, CHANNEL)
+            .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
+            .setContentTitle(title)
+            .setContentText(text)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(open)
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "立即停止", halt).build())
+            .build()
+    }
+
+    internal fun start(fromAuto: Boolean = false) {
+        if (running || stopping || busy) return
+        if (!notifications()) {
+            message = "请先开启前台通知权限。"
+            changed?.invoke()
+            return
+        }
+        val srv = McpHttpServer(
+            bindHost = config.bindHost,
+            port = config.port,
+            keys = keyManager,
+            engine = mcpEngine,
+            healthSupplier = {
+                jObj(
+                    "ok" to true,
+                    "server" to "droidbox-standalone",
+                    "version" to McpEngine.VERSION,
+                    "accessibility_ready" to (bridge != null),
+                    "policy" to policy.wire
+                )
+            },
+            onCallLog = ::recordCall
+        )
+        try {
+            srv.start()
+        } catch (e: Exception) {
+            message = "启动失败（端口 ${config.port} 可能被占用）：${e.message}"
+            changed?.invoke()
+            return
+        }
+        httpServer = srv
+        bridge?.newSession()
+        mcpEngine.clearSnapshots()
+        if (!fromAuto) setDesiredActive(true)
+        runCatching { startForegroundService(Intent(this, ServerService::class.java)) }
+            .onFailure { nm.notify(NOTICE, buildNotification()) }
+        message = if (config.bindAll) {
+            "MCP 服务已启动：监听 0.0.0.0:${srv.boundPort}（本机与局域网均可直连）。"
+        } else {
+            "MCP 服务已启动：仅监听本机 127.0.0.1:${srv.boundPort}。"
+        }
+        changed?.invoke()
+    }
+
+    internal fun stop(reason: String = "MCP 服务已停止。", userInitiated: Boolean = true) {
+        if (userInitiated) setDesiredActive(false)
+        stopHarness()
+        val srv = httpServer
+        httpServer = null
+        srv?.stop()
+        mcpEngine.clearSnapshots()
+        stopping = outstanding != null
+        if (!stopping) {
+            runCatching { stopService(Intent(this, ServerService::class.java)) }
+            nm.cancel(NOTICE)
+        }
+        message = reason
+        changed?.invoke()
+    }
+
+    internal fun runHarnessTask(goal: String) {
+        if (harnessRunning) return
+        if (bridge == null) {
+            message = "请先开启无障碍服务再执行 AI 任务。"
+            changed?.invoke()
+            return
+        }
+        if (!llmConfig.isConfigured) {
+            message = "请先填写模型 API 地址和模型名称。"
+            changed?.invoke()
+            return
+        }
+        if (!running && notifications()) {
+            start(fromAuto = false)
+        }
+        synchronized(harnessLogsLock) { harnessLogs.clear() }
+        val harness = MiniHarness(
+            engine = mcpEngine,
+            config = llmConfig,
+            onProgress = ::recordHarnessStep
+        )
+        activeHarness = harness
+        harnessRunning = true
+        harnessStatus = "准备执行任务…"
+        if (running) nm.notify(NOTICE, buildNotification())
+        changed?.invoke()
+
+        harnessExecutor.execute {
+            runCatching { Thread.sleep(450L) }
+            val result = harness.run(goal)
+            handler.post {
+                if (activeHarness === harness) {
+                    activeHarness = null
+                    harnessRunning = false
+                }
+                harnessStatus = result.finalText
+                message = if (result.ok) "AI 任务完成（${result.stepsUsed} 步）：${result.finalText}"
+                else result.finalText
+                if (running) nm.notify(NOTICE, buildNotification())
+                changed?.invoke()
+            }
+        }
+    }
+
+    internal fun stopHarness() {
+        val h = activeHarness ?: return
+        h.cancel()
+        harnessStatus = "正在停止任务…"
+        changed?.invoke()
+    }
+
+    internal fun beginGesture(gesture: PendingGesture, timeoutMs: Long) {
+        outstanding = gesture
+        handler.postDelayed({ endGesture(gesture, false) }, timeoutMs)
+    }
+
+    internal fun endGesture(gesture: PendingGesture, success: Boolean) {
+        if (outstanding === gesture) {
+            outstanding = null
+            if (stopping) {
+                stopping = false
+                runCatching { stopService(Intent(this, ServerService::class.java)) }
+                nm.cancel(NOTICE)
+                changed?.invoke()
+            }
+        }
+        gesture.complete(success)
+    }
+
+    private inner class LocalBackend : DeviceBackend {
+        private fun activeBridge(): Bridge =
+            bridge ?: throw Rejected("not_ready", "accessibility_not_ready")
+
+        private fun checkLive(service: Bridge, elapsedDeadline: Long) {
+            if (bridge !== service) throw Rejected("not_ready", "accessibility_lost")
+            if (!config.keepOnLock && !unlocked()) throw Rejected("screen_locked")
+            if (SystemClock.elapsedRealtime() >= elapsedDeadline) throw Rejected("timeout")
+        }
+
+        private fun toElapsedDeadline(wallDeadlineMs: Long): Long {
+            val remaining = maxOf(1000L, wallDeadlineMs - System.currentTimeMillis())
+            return SystemClock.elapsedRealtime() + remaining
+        }
+
+        private fun parseInfoObj(obj: JSONObject): DeviceInfoSnapshot = DeviceInfoSnapshot(
+            model = obj.optString("model", Build.MODEL.take(80)),
+            sdk = obj.optInt("sdk", Build.VERSION.SDK_INT),
+            width = obj.optInt("width", 1080),
+            height = obj.optInt("height", 2400),
+            rotation = obj.optInt("rotation", 0),
+            screenOn = obj.optBoolean("screenOn", unlocked()),
+            pkg = obj.optString("package", ""),
+            activity = obj.optString("activity", ""),
+            policy = obj.optString("policy", policy.wire),
+            canOpen = obj.optBoolean("canOpen", false),
+            protectedReason = if (obj.has("protectedReason")) obj.optString("protectedReason") else null,
+            protectedDetail = if (obj.has("protectedDetail")) obj.optString("protectedDetail") else null
+        )
+
+        override fun isAccessibilityReady(): Boolean = bridge != null
+
+        override fun deviceMetadata(): DeviceMeta {
+            val b = bridge
+            val meta = b?.metadata()
+            return DeviceMeta(
+                model = meta?.optString("model") ?: Build.MODEL.take(80),
+                sdk = meta?.optInt("sdk") ?: Build.VERSION.SDK_INT,
+                width = meta?.optInt("width") ?: resources.displayMetrics.widthPixels,
+                height = meta?.optInt("height") ?: resources.displayMetrics.heightPixels,
+                policy = policy,
+                capabilities = capabilities
+            )
+        }
+
+        override fun info(deadlineMs: Long): DeviceInfoSnapshot {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val res = service.execute("info", JSONObject(), d) { checkLive(service, d) }
+            return parseInfoObj(res)
+        }
+
+        override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val res = service.execute("tree", JSONObject(), d) { checkLive(service, d) }
+            val xml = res.getString("xml")
+            val info = res.optJSONObject("info")?.let(::parseInfoObj) ?: info(deadlineMs)
+            return xml to info
+        }
+
+        override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val (img, infoObj) = service.capturePixelImage(d) { checkLive(service, d) }
+            return img to parseInfoObj(infoObj)
+        }
+
+        override fun apps(deadlineMs: Long): List<Pair<String, String>> {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val res = service.execute("apps", JSONObject(), d) { checkLive(service, d) }
+            val arr = res.getJSONArray("apps")
+            val out = ArrayList<Pair<String, String>>(arr.length())
+            for (i in 0 until arr.length()) {
+                val item = arr.getJSONObject(i)
+                out.add(item.getString("package") to item.getString("name"))
+            }
+            return out
+        }
+
+        private fun expectedJson(screen: TargetScreen): JSONObject = json(
+            "package" to screen.pkg,
+            "width" to screen.width,
+            "height" to screen.height,
+            "rotation" to screen.rotation
+        )
+
+        override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val args = json("expected" to expectedJson(expected), "x" to x, "y" to y, "duration_ms" to durationMs)
+            service.execute("tap", args, d) { checkLive(service, d) }
+        }
+
+        override fun swipe(
+            x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long
+        ) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val args = json(
+                "expected" to expectedJson(expected),
+                "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2, "duration_ms" to durationMs
+            )
+            service.execute("swipe", args, d) { checkLive(service, d) }
+        }
+
+        override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            val args = json("expected" to expectedJson(expected), "text" to text, "clear" to clear)
+            service.execute("input", args, d) { checkLive(service, d) }
+        }
+
+        override fun key(keyName: String, deadlineMs: Long) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            service.execute("key", json("key" to keyName), d) { checkLive(service, d) }
+        }
+
+        override fun openApp(pkg: String, deadlineMs: Long) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            service.execute("open", json("package" to pkg), d) { checkLive(service, d) }
+        }
+    }
+}
