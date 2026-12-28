@@ -21,6 +21,7 @@ private fun decodeQr(text: String, turns: Int = 0, inverted: Boolean = false): S
 }
 
 fun main() {
+    checkPreviewGeometry()
     fun rejects(action: () -> Unit) = check(runCatching(action).isFailure)
     val der = byteArrayOf(1,2,3)
     val pin = MessageDigest.getInstance("SHA-256").digest(der).joinToString("") { "%02x".format(it) }

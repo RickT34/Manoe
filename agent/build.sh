@@ -37,7 +37,7 @@ compile() {
     java -Xmx768m -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
         -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar:$zxing" "$@"
 }
-compile src/Policy.kt src/Qr.kt test/*.kt -d "$out/tests.jar"
+compile src/Policy.kt src/Qr.kt src/Preview.kt test/*.kt -d "$out/tests.jar"
 java -cp "$out/tests.jar:$stdlib:$zxing" io.droidbox.agent.TestsKt
 compile src/*.kt -d "$out/app.jar"
 java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 30 \

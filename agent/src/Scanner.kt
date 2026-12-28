@@ -32,7 +32,6 @@ internal class Scanner(
     private var reader: ImageReader? = null
     private var output: Surface? = null
     private var sensor = 0
-    private var front = false
     private var closed = false
     private var decoding = false
     private var nextFrame = 0L
@@ -114,13 +113,12 @@ internal class Scanner(
                 .filter { it in streams && it.width * it.height <= 1920 * 1080 }
                 .minByOrNull { abs(max(it.width, it.height) - 1280) } ?: return unavailable()
             sensor = info[CameraCharacteristics.SENSOR_ORIENTATION] ?: 0
-            front = info[CameraCharacteristics.LENS_FACING] == CameraCharacteristics.LENS_FACING_FRONT
             texture.setDefaultBufferSize(size.width, size.height)
             output = Surface(texture)
             reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2).also {
                 it.setOnImageAvailableListener({ source -> frame(source, size) }, null)
             }
-            transform()
+            transform(width, height)
             camera.openCamera(id, activity.mainExecutor, object : CameraDevice.StateCallback() {
                 override fun onOpened(cam: CameraDevice) {
                     if (closed) return cam.close()
@@ -148,6 +146,7 @@ internal class Scanner(
                 if (closed) return active.close()
                 session = active
                 try {
+                    transform()
                     active.setRepeatingRequest(request, null, null)
                 } catch (_: Exception) { unavailable() }
             }
@@ -180,23 +179,21 @@ internal class Scanner(
         } catch (_: Exception) { unavailable() }
     }
 
-    private fun transform() {
+    private fun transform(width: Int = preview.width, height: Int = preview.height) {
+        if (closed || width <= 0 || height <= 0) return
         val src = reader ?: return
-        val w = preview.width.toFloat()
-        val h = preview.height.toFloat()
-        if (w == 0f || h == 0f) return
-        val turn = (activity.display?.rotation ?: 0) * 90
-        val angle = (sensor + (if (front) turn else -turn) + 360) % 360
-        val flip = angle % 180 != 0
-        val scale = max((if (flip) h else w) / src.width, (if (flip) w else h) / src.height)
-        preview.setTransform(Matrix().apply {
-            setScale(scale * src.width / w, scale * src.height / h, w / 2, h / 2)
-            postRotate(angle.toFloat(), w / 2, h / 2)
-        })
+        val display = preview.display ?: return
+        val values = previewTransform(src.width, src.height, sensor, width, height, display.rotation)
+        preview.setTransform(Matrix().apply { setValues(values) })
     }
 
-    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) = transform()
-    override fun onDisplayChanged(id: Int) = transform()
+    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) =
+        transform(width, height)
+
+    // A half turn changes the display rotation without changing the surface size.
+    override fun onDisplayChanged(id: Int) {
+        if (preview.display?.displayId == id) transform()
+    }
     override fun onDisplayAdded(id: Int) {}
     override fun onDisplayRemoved(id: Int) {}
     override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
