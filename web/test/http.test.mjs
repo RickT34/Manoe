@@ -75,6 +75,41 @@ test("API rejects absent proof, foreign origins and unknown routes before Core",
   assert.equal(reply.status, 404);
 });
 
+test("pairing requires operator credentials, same origin and private socket", async t => {
+  const hits = [];
+  const core = { privateSocket: true, request: async (path, method) => {
+    hits.push([path, method]);
+    return Response.json({ status: "pending" });
+  } };
+  const origin = await serve(t, core, "local-test");
+  const auth = "Basic " + Buffer.from("operator:local-test").toString("base64");
+  const headers = { "X-DroidBox": "1", origin, authorization: auth };
+  const target = origin + "/api/pairing";
+  for (const [extra, code] of [
+    [{ authorization: "" }, 401], [{ authorization: "Basic wrong" }, 401],
+    [{ "X-DroidBox": "" }, 403], [{ origin: "https://example.org" }, 403],
+    [{ "Sec-Fetch-Site": "cross-site" }, 403],
+  ]) {
+    assert.equal((await fetch(target, { method: "POST", headers: { ...headers, ...extra } })).status, code);
+  }
+  for (const [password, privateSocket] of [[undefined, true], ["local-test", false]]) {
+    const url = await serve(t, { ...core, privateSocket }, password);
+    const h = { ...headers, origin: url };
+    assert.equal((await fetch(url + "/api/pairing", { method: "POST", headers: h })).status, 404);
+  }
+  for (const suffix of ["/bad", "?code=bad", "/devices/" + id, "/" + id + "/revoke"]) {
+    assert.equal((await fetch(target + suffix, { method: "POST", headers })).status, 404);
+  }
+  assert.deepEqual(hits, []);
+  for (const [method, suffix] of [["GET", "/options"], ["POST", ""], ["GET", "/" + id],
+    ["POST", "/" + id + "/refresh"], ["DELETE", "/" + id], ["DELETE", "/devices/agent_" + id]]) {
+    const reply = await fetch(target + suffix, { method, headers });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("cache-control"), "no-store");
+    assert.deepEqual(hits.at(-1), ["/pairing" + suffix, method]);
+  }
+});
+
 test("file bytes and Unicode filenames survive both directions", async t => {
   const data = Buffer.from([0, 1, 255]);
   const file = device + "/files/" + encodeURIComponent("通知 (1).txt");

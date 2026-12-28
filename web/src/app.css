@@ -37,7 +37,13 @@ article:hover { background: #fafcfd }
 .connection span { display: inline-block; color: #41576b; background: #edf1f4; font-weight: 600; padding: 0 5px; border-radius: 4px; margin-right: 6px }
 .connection span[data-agent=true] { background: #e9edfc; color: #475892 }
 .caps { max-width: 244px; line-height: 1.8 }
-.command { display: block; padding: 12px; background: #edf2f5; border-radius: 6px; overflow-wrap: anywhere; user-select: all }
+.pair { display: grid; justify-items: center; gap: 10px; text-align: center }
+.qr { display: grid; place-content: center; justify-items: center; gap: 10px; width: min(100%, 280px); aspect-ratio: 1; border: 1px solid #dce3e8; border-radius: 8px; color: #61727e }
+.qr svg { width: 40px; height: 40px }
+.qr .pair-code { width: min(256px, 70vw); height: auto }
+.clock, .notice { display: flex; align-items: center; gap: 6px; color: #066655; font-variant-numeric: tabular-nums }
+.notice { background: #ddf0ea; padding: 8px 12px; border-radius: 8px }
+.notice button { margin-left: auto; padding: 4px; background: transparent; border: 0 }
 .device-tools { flex-wrap: wrap }
 .status { display: grid; justify-items: start; gap: 3px }
 .status b { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; color: #546572; background: #edf1f4 }

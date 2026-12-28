@@ -1,4 +1,4 @@
-"""Local-only provisioning. No HTTP route can mint pairing or MCP credentials."""
+"""Shared pairing storage and local operator CLI."""
 
 import argparse
 import hashlib
@@ -66,6 +66,10 @@ class Credentials:
         self.db = db
         db.executescript("""
             CREATE TABLE IF NOT EXISTS pairing (code BLOB PRIMARY KEY, expires REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS web_pairings (
+                id TEXT PRIMARY KEY, code BLOB UNIQUE NOT NULL, expires REAL NOT NULL, device_id TEXT);
+            CREATE TABLE IF NOT EXISTS agent_history (
+                id TEXT PRIMARY KEY, last_seen INTEGER NOT NULL, metadata TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS agent_devices (
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, token BLOB NOT NULL UNIQUE,
                 enabled INTEGER NOT NULL DEFAULT 1);
@@ -73,13 +77,56 @@ class Credentials:
         """)
 
     def pair_link(self, origin, cert):
+        with self.db:
+            return self._issue(origin, cert)["link"]
+
+    def cleanup(self, now):
+        self.db.execute("DELETE FROM pairing WHERE expires<=?", (now,))
+        self.db.execute("DELETE FROM web_pairings WHERE expires<=?", (now - 3600,))
+
+    def _issue(self, origin, cert, web=False):
         origin_host(origin)
         pin = x509.load_pem_x509_certificate(cert.read_bytes()).fingerprint(hashes.SHA256()).hex()
         code = secrets.token_urlsafe(32)
+        now = time.time()
+        self.cleanup(now)
+        expires = now + 120
+        self.db.execute("INSERT INTO pairing VALUES (?,?)", (digest(code), expires))
+        result = {"link": "droidbox://pair?" + urlencode(dict(url=origin, pin=pin, code=code))}
+        if web:
+            uid = secrets.token_hex(16)
+            self.db.execute("INSERT INTO web_pairings VALUES (?,?,?,NULL)", (uid, digest(code), expires))
+            result.update(id=uid, status="pending", expires_at=expires, server_time=now)
+        return result
+
+    def web_pair(self, origin, cert, *, previous=None):
+        # Serialize refresh with redeem even when a separate CLI connection is active.
         with self.db:
-            self.db.execute("DELETE FROM pairing WHERE expires<=?", (time.time(),))
-            self.db.execute("INSERT INTO pairing VALUES (?,?)", (digest(code), time.time()+120))
-        return "droidbox://pair?" + urlencode(dict(url=origin, pin=pin, code=code))
+            self.db.execute("BEGIN IMMEDIATE")
+            if previous and not self._cancel(previous):
+                return None
+            return self._issue(origin, cert, web=True)
+
+    def status(self, uid):
+        row = self.db.execute("SELECT expires,device_id FROM web_pairings WHERE id=?", (uid,)).fetchone()
+        if not row:
+            return None
+        expires, device_id = row
+        now = time.time()
+        if device_id:
+            return dict(id=uid, status="paired", device_id=device_id)
+        return dict(id=uid, status="pending" if expires > now else "expired",
+                    expires_at=expires, server_time=now)
+
+    def _cancel(self, uid):
+        self.db.execute("""DELETE FROM pairing WHERE code IN
+            (SELECT code FROM web_pairings WHERE id=? AND device_id IS NULL)""", (uid,))
+        return self.db.execute("DELETE FROM web_pairings WHERE id=? AND device_id IS NULL",
+                               (uid,)).rowcount
+
+    def cancel(self, uid):
+        with self.db:
+            return self._cancel(uid)
 
     def redeem(self, code, name):
         with self.db:
@@ -90,6 +137,7 @@ class Credentials:
             device_id, token = "agent_" + secrets.token_hex(16), secrets.token_urlsafe(32)
             self.db.execute("INSERT INTO agent_devices(id,name,token) VALUES (?,?,?)",
                             (device_id, name, digest(token)))
+            self.db.execute("UPDATE web_pairings SET device_id=? WHERE code=?", (device_id, digest(code)))
             return {"device_id": device_id, "token": token}
 
     def rotate(self):
@@ -100,6 +148,8 @@ class Credentials:
 
     def revoke(self, device_id):
         with self.db:
+            self.db.execute("DELETE FROM agent_history WHERE id=?", (device_id,))
+            self.db.execute("DELETE FROM web_pairings WHERE device_id=?", (device_id,))
             return self.db.execute("DELETE FROM agent_devices WHERE id=?", (device_id,)).rowcount
 
 

@@ -31,6 +31,7 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
   }
 
   return {
+    privateSocket: Boolean(socketPath),
     request,
     async resolve(id, control = false) {
       const devices = await json("/devices", "GET");
@@ -46,7 +47,14 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
 }
 
 // Only these method/path pairs may cross the public HTTP boundary.
-export function route(method, url) {
+export function route(method, url, operator = false) {
+  if (operator && (
+    (url === "/api/pairing/options" && method === "GET") ||
+    (url === "/api/pairing" && method === "POST") ||
+    (/^\/api\/pairing\/[a-f0-9]{32}$/.test(url) && ["GET", "DELETE"].includes(method)) ||
+    (/^\/api\/pairing\/[a-f0-9]{32}\/refresh$/.test(url) && method === "POST") ||
+    (/^\/api\/pairing\/devices\/agent_[a-f0-9]{32}$/.test(url) && method === "DELETE")
+  )) return url.slice(4);
   if (url === "/api/devices" && method === "GET") return "/devices";
   if (url === "/api/tcp" && ["POST", "DELETE"].includes(method)) return "/tcp";
   if (method === "PATCH" && /^\/api\/devices\/agent_[a-f0-9]{32}$/.test(url)) return url.slice(4);
@@ -65,8 +73,8 @@ export function route(method, url) {
   if (action === "/files" && method === "GET") return device + action;
 }
 
-export async function proxy(req, res, core) {
-  const path = route(req.method, req.url);
+export async function proxy(req, res, core, authenticated = false) {
+  const path = route(req.method, req.url, authenticated && core.privateSocket === true);
   if (!path) return res.writeHead(404).end();
   const limit = req.method === "PUT" ? fileLimit : 4096;
   let length = 0;

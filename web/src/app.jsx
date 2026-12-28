@@ -3,7 +3,9 @@ import { createRoot } from "react-dom/client";
 import {
   Box, CircleAlert, Download, Eye, File, FolderOpen, Hand, Pencil, Plus, Power,
   RefreshCw, RotateCw, Smartphone, SmartphoneNfc, Trash2, Upload, X, Link2, Unlink,
+  CircleCheck, Copy, Timer, QrCode,
 } from "lucide-react";
+import { QRCodeSVG } from "qrcode.react";
 import { Screen } from "./screen.jsx";
 import { isAdb, supports } from "../devices.mjs";
 import "./app.css";
@@ -14,14 +16,133 @@ const capabilities = {
   tap: "点按", swipe: "滑动", key: "按键", open: "打开应用",
 };
 
-function AgentGuide({ id, close }) {
+function PairDevice({ paired, close }) {
+  const [ticket, setTicket] = useState(null);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [copied, setCopied] = useState(false);
+  const [manual, setManual] = useState(false);
+  const [now, setNow] = useState(Date.now);
+  const active = useRef(null);
+  const input = useRef();
+
+  useEffect(() => {
+    let current, timer, ended = false, refreshing = false;
+    const cancel = id => api("/pairing/" + id, "DELETE").catch(() => {});
+    function accept(data, start) {
+      if (ended) {
+        if (data.status === "pending") cancel(data.id);
+        return;
+      }
+      if (data.status === "paired") {
+        current = null;
+        paired();
+        return;
+      }
+      const deadline = start + (data.expires_at - data.server_time) * 1000;
+      current = { ...data, deadline };
+      setNow(Date.now());
+      setTicket(current);
+      setError("");
+      timer = setTimeout(poll, 1000);
+    }
+    async function poll() {
+      const before = current;
+      if (!before || ended || refreshing) return;
+      try {
+        const data = await api("/pairing/" + before.id);
+        if (ended || refreshing || current !== before) return;
+        if (data.status === "paired") return accept(data);
+        setError("");
+        if (data.status === "expired") {
+          setTicket({ id: before.id, deadline: 0 });
+          return;
+        }
+      } catch {
+        if (!ended && !refreshing) setError("暂时无法确认配对状态，正在重新连接");
+      }
+      if (!ended && !refreshing && current === before) timer = setTimeout(poll, 1200);
+    }
+    async function issue() {
+      if (refreshing || ended) return;
+      refreshing = true;
+      clearTimeout(timer);
+      setBusy(true);
+      setTicket(null);
+      setManual(false);
+      setCopied(false);
+      setError("");
+      const start = Date.now();
+      try {
+        const path = current ? "/pairing/" + current.id + "/refresh" : "/pairing";
+        accept(await api(path, "POST"), start);
+      } catch {
+        if (!ended) {
+          if (current) await cancel(current.id);
+          current = null;
+          setError("无法生成二维码，请重新获取");
+        }
+      } finally {
+        refreshing = false;
+        if (!ended) setBusy(false);
+      }
+    }
+    function dispose() {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      if (current) cancel(current.id);
+      current = null;
+    }
+    active.current = issue;
+    issue();
+    const tick = setInterval(() => setNow(Date.now()), 250);
+    window.addEventListener("pagehide", dispose);
+    return () => {
+      dispose();
+      clearInterval(tick);
+      window.removeEventListener("pagehide", dispose);
+    };
+  }, []);
+
+  const seconds = Math.max(0, Math.ceil(((ticket?.deadline || 0) - now) / 1000));
+  async function copy() {
+    if (!seconds) return;
+    try {
+      await navigator.clipboard.writeText(ticket.link);
+      setCopied(true);
+    } catch {
+      setManual(true);
+    }
+  }
+  useEffect(() => {
+    if (!manual || !input.current) return;
+    input.current.select();
+    try {
+      if (document.execCommand("copy")) {
+        setCopied(true);
+        setManual(false);
+      }
+    } catch { /* Keep the selected link for manual copying. */ }
+  }, [manual]);
   return <>
-    <p>{id
-      ? "可先在手机 Agent 点击「解除配对」；若手机离线，在 Core 主机执行以下命令撤销（撤销后需重新配对）："
-      : "先使用 compose.agent.yaml 启用 Agent 模式，再在 Core 主机生成一次性配对链接："}</p>
-    <code className="command">docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli {id ? "revoke " + id : "pair"}</code>
-    {!id && <p>两分钟内在手机的 DroidBox Agent 中粘贴链接，核对地址与证书指纹后确认配对；配对后需在手机手动开启无障碍服务与会话通知并点击「开始远程会话」。请勿分享链接或截图。</p>}
-    <footer><button onClick={close}>关闭</button></footer>
+    <div className="pair">
+      <strong>使用手机上的 DroidBox Agent 扫码配对</strong>
+      <div className="qr">
+        {seconds > 0 ? <QRCodeSVG className="pair-code" value={ticket.link} size={256} level="M" marginSize={4}
+          title="一次性配对二维码"/> : <><QrCode/>{busy ? "正在生成…" : ticket ? "二维码已过期" : "二维码暂不可用"}</>}
+      </div>
+      {seconds > 0 && <span className="clock"><Timer/>{seconds} 秒后过期</span>}
+      <small>仅限一台设备使用，请勿分享截图或配对链接。</small>
+      {manual && seconds > 0 && <input ref={input} aria-label="手动复制配对链接" readOnly
+        value={ticket.link} onFocus={e => e.target.select()}/>}
+    </div>
+    {error && <p role="alert"><CircleAlert/>{error}</p>}
+    <footer>
+      <button onClick={close}>取消</button>
+      <button disabled={!seconds} onClick={copy}><Copy/>{copied ? "已复制" : "复制链接"}</button>
+      <button disabled={busy} onClick={() => active.current()} className={seconds ? "" : "primary"}><RefreshCw/>刷新二维码</button>
+    </footer>
   </>;
 }
 const errors = {
@@ -55,6 +176,7 @@ function formatSize(bytes) {
 async function api(path, method = "GET", data) {
   const response = await fetch("/api" + path, {
     method, mode: "same-origin", redirect: "error", headers: { "X-DroidBox": "1" },
+    cache: "no-store", keepalive: method === "DELETE" && path.startsWith("/pairing/"),
     body: method === "PUT" ? data : JSON.stringify(data),
   }).catch(() => { throw new Error("无法连接网页服务"); });
   if (!response.ok) {
@@ -130,7 +252,7 @@ function status(d) {
   return d.busy ? "忙碌" : "在线";
 }
 
-function Device({ device: d, show, change, pending }) {
+function Device({ device: d, show, change, pending, canPair }) {
   const agent = d.driver === "agent" && /^agent_[a-f0-9]{32}$/.test(d.id);
   const adb = isAdb(d);
   const aliases = adb ? (d.aliases ?? []).join(" · ") : d.model;
@@ -153,9 +275,10 @@ function Device({ device: d, show, change, pending }) {
     <div className="status">
       <b data-state={state}>{state}</b>
       {sub && <small>{sub}</small>}
+      {agent && <small>{d.last_seen ? "最近在线 " + new Date(d.last_seen * 1000).toLocaleString("zh-CN") : "尚未开始会话"}</small>}
     </div>
     <div className="actions">
-      {agent && <small className="caps">{ready ? caps.map(key => capabilities[key]).join(" · ") || "暂无可用能力"
+      {agent && <small className="caps">{caps.length ? (ready ? "" : "上次会话 · ") + caps.map(key => capabilities[key]).join(" · ")
         : d.enabled ? "等待手机连接" : "已暂停连接"}</small>}
       {supports(d, "stream") && <button disabled={!ready} onClick={() => show({ device: d, mode: "view" })}><Eye/>查看</button>}
       {supports(d, "stream") && supports(d, "takeover") &&
@@ -166,8 +289,9 @@ function Device({ device: d, show, change, pending }) {
       {supports(d, "reconnect") && <button title="重新连接" aria-label="重新连接" disabled={locked || d.busy} onClick={() => change(path + "/reconnect", "POST")}><RotateCw/></button>}
       <button title={d.enabled ? "停用" : "启用"} aria-label={d.enabled ? "停用" : "启用"} aria-pressed={d.enabled} disabled={locked}
         onClick={() => change(path, "PATCH", { enabled: !d.enabled })}><Power/></button>
-      {agent && <button title="撤销配对指引" aria-label="撤销配对指引"
-        onClick={() => show({ title: "撤销配对 · " + d.name, guide: true, id: d.id })}><Unlink/></button>}
+      {agent && canPair && <button title="解除配对" aria-label="解除配对" disabled={pending}
+        onClick={() => show({ title: "解除配对", confirm: d.name, revoke: true,
+          save: () => change("/pairing/devices/" + d.id, "DELETE") })}><Unlink/></button>}
       {adb && d.removable?.map(address => <button key={address} disabled={locked} title={"移除 " + address} aria-label={"移除 " + address}
         onClick={() => show({ title: "移除 TCP 地址", confirm: address,
           save: () => change("/tcp", "DELETE", { address }) })}><Trash2/></button>)}
@@ -184,6 +308,8 @@ function App() {
   const [error, setError] = useState("");
   const [pending, setPending] = useState(false);
   const [dialog, show] = useState(null);
+  const [options, setOptions] = useState(null);
+  const [notice, setNotice] = useState("");
   const generation = useRef(0);
   async function refresh() {
     const turn = ++generation.current;
@@ -197,6 +323,7 @@ function App() {
     } finally { setLoading(false); }
   }
   useEffect(() => {
+    api("/pairing/options").then(setOptions).catch(() => setOptions({ adb: true, agent: false }));
     refresh();
     const timer = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
     return () => clearInterval(timer);
@@ -214,7 +341,7 @@ function App() {
     finally { setPending(false); }
   }
 
-  const add = () => show({ title: "添加 TCP 设备", label: "主机或 IP 地址与端口（如 phone:5555）",
+  const addTcp = () => show({ title: "添加 TCP 设备", label: "主机或 IP 地址与端口（如 phone:5555）",
     save: address => change("/tcp", "POST", { address }) });
   const rows = devices.filter(d => filter === "全部" || status(d) === filter);
   return <>
@@ -227,34 +354,40 @@ function App() {
       <div className="tools device-tools">
         <h1>设备管理</h1>
         <button onClick={refresh} title="刷新设备" aria-label="刷新设备"><RefreshCw/></button>
-        <button onClick={() => show({ title: "配对 Agent", guide: true })}><Link2/>配对 Agent</button>
-        <button onClick={add} className="primary" disabled={pending}><Plus/>添加设备</button>
+        {options?.agent && options.adb && <button onClick={addTcp}><Link2/>添加 ADB</button>}
+        <button onClick={() => { setNotice(""); options.agent ? show({ title: "添加设备", pair: true }) : addTcp(); }}
+          className="primary" disabled={pending || !options}><Plus/>添加设备</button>
       </div>
       <nav>{["全部", "在线", "忙碌", "接管中", "离线", "停用"].map(name =>
         <button key={name} aria-pressed={filter === name} onClick={() => setFilter(name)}>
           {name} <small>{devices.filter(d => name === "全部" || status(d) === name).length}</small>
         </button>)}</nav>
       {(problem || (!dialog && error)) && <p role="alert"><CircleAlert/>{problem || error}</p>}
+      {notice && <p className="notice" role="status"><CircleCheck/>{notice}
+        <button aria-label="关闭提示" onClick={() => setNotice("")}><X/></button></p>}
       {!problem && (loading ? <p className="muted">正在加载设备…</p> : !rows.length ?
         <div className="empty"><SmartphoneNfc/>{devices.length ? "没有符合条件的设备" : "暂无设备"}</div> :
         <section className="list" aria-label="设备列表">
-          {rows.map(device => <Device key={device.id} {...{ device, show, change, pending }}/>)}
+          {rows.map(device => <Device key={device.id} canPair={options?.agent} {...{ device, show, change, pending }}/>)}
         </section>)}
     </main>
     {dialog && <Dialog close={close} title={dialog.title || modes[dialog.mode] + " · " + dialog.device.name}>
-      {dialog.guide ? <AgentGuide id={dialog.id} close={close}/> :
+      {dialog.pair ? <PairDevice close={close} paired={() => {
+        setFilter("全部"); setNotice("配对成功。请在手机端开始远程会话。"); close();
+      }}/> :
         dialog.mode === "files" ? <Files device={dialog.device}/> : dialog.mode ?
         <Screen id={dialog.device.id} mode={dialog.mode} close={close}/> :
         <form onSubmit={event => {
           event.preventDefault();
           dialog.save(event.currentTarget.elements.field?.value.trim());
         }}>
-          {dialog.confirm ? <p>确认移除 {dialog.confirm}？</p> : <label>{dialog.label}
+          {dialog.revoke ? <p>确认与「{dialog.confirm}」解除配对？当前会话将立即结束，再次连接需要重新扫码。</p>
+            : dialog.confirm ? <p>确认移除 {dialog.confirm}？</p> : <label>{dialog.label}
             <input name="field" autoFocus required maxLength={dialog.value ? 80 : 259} defaultValue={dialog.value}/>
           </label>}
           {error && <p role="alert"><CircleAlert/>{error}</p>}
           <footer><button type="button" onClick={close}>取消</button>
-            <button disabled={pending} className={dialog.confirm ? "danger" : "primary"}>{dialog.confirm ? "移除" : "保存"}</button>
+            <button disabled={pending} className={dialog.confirm ? "danger" : "primary"}>{dialog.revoke ? "解除配对" : dialog.confirm ? "移除" : "保存"}</button>
           </footer>
         </form>}
     </Dialog>}

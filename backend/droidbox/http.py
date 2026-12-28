@@ -1,5 +1,6 @@
 import base64
 import json
+import re
 
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, Response
@@ -28,7 +29,49 @@ async def fields(request):
     raise Error("expected JSON object", 422)
 
 
-def build(core):
+def pairing_routes(core, pairing):
+    hub = core.agents
+    if not hub or not pairing:
+        return []
+
+    def reply(data, status=200):
+        return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
+
+    async def options(request):
+        return reply({"adb": core.adb is not None, "agent": True})
+
+    async def manage(request):
+        uid = request.path_params.get("uid")
+        if uid and not re.fullmatch("[0-9a-f]{32}", uid):
+            return reply({}, 404)
+        if request.method == "POST":
+            data = hub.store.web_pair(*pairing, previous=uid)
+            if data:
+                return reply(data, 201)
+        elif request.method == "DELETE" and hub.store.cancel(uid):
+            return reply({"status": "cancelled"})
+        # A concurrent redemption wins over a later refresh or cancellation.
+        data = hub.store.status(uid)
+        return reply(data or {}, 200 if data else 404)
+
+    async def revoke(request):
+        uid = request.path_params["uid"]
+        if not re.fullmatch("agent_[0-9a-f]{32}", uid) or not hub.store.revoke(uid):
+            return reply({}, 404)
+        if uid in hub.sessions:
+            hub.sessions[uid].stop()
+        return reply({"ok": True})
+
+    return [
+        Route("/pairing/options", options),
+        Route("/pairing", manage, methods=["POST"]),
+        Route("/pairing/{uid}", manage, methods=["GET", "DELETE"]),
+        Route("/pairing/{uid}/refresh", manage, methods=["POST"]),
+        Route("/pairing/devices/{uid}", revoke, methods=["DELETE"]),
+    ]
+
+
+def build(core, *, pairing=None):
     async def failure(request, exc):
         if isinstance(exc, Error):
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
@@ -99,6 +142,7 @@ def build(core):
 
     prefix = "/devices/{id}"
     return Starlette(exception_handlers={Error: failure, OSError: failure}, routes=[
+        *pairing_routes(core, pairing),
         Route("/health", health),
         Route("/device_list", devices),
         Route("/devices", devices),

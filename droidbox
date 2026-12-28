@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+"""Launch the local checkout with Agent TLS and operator-authenticated Web."""
+import argparse
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+
+ROOT = Path(__file__).resolve().parent
+COMPOSE = ["docker", "compose"]
+PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+
+
+def lan_ip(value):
+    try:
+        addr = ipaddress.IPv4Address(value)
+        return any(addr in network for network in PRIVATE)
+    except ValueError:
+        return False
+
+
+def candidates(interfaces):
+    found = set()
+    for row in interfaces:
+        name = row.get("ifname", "")
+        if not re.fullmatch(r"(?:en|eth|wl|wlan)[\w.-]+", name):
+            continue
+        if row.get("link_type") != "ether" or row.get("operstate") != "UP" or row.get("master"):
+            continue
+        if not (Path("/sys/class/net") / name / "device").exists():
+            continue
+        for addr in row["addr_info"]:
+            if (addr.get("scope") == "global" and addr.get("family") == "inet"
+                    and not addr.get("deprecated") and lan_ip(addr.get("local"))):
+                found.add(addr["local"])
+    return sorted(found)
+
+
+def choose_ip():
+    try:
+        rows = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "up"]))
+        ips = candidates(rows)
+    except (OSError, subprocess.CalledProcessError):
+        ips = []
+    if len(ips) != 1:
+        raise SystemExit("无法唯一确定局域网地址，请使用 --ip 指定本机的局域网 IPv4 地址。")
+    return ips[0]
+
+
+def config(command, env, source=None):
+    data = subprocess.check_output(command + ["config", "--format", "json"], input=source,
+                                   text=True, env=env)
+    return json.loads(data)["services"]
+
+
+def settings():
+    # Let Compose handle .env interpolation and shell precedence without sourcing it.
+    keys = ("DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_MCP_GATEWAY",
+            "MCP_PORT", "WEB_PORT", "DROIDBOX_NO_ADB", "ADB_ADDRESSES")
+    variables = {key: "$" + "{" + key + ":-}" for key in keys}
+    source = json.dumps({"services": {"probe": {"image": "scratch", "environment": variables}}})
+    return config(COMPOSE + ["-f", "-"], os.environ, source)["probe"]["environment"]
+
+
+def options(values, ip, override):
+    bind = ip or values.get("DROIDBOX_AGENT_BIND") or choose_ip()
+    if not lan_ip(bind):
+        raise SystemExit("请通过 --ip 指定私有局域网 IPv4 地址。")
+    origin = values.get("DROIDBOX_AGENT_ORIGIN") or f"https://{bind}:{values.get('MCP_PORT') or 8000}"
+    parsed = urlsplit(origin)
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.hostname == "0.0.0.0"
+            or parsed.username is not None or parsed.path or parsed.query or parsed.fragment):
+        raise SystemExit("DROIDBOX_AGENT_ORIGIN 必须是 HTTPS 服务地址。")
+    result = dict(DROIDBOX_AGENT_BIND=bind, DROIDBOX_AGENT_ORIGIN=origin,
+                  DROIDBOX_MCP_GATEWAY=values.get("DROIDBOX_MCP_GATEWAY") or "auto")
+    if not override and not values.get("ADB_ADDRESSES") and not values.get("DROIDBOX_NO_ADB"):
+        result["DROIDBOX_NO_ADB"] = "1"
+    return result
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("action", choices=("up", "restart", "stop", "login"))
+    parser.add_argument("--ip")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    cmd = [*COMPOSE, "-f", "compose.yaml", "--profile", "web"]
+    if args.action in ("stop", "login"):
+        if args.dry_run:
+            print("Dry run", args.action)
+            return
+        if args.action == "stop":
+            subprocess.run(cmd + ["stop", "web", "core"], check=True)
+        else:
+            if not sys.stdout.isatty():
+                raise SystemExit("请在本机交互式终端查看密码。")
+            print("用户名 operator")
+            subprocess.run(cmd + ["exec", "-T", "web", "cat", "/tmp/droidbox-web-password"], check=True)
+        return
+    override = next((f for f in ("compose.override.yaml", "compose.override.yml") if Path(f).is_file()), None)
+    env = {**os.environ, **options(settings(), args.ip, override)}
+    cmd += ["-f", "compose.build.yaml"]
+    if override:
+        cmd += ["-f", override]
+    cmd += ["-f", "compose.agent.yaml"]
+    services = config(cmd, env)
+    web, core = services["web"], services["core"]
+    sock = core["environment"].get("CORE_API_SOCKET")
+    if (not sock or sock != web["environment"].get("CORE_API_SOCKET")
+            or not core["environment"].get("DROIDBOX_AGENT_ORIGIN")
+            or any(s.get("network_mode") == "host" for s in (core, web))
+            or len(web.get("ports", [])) != 1 or web["ports"][0].get("host_ip") != "127.0.0.1"
+            or web["ports"][0]["target"] != 8080
+            or any(p.get("host_ip") not in ("127.0.0.1", env["DROIDBOX_AGENT_BIND"])
+                   or p["target"] != 8000 for p in core.get("ports", []))):
+        raise SystemExit("端口或认证配置不安全，已停止。")
+    if args.dry_run:
+        print("Dry run", args.action, env["DROIDBOX_AGENT_ORIGIN"])
+    else:
+        flags = ["--force-recreate"] if args.action == "restart" else []
+        subprocess.run(cmd + ["up", "-d", "--build", *flags], env=env, check=True)
+    print(f"Web http://127.0.0.1:{web['ports'][0]['published']}")
+    print("在本机终端运行 ./droidbox login 查看当前登录信息。")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)

@@ -1,8 +1,10 @@
 """Consent-scoped, non-replayable Agent command delivery."""
 
 import asyncio
+import json
 import secrets
 import time
+from time import time as wall_time
 
 from .agent_cli import Credentials, digest
 from .execution import Error, Lane
@@ -27,6 +29,18 @@ class AgentSession(Lane):
         self.polling = False
         self.delivered = False
         self.closed = False
+        self.last_seen = int(wall_time())
+        self.saved = 0
+
+    def seen(self, *, flush=False):
+        if not flush:
+            self.last_seen = int(wall_time())
+        if flush or self.last_seen - self.saved >= 15:
+            with self.hub.db:
+                self.hub.db.execute("""INSERT OR REPLACE INTO agent_history
+                    SELECT id, ?, ? FROM agent_devices WHERE id=?""",
+                    (self.last_seen, json.dumps(self.metadata), self.id))
+            self.saved = self.last_seen
 
     def check(self):
         if (self.closed or time.monotonic() >= self.deadline or not self.hub.enabled(self.id)):
@@ -37,6 +51,7 @@ class AgentSession(Lane):
         if self.closed:
             return
         self.closed = True
+        self.seen(flush=True)
         self.invalidate("agent_offline")
         self.notice.set()
         if self.pending:
@@ -77,6 +92,7 @@ class AgentSession(Lane):
         if self.polling or (self.delivered and self.pending):
             raise Error("already_polling_or_inflight")
         self.polling = True
+        self.seen()
         started = time.monotonic()
         self.deadline = started + IDLE
         end = started + POLL
@@ -128,6 +144,7 @@ class AgentSession(Lane):
             future.set_exception(Error(code, 422))
         else:
             future.set_result(body["result"])
+        self.seen()
 
 
 class Hub:
@@ -135,6 +152,7 @@ class Hub:
         self.store = Credentials(db)
         self.db = db
         self.sessions = {}
+        self.next_cleanup = 0
 
     def enabled(self, uid):
         return bool(self.db.execute("SELECT 1 FROM agent_devices WHERE id=? AND enabled", (uid,)).fetchone())
@@ -154,9 +172,14 @@ class Hub:
         if len(self.sessions) >= 32:
             raise Error("capacity", 429)
         self.sessions[uid] = session = AgentSession(self, uid, metadata)
+        session.seen(flush=True)
         return session.sid
 
     def sweep(self):
+        if time.monotonic() >= self.next_cleanup:
+            with self.db:
+                self.store.cleanup(wall_time())
+            self.next_cleanup = time.monotonic() + 60
         for session in list(self.sessions.values()):
             if time.monotonic() >= session.deadline or not self.enabled(session.id):
                 session.stop()
@@ -182,10 +205,13 @@ class Hub:
     def listing(self):
         self.sweep()
         result = []
-        for uid, name, enabled in self.db.execute("SELECT id,name,enabled FROM agent_devices"):
+        for uid, name, enabled, seen, metadata in self.db.execute("""
+                SELECT id,name,enabled,last_seen,metadata FROM agent_devices
+                LEFT JOIN agent_history USING(id)"""):
             session = self.sessions.get(uid)
             result.append(dict(id=uid, name=name, enabled=bool(enabled), driver="agent",
                                online=bool(session), serial=None, transport_id=None, aliases=[],
                                removable=[], busy=bool(session and session.active), takeover=False,
-                               **(session.metadata if session else {})))
+                               last_seen=session.last_seen if session else seen,
+                               **(session.metadata if session else json.loads(metadata or "{}"))))
         return result

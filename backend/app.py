@@ -52,9 +52,10 @@ async def main():
     if socket_path and not tls:
         raise ValueError("CORE_API_SOCKET requires Agent mode")
     management = {"uds": socket_path} if socket_path else {"host": private, "port": 9000}
+    pairing = (os.environ["DROIDBOX_AGENT_ORIGIN"], Path(tls["ssl_certfile"])) if socket_path else None
     servers = [Server(uvicorn.Config(service, access_log=False,
                                      proxy_headers=False, timeout_graceful_shutdown=5, **options))
-               for service, options in ((http.build(runtime), management),
+               for service, options in ((http.build(runtime, pairing=pairing), management),
                                         (app, dict(host=host, port=8000, **tls)))]
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):

@@ -50,7 +50,7 @@ export function dashboard(core, open, password) {
         return res.writeHead(200, { "Content-Type": asset[1] }).end(data);
       }
       if (!trusted(req)) return res.writeHead(403).end();
-      await proxy(req, res, core);
+      await proxy(req, res, core, Boolean(expected));
     } catch {
       res.writeHead(502).end();
     }
