@@ -21,7 +21,7 @@ From the repository root (no extra mandatory `.env` setup; pass `--ip <LAN IPv4>
 - **Proxy HTTPS** uses `DROIDBOX_PUBLIC_URL=https://desk.example.org` with no path. Terminate TLS at the operator's proxy, preserve the three paths and keep the upstream private. Android verifies the certificate chain and hostname.
 - **Legacy pinned HTTPS** uses `DROIDBOX_AGENT_ORIGIN`. Verify the full SHA-256 fingerprint independently. The app requires the pinned leaf, its validity and hostname, including for self-signed certificates. Existing encrypted pinned records stay pinned.
 
-New links use `droidbox://pair?url=…&code=…`. A `pin` field selects pinned HTTPS only. No redirects or protocol fallback are allowed. To change origins or trust modes, revoke and pair again.
+New links use `droidbox://pair?url=…&code=…`. A `pin` field selects pinned HTTPS only. No redirects or protocol fallback are allowed. To change origins or trust modes, revoke and pair again. For Chinese setup, port migration (`DROIDBOX_PORT` > `MCP_PORT` > `WEB_PORT` > `8080`) and reverse-proxy Nginx examples, see [docs/agent-mode.md](../docs/agent-mode.md).
 
 ## Build
 

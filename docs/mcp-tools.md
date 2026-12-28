@@ -1,6 +1,6 @@
 # MCP 工具参考
 
-DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP Streamable HTTP** 服务端（`stateless_http=True`、`json_response=True`）。
+DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP** 服务端（`stateless_http=True`、`json_response=True`）：默认 ADB 模式为 `http://127.0.0.1:${DROIDBOX_PORT:-8080}/mcp`（未设 `DROIDBOX_PORT` 时依次回退 `MCP_PORT`、`WEB_PORT`、`8080`）；启用 Agent 模式后使用同一对外 Origin 的 `<origin>/mcp` 并要求 `Authorization: Bearer <mcp-token>`。
 
 ## 调用约定
 
