@@ -21,9 +21,24 @@ fun main() {
     rejects { Invite.parse(valid.replace(pin, pin.uppercase())) }
     val ledger = Ledger()
     val id = "b".repeat(32)
-    check(ledger.begin(id, 100, 40) == 140L)
-    rejects { ledger.begin(id, 200, 50) }
-    rejects { ledger.begin("c".repeat(32), 0, 50) }
+    check(ledger.begin(id, 100, 12000, 40000000L, 12051000001L) == 12139L)
+    rejects { ledger.begin(id, 200, 0, 0, 1) }
+    for (wait in listOf(null, -1, 12.0, "1", 1000))
+        rejects { Ledger().begin(id, 100, wait, 0, 5000000L) }
+    rejects { Ledger().begin(id, 5, 0, 0, 4999999L) }
+    rejects { Ledger().begin(id, 0, 0, 0, 1) }
+    rejects { gestureBudget(1500, 1000, 500) }
+    rejects { gestureBudget(1500, 1600, 50) }
+    check(gestureBudget(1601, 1000, 500) == 601L)
+    val cancel = PendingGesture()
+    check(cancel.complete(false) && !cancel.complete(true))
+    rejects { cancel.await(30) }
+    rejects { PendingGesture().await(1) }
+    val pending = PendingGesture()
+    val callback = Thread { Thread.sleep(15); pending.complete(true) }
+    callback.start()
+    pending.await(1000)
+    check(!pending.complete(false))
     val fields = mapOf("package" to "test.app", "width" to 720, "height" to 1280, "rotation" to 0)
     val screen = expected(fields)
     check(screen.matches(expected(fields)) && !screen.matches(null))

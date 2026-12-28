@@ -64,11 +64,33 @@ internal class Invite(val target: Target, val code: String) {
 
 internal class Ledger {
     private val seen = HashSet<String>()
-    fun begin(id: String, timeoutMs: Int, now: Long): Long {
-        check(idPattern.matches(id) && timeoutMs in 1..45000)
+    fun begin(id: String, timeoutMs: Any?, waitMs: Any?, sent: Long, received: Long): Long {
+        check(idPattern.matches(id) && timeoutMs is Int && timeoutMs in 1..45000)
+        check(waitMs is Int && waitMs in 0..19000 && received >= sent && sent >= 0)
+        // Timestamps in ns. Round the round trip up and accept only the server's
+        // floored idle interval. Charge both network directions against the budget.
+        val rtt = (received - sent + 999999) / 1000000
+        check(waitMs <= rtt && rtt <= 19000)
+        val remaining = timeoutMs - (rtt - waitMs)
+        check(remaining > 0)
         // End the session at capacity. Eviction would permit re-execution.
         check(seen.size < 16384 && seen.add(id))
-        return now + timeoutMs
+        return received / 1000000 + remaining
+    }
+}
+
+internal fun gestureBudget(deadline: Long, now: Long, duration: Int): Long {
+    require(duration in 1..10000)
+    val remaining = deadline - now
+    check(remaining > duration + 100L)
+    return minOf(remaining, duration + 1500L)
+}
+
+internal class PendingGesture {
+    private val done = java.util.concurrent.CompletableFuture<Boolean>()
+    fun complete(success: Boolean) = done.complete(success)
+    fun await(timeout: Long) {
+        check(done.get(timeout, java.util.concurrent.TimeUnit.MILLISECONDS))
     }
 }
 

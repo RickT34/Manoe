@@ -339,8 +339,26 @@ class Bridge : AccessibilityService() {
                 val gesture = GestureDescription.Builder()
                     .addStroke(GestureDescription.StrokeDescription(path, 0, hold.toLong())).build()
                 checked()
-                dispatch()
-                if (!dispatchGesture(gesture, null, null)) throw Rejected("not_ready")
+                val pending = PendingGesture()
+                val limit = gestureBudget(deadline, SystemClock.elapsedRealtime(), hold)
+                val expires = SystemClock.elapsedRealtime() + limit
+                mainExecutor.execute {
+                    try {
+                        dispatch()
+                        val budget = gestureBudget(minOf(deadline, expires), SystemClock.elapsedRealtime(), hold)
+                        agent.beginGesture(pending, budget)
+                        val callback = object : GestureResultCallback() {
+                            override fun onCompleted(g: GestureDescription) = agent.endGesture(pending, true)
+                            override fun onCancelled(g: GestureDescription) = agent.endGesture(pending, false)
+                        }
+                        if (!dispatchGesture(gesture, callback, null)) agent.endGesture(pending, false)
+                    } catch (_: Exception) {
+                        agent.endGesture(pending, false)
+                        pending.complete(false)
+                    }
+                }
+                pending.await(limit)
+                live()
             }
             "input" -> {
                 args.exact("text", "clear", "expected")

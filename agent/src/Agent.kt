@@ -36,6 +36,9 @@ class Agent : Application() {
     @Volatile internal var bridge: Bridge? = null
     @Volatile private var current: Session? = null
     internal val running get() = current != null
+    internal var stopping = false
+        private set
+    private var outstanding: PendingGesture? = null
     internal var busy = false
         private set
     internal var message = ""
@@ -74,16 +77,24 @@ class Agent : Application() {
         message = "正在验证证书并配对…"
         changed?.invoke()
         worker.execute {
-            val value = runCatching {
+            val outcome = runCatching {
                 val reply = Transport(invite.target).post("pair", json("name" to name, "code" to invite.code))
                 reply.exact("device_id", "token")
                 Credential(invite.target, name, reply.getString("device_id"), reply.getString("token"))
                     .also { vault.save(it) }
-            }.getOrNull()
+            }
             handler.post {
+                val value = outcome.getOrNull()
                 credential = value
                 busy = false
-                message = if (value == null) "配对失败。请检查网络、证书、系统时间并获取新链接。" else "配对成功，尚未开始共享。"
+                message = when (outcome.exceptionOrNull()) {
+                    null -> "配对成功，尚未开始共享。"
+                    is javax.net.ssl.SSLException -> "证书验证失败。请核对服务器地址、指纹和系统时间。"
+                    is java.net.SocketTimeoutException -> "连接超时。请检查设备与服务器的网络。"
+                    is java.io.IOException -> "无法连接服务器。请检查网络和端口。"
+                    is java.security.GeneralSecurityException -> "安全存储不可用，请检查设备密钥库。"
+                    else -> "配对失败。请核对服务器配置并获取新链接。"
+                }
                 changed?.invoke()
             }
         }
@@ -114,20 +125,20 @@ class Agent : Application() {
         }
     }
 
-    private fun notice(origin: String) {
+    private fun notice(origin: String, pending: Boolean = false) {
         val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val halt = PendingIntent.getBroadcast(this, 1, Intent(this, Stop::class.java), immutable)
         val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
         nm.notify(NOTICE, Notification.Builder(this, CHANNEL)
             .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
-            .setContentTitle(if (Build.VERSION.SDK_INT >= 34) "DroidBox 正在共享屏幕和控制权" else "DroidBox 正在共享屏幕")
+            .setContentTitle(if (pending) "正在停止 · 等待当前手势结束" else if (Build.VERSION.SDK_INT >= 34) "DroidBox 正在共享屏幕和控制权" else "DroidBox 正在共享屏幕")
             .setContentText(origin).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open).setDeleteIntent(halt).setOngoing(true)
             .addAction(Notification.Action.Builder(null, "立即停止", halt).build()).build())
     }
 
     internal fun start() {
-        if (busy || running) return
+        if (busy || running || stopping) return
         val cred = credential ?: return
         val service = bridge ?: return
         if (!unlocked() || !notifications()) return
@@ -155,9 +166,29 @@ class Agent : Application() {
         val s = current ?: return
         current = null
         s.http.cancel()
-        nm.cancel(NOTICE)
-        message = reason
+        stopping = outstanding != null
+        if (stopping) runCatching { notice(s.cred.target.origin, true) } else nm.cancel(NOTICE)
+        message = if (stopping) "已拒绝新指令，正在等待当前手势结束。" else reason
         changed?.invoke()
+    }
+
+    // Main thread only. A late callback from a timed-out gesture cannot release a newer one.
+    internal fun beginGesture(gesture: PendingGesture, limit: Long) {
+        check(running && outstanding == null)
+        outstanding = gesture
+        handler.postDelayed({ endGesture(gesture, false, true) }, limit)
+    }
+
+    internal fun endGesture(gesture: PendingGesture, completed: Boolean, timeout: Boolean = false) {
+        if (outstanding !== gesture) return
+        outstanding = null
+        gesture.complete(completed && running)
+        if (stopping) {
+            stopping = false
+            nm.cancel(NOTICE)
+            message = if (timeout) "已停止，手势结果未知。" else "会话已停止。"
+            changed?.invoke()
+        } else if (!completed) stop("手势取消或结果未知，会话已停止。")
     }
 
     private inner class Session(val service: Bridge, val cred: Credential) {
@@ -194,13 +225,16 @@ class Agent : Application() {
                 }
                 while (current === this) {
                     checkLive()
-                    deadline = SystemClock.elapsedRealtime() + 19000
+                    val sent = SystemClock.elapsedRealtimeNanos()
+                    deadline = sent / 1000000 + 19000
                     val task = http.post("poll", json("session_id" to sid))
+                    val received = SystemClock.elapsedRealtimeNanos()
                     checkLive()
                     if (task.length() == 0) continue
-                    task.exact("id", "op", "args", "timeout_ms")
+                    task.exact("id", "op", "args", "timeout_ms", "poll_wait_ms")
                     val id = task.get("id") as String
-                    deadline = ledger.begin(id, task.get("timeout_ms") as Int, SystemClock.elapsedRealtime())
+                    deadline = ledger.begin(id, task.opt("timeout_ms"), task.opt("poll_wait_ms"), sent, received)
+                    checkLive()
                     val reply = json("session_id" to sid, "id" to id)
                     val op = task.get("op") as String
                     try {

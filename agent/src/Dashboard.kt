@@ -32,7 +32,7 @@ class Dashboard : Activity() {
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        if (agent.credential != null) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         window.setDecorFitsSystemWindows(false)
         val scroll = ScrollView(this).apply {
             isFillViewport = true
@@ -122,10 +122,15 @@ class Dashboard : Activity() {
     }
 
     private fun review() {
-        val invite = runCatching { Invite.parse(link.text.toString().trim()) }.getOrNull()
+        val parsed = runCatching { Invite.parse(link.text.toString().trim()) }
+        val invite = parsed.getOrNull()
         link.text.clear()
         if (invite == null) {
-            link.error = "请使用服务器生成的完整 HTTPS 配对链接"
+            link.error = when (parsed.exceptionOrNull()) {
+                is IllegalArgumentException -> "配对链接格式无效，请检查地址、证书指纹和配对码"
+                is NoSuchElementException -> "链接缺少必填项，请重新复制"
+                else -> "当前系统无法解析配对链接"
+            }
             return
         }
         val name = device.text.toString().trim()
@@ -157,6 +162,7 @@ class Dashboard : Activity() {
             .putExtra(Settings.EXTRA_APP_PACKAGE, packageName).putExtra(Settings.EXTRA_CHANNEL_ID, CHANNEL))
     }
     private var asked = false
+    private var entering = false
 
     private fun render() {
         column.removeAllViews()
@@ -165,11 +171,19 @@ class Dashboard : Activity() {
         val access = agent.bridge != null
         val notices = agent.notifications()
         line("DroidBox   /   Agent", 15, green, 4, true)
-        line(when { active -> "远程会话已开启"; cred != null -> "已配对 · 未共享"; else -> "连接服务器" },
+        line(when { agent.stopping -> "正在停止"; active -> "远程会话已开启"; cred != null -> "已配对 · 未共享"; else -> "连接服务器" },
             26, ink, 14, true)
         if (active) button("立即停止", danger) { agent.stop() }
         if (agent.message.isNotBlank()) line(agent.message, 15, ink, 12)
-        if (cred == null) {
+        if (agent.stopping) return
+        if (cred == null && !entering) {
+            line("尚未配对。只有您确认服务器身份、授予权限并手动开始会话后，才会共享设备。", top=16)
+            button("输入配对链接", green) {
+                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                entering = true
+                render()
+            }
+        } else if (cred == null) {
             line("请从可信的 DroidBox 服务器获取一次性链接。链接有效期为两分钟。", top=12)
             line("设备名称", 14, ink, 22, true)
             add(device, 6)
