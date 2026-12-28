@@ -1,6 +1,6 @@
-# DroidBox Agent 0.2.0
+# DroidBox Agent 0.3.0
 
-A separate, opt-in Android client for the HTTPS listener described in [Agent v1](../backend/AGENT_PROTOCOL.md). It uses a user-enabled accessibility service. The IME remains a separate offline APK. No Android shell, automatic service activation, boot receiver, Web port or inbound listener is required.
+A separate, opt-in Android client for [Agent v1](../backend/AGENT_PROTOCOL.md). Web uses `/ui/`, MCP uses `/mcp` and the Agent posts only to `/agent/v1/` on the same origin. The IME remains a separate offline APK.
 
 ## Quickstart
 
@@ -11,11 +11,17 @@ From the repository root (no extra mandatory `.env` setup; pass `--ip <LAN IPv4>
 ./droidbox login
 ```
 
-1. Open `http://127.0.0.1:8080`, log in as `operator`, and click **添加设备** to show a single-use QR code (expires in 120s; refreshable; cancelled on close).
-2. On the phone, install and open **DroidBox Agent**, tap **扫码配对** (offline camera scan; falls back to **粘贴配对链接** if camera is unavailable/denied, and also handles `droidbox://pair?url=…&pin=…&code=…` VIEW links), verify the server origin and full SHA-256 fingerprint, then tap **确认配对**.
+1. Open the launcher's dashboard URL ending in `/ui/`, sign in as `operator`, and click **添加设备** for a private single-use QR code. It expires in two minutes.
+2. Open **DroidBox Agent** on the phone. Tap **扫码配对** or **粘贴配对链接**, verify the origin and review the connection mode below before confirming.
 3. Pairing leaves the device offline. Manually enable Accessibility Service and session notifications, then tap **开始远程会话** (persistent **立即停止** notification; revoke anytime from Web or the app).
 
-For manual Compose/native/CLI setup and ADB coexistence, see [docs/agent-mode.md](../docs/agent-mode.md).
+## Connection modes
+
+- **Trusted LAN HTTP** exposes the pairing code, device token, screen data and commands to interception and alteration. Only use an isolated network you trust. Check the warning box and tap **允许 HTTP 配对**. Android permits cleartext at the manifest level because the operator selects the address at runtime. The Agent restricts HTTP to literal RFC 1918 IPv4 addresses over non-VPN Wi-Fi or Ethernet and to numeric IPv4 loopback. Loopback means the Android device itself. HTTP uses no DNS or proxy. A private IP alone cannot authenticate your server.
+- **Proxy HTTPS** uses `DROIDBOX_PUBLIC_URL=https://desk.example.org` with no path. Terminate TLS at the operator's proxy, preserve the three paths and keep the upstream private. Android verifies the certificate chain and hostname.
+- **Legacy pinned HTTPS** uses `DROIDBOX_AGENT_ORIGIN`. Verify the full SHA-256 fingerprint independently. The app requires the pinned leaf, its validity and hostname, including for self-signed certificates. Existing encrypted pinned records stay pinned.
+
+New links use `droidbox://pair?url=…&code=…`. A `pin` field selects pinned HTTPS only. No redirects or protocol fallback are allowed. To change origins or trust modes, revoke and pair again.
 
 ## Build
 
@@ -39,8 +45,8 @@ All four keys are mandatory with exact types. No default or substitution from th
 
 ## QA on a dedicated test system
 
-1. Use an isolated test network. Follow the [Core instructions](../backend/AGENT_PROTOCOL.md) to set an HTTPS origin matching the certificate SAN. For a new native test Core use a private data directory, `DROIDBOX_NO_ADB=1`, and set `DROIDBOX_AGENT_LISTEN` to the lab interface. Use the same data directory and origin for the CLI.
-2. Install the signed APK manually on an authorized Android 14+ test device. Open **添加设备** on the trusted Web dashboard or run `python -m droidbox.agent_cli pair` from `backend/`. Keep the one-use QR and link private. Tap **扫码配对** to request camera access, or **粘贴配对链接** for manual pairing. A `droidbox://pair?url=…&pin=…&code=…` VIEW link opens the same review. Use only trusted handlers for custom schemes. Check the origin and full fingerprint independently before confirming. Avoid putting live codes in command lines, captures or logs.
+1. Use a dedicated network and the [Core instructions](../backend/AGENT_PROTOCOL.md). Use a private data directory and `DROIDBOX_NO_ADB=1`. Keep the CLI and server configuration identical.
+2. Install the signed APK on an authorized Android 14+ test device. Check both new link formats and legacy pinned HTTPS with fresh codes. Verify that HTTP confirmation starts disabled and that cancel sends no request. Avoid putting live codes in command lines, captures or logs.
 3. Check that pairing alone leaves the device offline. Enable the accessibility service and session notification manually from the app. Honor OS restrictions. Tap **开始远程会话** and confirm. Verify the persistent notification names the server and offers **立即停止**. The previous screen returns. Open an ordinary disposable test app locally.
 4. From an authenticated local MCP client on the same listener, check `device_list` and pass that explicit Agent ID to every call. Check native dimensions, foreground, tree bounds, PNG and app list. On a disposable field, test clear and insertion into a selection. Check one harmless tap, swipe, Back, launch and observe the resulting UI independently.
 5. In a lab Core integration harness omit each expected field and vary package, width, height or rotation after the original observation. No action should reach Android. Exercise secure windows, password fields, permission dialogs and the lock screen with synthetic data. Check error-only replies. Rotate between observation and dispatch. Send a duplicate ID and an expired request. Confirm no replay.

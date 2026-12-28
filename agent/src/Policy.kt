@@ -1,6 +1,7 @@
 package io.droidbox.agent
 
 import java.net.URI
+import java.net.URL
 import java.net.URLDecoder
 import java.security.MessageDigest
 
@@ -31,20 +32,60 @@ internal fun TargetScreen.permits(request: TargetScreen?, current: TargetScreen)
     matches(request) && matches(current)
 internal val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*")
 
-internal class Target(val origin: String, val pin: String) {
+internal enum class Mode { LAN_HTTP, HTTPS, PINNED_HTTPS }
+
+private fun localIPv4(host: String): Boolean {
+    val parts = host.split('.')
+    if (parts.size != 4) return false
+    val octets = parts.map {
+        val value = it.toIntOrNull() ?: return false
+        if (value !in 0..255 || it != value.toString()) return false
+        value
+    }
+    return when (octets[0]) {
+        10, 127 -> true
+        172 -> octets[1] in 16..31
+        192 -> octets[1] == 168
+        else -> false
+    }
+}
+
+internal class Target(val origin: String, val pin: String? = null) {
+    val mode: Mode
+    val loopback: Boolean
+
     init {
-        require(pin.matches(Regex("[0-9a-f]{64}")))
+        require(origin.all { it in '!'..'~' } && '%' !in origin)
+        require(pin == null || pin.matches(Regex("[0-9a-f]{64}")))
         val uri = URI(origin)
-        require(uri.scheme == "https" && uri.host != null && uri.rawUserInfo == null)
+        val host = requireNotNull(uri.host)
+        require(uri.rawUserInfo == null && host != "0.0.0.0")
         require(uri.port == -1 || uri.port in 1..65535)
-        require('%' !in origin && origin == "https://" + uri.host +
+        require(origin == uri.scheme + "://" + host +
             (if (uri.port == -1) "" else ":" + uri.port))
+        mode = when (uri.scheme) {
+            "http" -> {
+                require(pin == null && localIPv4(host))
+                Mode.LAN_HTTP
+            }
+            "https" -> if (pin == null) Mode.HTTPS else Mode.PINNED_HTTPS
+            else -> throw IllegalArgumentException()
+        }
+        loopback = mode == Mode.LAN_HTTP && host.startsWith("127.")
     }
 
     fun matches(der: ByteArray): Boolean {
+        val pin = pin ?: return false
         val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
         return MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(der))
     }
+
+    fun endpoint(route: String): URL {
+        require(route in setOf("pair", "session", "poll", "result", "stop", "revoke"))
+        return URL("$origin/agent/v1/$route")
+    }
+
+    fun canPair(trustedLan: Boolean) = mode != Mode.LAN_HTTP || trustedLan
 }
 
 internal class Invite(val target: Target, val code: String) {
@@ -53,13 +94,14 @@ internal class Invite(val target: Target, val code: String) {
             require(raw.length in 1..2048 && raw.startsWith("droidbox://pair?"))
             require(raw.all { it in '!'..'~' } && '#' !in raw && raw.count { it == '?' } == 1)
             val parts = raw.substringAfter('?').split('&')
-            require(parts.size == 3)
+            require(parts.size in 2..3 && parts.all { '=' in it })
             val fields = parts.associate { it.substringBefore('=') to it.substringAfter('=', "") }
-            require(fields.keys == setOf("url", "pin", "code"))
+            require(fields.size == parts.size)
+            require(fields.keys == setOf("url", "code") || fields.keys == setOf("url", "pin", "code"))
             val code = fields.getValue("code")
             require(secretPattern.matches(code))
             val url = URLDecoder.decode(fields.getValue("url"), "UTF-8")
-            return Invite(Target(url, fields.getValue("pin")), code)
+            return Invite(Target(url, fields["pin"]), code)
         }
     }
 }

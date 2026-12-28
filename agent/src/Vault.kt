@@ -24,8 +24,9 @@ internal class Vault(context: Context) {
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, generator.generateKey())
-        val data = json("origin" to value.target.origin, "pin" to value.target.pin,
+        val data = json("origin" to value.target.origin, "mode" to value.target.mode.name,
             "id" to value.deviceId, "name" to value.name, "token" to value.token)
+        value.target.pin?.let { data.put("pin", it) }
         val encrypted = cipher.iv + cipher.doFinal(data.toString().toByteArray())
         check(prefs.edit().putString("pair", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
     }
@@ -37,8 +38,10 @@ internal class Vault(context: Context) {
         cipher.init(Cipher.DECRYPT_MODE, store().getKey(alias, null) as SecretKey,
             GCMParameterSpec(128, bytes, 0, 12))
         val data = JSONObject(String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8))
-        return Credential(Target(data.getString("origin"), data.getString("pin")),
-            data.getString("name"), data.getString("id"), data.getString("token"))
+        val target = Target(data.getString("origin"), if (data.has("pin")) data.getString("pin") else null)
+        // Older encrypted records always contained a certificate pin.
+        check(data.optString("mode", Mode.PINNED_HTTPS.name) == target.mode.name)
+        return Credential(target, data.getString("name"), data.getString("id"), data.getString("token"))
     }
 
     fun clear() {

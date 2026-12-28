@@ -28,6 +28,40 @@ fun main() {
     fun link(host: String) = "droidbox://pair?url=" + URLEncoder.encode(host, "UTF-8") + "&pin=$pin&code=$code"
     val valid = link("https://192.0.2.1:8000")
     val target = Invite.parse(valid).target
+    check(target.mode == Mode.PINNED_HTTPS && target.canPair(false))
+    fun direct(host: String) = link(host).replace("&pin=$pin", "")
+    val modes = mapOf(
+        "http://192.168.0.12:8080" to Mode.LAN_HTTP, "http://10.1.2.3" to Mode.LAN_HTTP,
+        "http://172.16.0.1" to Mode.LAN_HTTP, "http://172.31.254.2:65535" to Mode.LAN_HTTP,
+        "http://127.0.0.1:18080" to Mode.LAN_HTTP, "https://proxy.example.org" to Mode.HTTPS,
+        "https://proxy.example.org:8443" to Mode.HTTPS, "https://[2001:db8::1]" to Mode.HTTPS
+    )
+    for ((host, mode) in modes) {
+        val parsed = Invite.parse(checkNotNull(decodeQr(direct(host))))
+        check(parsed.target.origin == host && parsed.target.mode == mode && parsed.code == code)
+        check(parsed.target.pin == null && !parsed.target.matches(der))
+        check(parsed.target.canPair(true))
+        check(parsed.target.canPair(false) == (mode == Mode.HTTPS))
+        check(parsed.target.loopback == host.startsWith("http://127."))
+        for (path in listOf("pair", "session", "poll", "result", "stop", "revoke"))
+            check(parsed.target.endpoint(path).toString() == "$host/agent/v1/$path")
+    }
+    rejects { target.endpoint("../ui/") }
+    rejects { target.endpoint("poll?url=http://example.org") }
+    for (bad in listOf("https://user@proxy.example.org", "https://0.0.0.0",
+        "http://0.0.0.0", "http://localhost", "http://127.1", "http://2130706433",
+        "http://10.0.0.01", "http://10.0.1", "http://10.0.0.256", "http://10.0.0.1.",
+        "http://172.15.1.1", "http://172.32.0.1", "http://192.169.1.1", "http://8.8.8.8",
+        "http://169.254.169.254", "http://192.168.1.1.example.org", "http://[::1]",
+        "http://0x0a.1.2.3", "http://10.0.0.1:80@public.example.org", "http://10.0.0.1/ui/",
+        "http://10.0.0.1?x", "http://10.0.0.1#x", "http://10.0.0.1:0", "http://10.0.0.1:65536",
+        "http://10.0.0.1\\@host", "ftp://10.0.0.1")) {
+        rejects { Invite.parse(direct(bad)) }
+    }
+    rejects { Invite.parse(link("http://10.0.0.1")) }
+    rejects { Invite.parse(valid.replace(pin, "")) }
+    rejects { Invite.parse(direct("https://example.org") + "&code=$code") }
+    rejects { Invite.parse(direct("http://192.168.1.1") + "&other=x") }
     val realFormat = valid.replace("a".repeat(43), "bZ-_".repeat(10) + "YQw")
     for (turn in 0..3) for (inverted in listOf(true, false)) {
         val text = decodeQr(realFormat, turn, inverted)
@@ -95,5 +129,5 @@ fun main() {
     check(replacement("text", -1, -1, "x", false) == null)
     check(protectedPackage("com.google.android.permissioncontroller") && protectedPackage("io.droidbox.agent"))
     check(sensitive("ConfirmPassword") && sensitive("验证码") && !sensitive("Search"))
-    println("Offline QR, pairing, dispatch, focus, privacy and replay tests passed")
+    println("Offline QR, LAN HTTP, proxy and pinned HTTPS, dispatch, focus, privacy and replay tests passed")
 }

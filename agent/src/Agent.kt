@@ -71,14 +71,15 @@ class Agent : Application() {
     internal fun unlocked() = getSystemService(PowerManager::class.java).isInteractive &&
         !getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
-    internal fun pair(invite: Invite, name: String) {
+    internal fun pair(invite: Invite, name: String, trustedLan: Boolean) {
         if (busy || running || credential != null) return
+        if (!invite.target.canPair(trustedLan)) return
         busy = true
-        message = "正在验证证书并配对…"
+        message = "正在配对…"
         changed?.invoke()
         worker.execute {
             val outcome = runCatching {
-                val reply = Transport(invite.target).post("pair", json("name" to name, "code" to invite.code))
+                val reply = Transport(network, invite.target).post("pair", json("name" to name, "code" to invite.code))
                 reply.exact("device_id", "token")
                 Credential(invite.target, name, reply.getString("device_id"), reply.getString("token"))
                     .also { vault.save(it) }
@@ -89,7 +90,8 @@ class Agent : Application() {
                 busy = false
                 message = when (outcome.exceptionOrNull()) {
                     null -> "配对成功，尚未开始共享。"
-                    is javax.net.ssl.SSLException -> "证书验证失败。请核对服务器地址、指纹和系统时间。"
+                    is LanUnavailable -> "HTTP 配对需要可信的本地 Wi-Fi 或以太网。"
+                    is javax.net.ssl.SSLException -> "证书验证失败。请核对服务器地址、证书和系统时间。"
                     is java.net.SocketTimeoutException -> "连接超时。请检查设备与服务器的网络。"
                     is java.io.IOException -> "无法连接服务器。请检查网络和端口。"
                     is java.security.GeneralSecurityException -> "安全存储不可用，请检查设备密钥库。"
@@ -111,7 +113,7 @@ class Agent : Application() {
         val local = runCatching { vault.clear() }.isSuccess
         worker.execute {
             val remote = runCatching {
-                Transport(old.target, old.token).post("revoke").exact()
+                Transport(network, old.target, old.token).post("revoke").exact()
             }.isSuccess
             handler.post {
                 busy = false
@@ -192,7 +194,7 @@ class Agent : Application() {
     }
 
     private inner class Session(val service: Bridge, val cred: Credential) {
-        val http = Transport(cred.target, cred.token)
+        val http = Transport(network, cred.target, cred.token)
         @Volatile var deadline = SystemClock.elapsedRealtime() + 15000
         val ledger = Ledger()
         fun allowed() = runCatching {
@@ -257,7 +259,7 @@ class Agent : Application() {
                     if (current === this) stop("会话中断。请检查网络、权限及服务器状态后手动开始。")
                 }
                 if (sid != null) runCatching {
-                    Transport(cred.target, cred.token).post("stop", json("session_id" to sid))
+                    http.stopSession(sid)
                 }
             }
         }

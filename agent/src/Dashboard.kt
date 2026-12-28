@@ -22,6 +22,7 @@ class Dashboard : Activity() {
     private val ink = 0xff192931.toInt()
     private val muted = 0xff50616c.toInt()
     private val danger = 0xffaf3226.toInt()
+    private val plainWarning = "HTTP 明文连接。网络中的其他人可能读取或篡改配对码、令牌、屏幕内容和操作指令。仅在可信的隔离局域网中使用。"
     private val white = 0xffffffff.toInt()
     private lateinit var column: LinearLayout
     private lateinit var link: EditText
@@ -195,15 +196,28 @@ class Dashboard : Activity() {
             setText(Build.MODEL.trim().take(80).ifBlank { "Android" })
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
-        val dialog = AlertDialog.Builder(this).setTitle("确认服务器身份")
-            .setMessage("服务器\n${target.origin}\n\n证书 SHA-256\n" +
-                target.pin.chunked(16).joinToString("\n") +
-                "\n\n请核对完整指纹。配对后仍需手动开始共享。\n\n设备名称")
-            .setView(FrameLayout(this).apply {
+        val plain = target.mode == Mode.LAN_HTTP
+        val trust = CheckBox(this).apply {
+            text = "我信任此局域网，并接受明文传输风险"
+            filterTouchesWhenObscured = true
+            isSaveEnabled = false
+        }
+        val details = when (target.mode) {
+            Mode.LAN_HTTP -> plainWarning
+            Mode.HTTPS -> "请核对域名。Android 将验证服务器证书和主机名。"
+            Mode.PINNED_HTTPS -> "请核对证书 SHA-256 指纹\n" + target.pin!!.chunked(16).joinToString("\n")
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (plain) "警告：HTTP 未加密" else "确认服务器身份")
+            .setMessage("${target.origin}\n\n$details\n\n配对后仍需手动开始共享。\n\n设备名称")
+            .setView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
                 setPadding(dp(22), 0, dp(22), dp(8))
-                addView(name, FrameLayout.LayoutParams(-1, -2))
+                addView(name, LinearLayout.LayoutParams(-1, -2))
+                if (plain) addView(trust)
             })
-            .setNegativeButton("取消", null).setPositiveButton("确认配对", null).create()
+            .setNegativeButton("取消", null)
+            .setPositiveButton(if (plain) "允许 HTTP 配对" else "确认配对", null).create()
         reviewing = dialog
         dialog.setOnDismissListener { if (reviewing === dialog) reviewing = null }
         dialog.window?.apply {
@@ -213,6 +227,10 @@ class Dashboard : Activity() {
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
             filterTouchesWhenObscured = true
+            if (plain) {
+                isEnabled = false
+                trust.setOnCheckedChangeListener { _, checked -> isEnabled = checked }
+            }
             setOnClickListener {
                 val label = name.text.toString().trim()
                 if (label.isBlank() || label.any { it.isISOControl() }) {
@@ -222,7 +240,7 @@ class Dashboard : Activity() {
                 if (reviewing !== dialog || isFinishing || isDestroyed) return@setOnClickListener
                 isEnabled = false
                 dialog.dismiss()
-                agent.pair(invite, label)
+                agent.pair(invite, label, trust.isChecked)
             }
         }
     }
@@ -301,11 +319,13 @@ class Dashboard : Activity() {
             if (entering) {
                 if (feedback.isNotBlank()) line(feedback, 14, ink, 16)
                 add(link, 8)
-                button("核对服务器和证书") { review(link.text.toString().trim()) }
+                button("核对服务器") { review(link.text.toString().trim()) }
             }
         } else {
             line(cred.name, 18, ink, 22, true)
             line(cred.target.origin, 15, green, 3)
+            val plain = cred.target.mode == Mode.LAN_HTTP
+            if (plain) line(plainWarning, 14, danger, 10, true)
             if (!active) {
                 line("会话权限", 16, ink, 22, true)
                 button(if (access) "无障碍服务 · 已连接" else "前往系统开启无障碍服务") {
@@ -313,8 +333,9 @@ class Dashboard : Activity() {
                 }
                 button(if (notices) "会话通知 · 已开启" else "开启会话通知") { notificationSettings() }
                 button("开始远程会话", green, access && notices) {
-                    confirm("允许本次共享？", cred.target.origin + "\n\n" + sharing +
-                        "\n\n请关闭私人内容。通知栏可立即停止。", "开始并返回上一屏") {
+                    val warning = if (plain) "$plainWarning\n\n" else ""
+                    confirm("允许本次共享？", cred.target.origin + "\n\n" + warning + sharing +
+                        "\n\n请关闭私人内容。通知栏可立即停止。", if (plain) "信任并开始" else "开始并返回上一屏") {
                         if (agent.credential === cred && !isFinishing && !agent.running) {
                             agent.start()
                             if (agent.running) moveTaskToBack(true)
@@ -327,10 +348,13 @@ class Dashboard : Activity() {
         line(sharing)
         line("服务器可能保存收到的内容。请勿打开敏感页面。锁屏或断网后需重新开始。")
         if (cred != null && !active) {
-            line("证书 SHA-256", 14, ink, 22, true)
-            line(cred.target.pin.chunked(16).joinToString("  "), 13)
+            cred.target.pin?.let { pin ->
+                line("证书 SHA-256", 14, ink, 22, true)
+                line(pin.chunked(16).joinToString("  "), 13)
+            }
             button("解除配对") {
-                confirm("解除配对？", "删除本机凭据并通知服务器。下次连接需要新链接。", "解除配对") {
+                val warning = if (cred.target.mode == Mode.LAN_HTTP) "撤销时会通过明文 HTTP 发送令牌。\n\n" else ""
+                confirm("解除配对？", warning + "删除本机凭据并通知服务器。下次连接需要新链接。", "解除配对") {
                     agent.revoke()
                 }
             }

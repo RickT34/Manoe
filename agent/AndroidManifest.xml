@@ -1,5 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="io.droidbox.agent" android:versionCode="2" android:versionName="0.2.0">
+    package="io.droidbox.agent" android:versionCode="3" android:versionName="0.3.0">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35"/>
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
@@ -15,7 +15,7 @@
         </intent>
     </queries>
     <application android:name=".Agent" android:label="DroidBox Agent" android:icon="@drawable/mark"
-        android:theme="@style/AgentTheme" android:allowBackup="false" android:usesCleartextTraffic="false">
+        android:theme="@style/AgentTheme" android:allowBackup="false" android:usesCleartextTraffic="true">
         <activity android:name=".Dashboard" android:exported="true" android:excludeFromRecents="true"
             android:launchMode="singleTask" android:windowSoftInputMode="adjustResize">
             <intent-filter>
