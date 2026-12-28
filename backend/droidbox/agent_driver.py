@@ -24,6 +24,7 @@ class AgentDriver:
         self.loop = asyncio.get_running_loop()
         self.views = Snapshots()
         self.jsonrpc = self
+        self.expected = None
 
     async def close(self):
         self.session.stop()
@@ -50,10 +51,13 @@ class AgentDriver:
         data = self.rpc("info")
         w, h = data["width"], data["height"]
         if (not all(type(n) is int and 0 < n <= 16384 for n in (w, h, data["sdk"]))
-                or data["rotation"] not in range(4) or type(data["screenOn"]) is not bool
+                or type(data["rotation"]) is not int or data["rotation"] not in range(4)
+                or type(data["screenOn"]) is not bool
                 or not all(isinstance(data[k], str) and len(data[k]) <= 512
                            for k in ("package", "model", "activity"))):
             raise Error("bad_agent_info", 422)
+        if self.expected is not None and any(data[k] != v for k, v in self.expected.items()):
+            raise Error("display_changed", 409)
         return dict(width=w, height=h, displayRotation=data["rotation"],
                     currentPackageName=data["package"], model=data["model"], sdkInt=data["sdk"],
                     current_app={"package": data["package"], "activity": data["activity"]},
@@ -73,10 +77,13 @@ class AgentDriver:
         return xml
 
     def screenshot(self):
+        size = self.window_size()
         data = base64.b64decode(self.rpc("screenshot")["png"], validate=True)
         with Image.open(io.BytesIO(data), formats=["PNG"]) as img:
             if img.width * img.height > 16_777_216:
                 raise Error("image_too_large", 413)
+            if img.size != size:
+                raise Error("image_size_mismatch", 422)
             return img.convert("RGB")
 
     def mutate(self, op, **args):
@@ -87,6 +94,10 @@ class AgentDriver:
         if (not state["screenOn"] or not foreground["package"] or foreground["package"] in BLOCKED
                 or "permission" in foreground["activity"].lower()):
             raise Error("protected_screen", 403)
+        if op in {"tap", "swipe", "input"}:
+            if self.expected is None:
+                raise Error("missing_expected_display", 409)
+            args["expected"] = self.expected
         self.views.views.clear()
         if self.rpc(op, **args).get("ok") is not True:
             raise Error("agent_rejected", 422)
@@ -137,6 +148,18 @@ class AgentDriver:
             raise Error(UNSUPPORTED, 422)
         if (args.get("include_ui") or args.get("annotate_view")) and "tree" not in caps:
             raise Error(UNSUPPORTED, 422)
+        if method not in {"click", "xpath_click", "swipe", "input_text", "screenshot"}:
+            return self._execute(method, args)
+        # The lane serializes requests. Keep one target across validation and every dispatch.
+        state = self.info
+        self.expected = dict(package=state["currentPackageName"], width=state["width"],
+                             height=state["height"], rotation=state["displayRotation"])
+        try:
+            return self._execute(method, args)
+        finally:
+            self.expected = None
+
+    def _execute(self, method, args):
         if method == "device_info":
             return self.info
         if method == "app":

@@ -25,10 +25,10 @@ def production():
     tls = {}
     if origin:
         from droidbox.agent_cli import certificates
-        from droidbox.agent_http import secure
+        from droidbox.agent_http import gateway, secure
         cert, key = certificates(directory, origin)
         tls = dict(ssl_certfile=str(cert), ssl_keyfile=str(key), limit_concurrency=96)
-        app.add_middleware(secure, hub=core.agents)
+        app.add_middleware(secure, hub=core.agents, allowed=gateway(os.getenv("DROIDBOX_MCP_GATEWAY")))
     return core, app, tls
 
 

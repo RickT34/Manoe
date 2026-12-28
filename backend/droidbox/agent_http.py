@@ -3,7 +3,9 @@
 import asyncio
 import ipaddress
 import json
+from pathlib import Path
 import re
+import sys
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -87,7 +89,37 @@ async def handle(hub, request, op):
     return {}
 
 
-def secure(app, hub):
+def gateway(value):
+    if not value:
+        return None
+    if value == "auto":
+        try:
+            rows = Path("/proc/net/route").read_text().splitlines()[1:]
+            candidates = {fields[2] for row in rows if (fields := row.split())
+                          and fields[1] == fields[7] == "00000000" and int(fields[3], 16) & 3 == 3}
+            raw, = candidates
+            value = int(raw, 16).to_bytes(4, sys.byteorder)
+        except (OSError, ValueError, IndexError, OverflowError):
+            return None
+    address = ipaddress.ip_address(value)
+    if address.is_unspecified or address.is_multicast or address.is_loopback:
+        return None
+    return address
+
+
+def operator_peer(req, allowed):
+    hosts = req.headers.getlist("host")
+    if len(hosts) != 1 or not re.fullmatch(
+            r"(localhost|127\.0\.0\.1|\[::1\])(:[0-9]{1,5})?", hosts[0], re.I):
+        return False
+    try:
+        peer = ipaddress.ip_address(req.client.host) if req.client else None
+    except ValueError:
+        return False
+    return peer is not None and (peer.is_loopback or peer == allowed)
+
+
+def secure(app, hub, allowed=None):
     async def serve(scope, receive, send):
         if scope["type"] != "http":
             return await app(scope, receive, send)
@@ -97,7 +129,7 @@ def secure(app, hub):
             if scope["scheme"] != "https":
                 raise Error("https_required", 403)
             if path == "/mcp":
-                if not req.client or not ipaddress.ip_address(req.client.host).is_loopback:
+                if not operator_peer(req, allowed):
                     raise Error("not_found", 404)
                 token = bearer(req)
                 if not hub.db.execute("SELECT 1 FROM mcp_secret WHERE hash=?", (digest(token),)).fetchone():

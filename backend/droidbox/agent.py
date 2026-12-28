@@ -77,8 +77,9 @@ class AgentSession(Lane):
         if self.polling or (self.delivered and self.pending):
             raise Error("already_polling_or_inflight")
         self.polling = True
-        self.deadline = time.monotonic() + IDLE
-        end = time.monotonic() + POLL
+        started = time.monotonic()
+        self.deadline = started + IDLE
+        end = started + POLL
         try:
             while not self.notice.is_set():
                 if await request.is_disconnected():
@@ -94,13 +95,14 @@ class AgentSession(Lane):
                 raise Error("stale_session")
             self.check()
             job, _, deadline = self.pending
-            remaining = int((deadline-time.monotonic())*1000)
+            now = time.monotonic()
+            remaining = int((deadline - now) * 1000)
             if remaining <= 0:
                 self.stop()
                 raise Error("expired")
             self.delivered = True
             self.deadline = deadline
-            return dict(job, timeout_ms=remaining)
+            return dict(job, timeout_ms=remaining, poll_wait_ms=max(0, int((now - started) * 1000)))
         except asyncio.CancelledError:
             self.stop()
             raise

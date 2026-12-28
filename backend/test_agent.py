@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import ssl
+from types import SimpleNamespace
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +16,8 @@ from PIL import Image
 
 from app import production
 from droidbox import agent
+from droidbox.agent_driver import AgentDriver
+from droidbox.agent_http import gateway
 from droidbox.execution import Error
 
 ORIGIN = "https://localhost:8000"
@@ -26,6 +29,7 @@ INFO = dict(width=160, height=180, model="test", sdk=34, package="test.app", act
 
 @pytest.fixture
 async def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROIDBOX_MCP_GATEWAY", "192.0.2.1")
     monkeypatch.setenv("DROIDBOX_NO_ADB", "1")
     monkeypatch.setenv("DROIDBOX_AGENT_ORIGIN", ORIGIN)
     monkeypatch.setenv("DROIDBOX_DATA", str(tmp_path))
@@ -60,9 +64,9 @@ async def start(client, meta=META):
 
 
 @asynccontextmanager
-async def sdk(app, token):
+async def sdk(app, token, peer="127.0.0.1"):
     async with app.router.lifespan_context(app), httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), headers={"Authorization":"Bearer " + token},
+        transport=httpx.ASGITransport(app=app, client=(peer, 9456)), headers={"Authorization":"Bearer " + token},
     ) as http:
         async with streamable_http_client(ORIGIN+"/mcp", http_client=http) as (rx, tx, _):
             async with ClientSession(rx, tx) as client:
@@ -108,7 +112,10 @@ async def fake_phone(client, session, actions):
         job = response.raise_for_status().json()
         if not job:
             continue
-        assert set(job) == {"id", "op", "args", "timeout_ms"}
+        assert set(job) == {"id", "op", "args", "timeout_ms", "poll_wait_ms"}
+        assert type(job["poll_wait_ms"]) is int and job["poll_wait_ms"] >= 0
+        if job["op"] in {"tap", "swipe", "input"}:
+            assert job["args"]["expected"] == {k: INFO[k] for k in ("package", "width", "height", "rotation")}
         assert 0 < job["timeout_ms"] <= 45000
         if job["op"] not in results:
             actions.append(job["op"])
@@ -229,3 +236,96 @@ async def test_operator_revocation_and_no_fallback(env):
     with pytest.raises(Error, match="offline"):
         core.resolve(uid)
     assert not core.listing()
+
+
+async def test_gateway_operator_access(env):
+    _, app, phone, _, secret = env
+    async with sdk(app, secret, "192.0.2.1") as client:
+        assert len((await client.list_tools()).tools) == 11
+    auth = {"Authorization": "Bearer " + secret}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 1)),
+                                 base_url=ORIGIN) as client:
+        for headers in ({}, {"Authorization": "Bearer " + "a"*43}, phone.headers):
+            assert (await client.post("/mcp", headers=headers, json={})).status_code == 401
+        assert (await client.post("https://192.0.2.2/mcp", headers=auth, json={})).status_code == 404
+        assert (await client.post("http://localhost/mcp", headers=auth, json={})).status_code == 403
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.2", 1)),
+                                 base_url=ORIGIN) as client:
+        auth["X-Forwarded-For"] = "127.0.0.1"
+        assert (await client.post("/mcp", headers=auth, json={})).status_code == 404
+
+
+def test_gateway_auto(monkeypatch):
+    from pathlib import Path
+    import sys
+    def route(n):
+        raw = int.from_bytes(bytes([192, 0, 2, n]), sys.byteorder)
+        return f"eth0 00000000 {raw:08X} 0003 0 0 0 00000000\n"
+    monkeypatch.setattr(Path, "read_text", lambda _: "header\n" + route(1))
+    assert str(gateway("auto")) == "192.0.2.1"
+    monkeypatch.setattr(Path, "read_text", lambda _: "header\n" + route(1) + route(2))
+    assert gateway("auto") is gateway("") is None
+    with pytest.raises(ValueError):
+        gateway("192.0.2.0/24")
+
+
+async def test_poll_wait_is_not_added_to_remaining_budget(env, monkeypatch):
+    core, _, phone, uid, _ = env
+    await start(phone)
+    lane = core.resolve(uid)
+    clock = SimpleNamespace(monotonic=lambda: 100.0)
+    monkeypatch.setattr(agent, "time", clock)
+    lane.deadline = 120
+    polling = asyncio.create_task(lane.poll(SimpleNamespace(is_disconnected=lambda: asyncio.sleep(0))))
+    await asyncio.sleep(0)
+    clock.monotonic = lambda: 100.12575
+    job = asyncio.create_task(lane.command("info", {}, 101))
+    reply = await polling
+    assert (reply["poll_wait_ms"], reply["timeout_ms"]) == (125, 874)
+    lane.result({"id": reply["id"], "result": INFO})
+    await job
+
+
+def simulated_driver(size=(160, 180)):
+    driver = AgentDriver(SimpleNamespace(metadata=META))
+    png = io.BytesIO()
+    Image.new("RGB", size, "white").save(png, "PNG")
+    display = dict(INFO)
+    def rpc(op, **args):
+        if op == "info":
+            return display.copy()
+        if op == "screenshot":
+            return {"png": base64.b64encode(png.getvalue()).decode()}
+        pytest.fail(f"unexpected dispatch: {op}")
+    driver.rpc = rpc
+    return driver, display
+
+
+@pytest.mark.parametrize("change", [dict(package="other.app"), dict(width=161),
+                                    dict(height=181), dict(rotation=1)])
+async def test_change_after_snapshot_validation(change, monkeypatch):
+    driver, display = simulated_driver()
+    shot = driver.execute("screenshot", {})
+    validate = driver.views.validate
+    def switch(*args, **kwargs):
+        validate(*args, **kwargs)
+        display.update(change)
+    monkeypatch.setattr(driver.views, "validate", switch)
+    with pytest.raises(Error, match="display_changed"):
+        driver.execute("click", dict(x=5, y=5, snapshot_id=shot["meta"]["snapshot_id"]))
+
+
+async def test_input_foreground_race():
+    driver, display = simulated_driver()
+    states = iter([display, dict(display, package="other.app")])
+    driver.rpc = lambda op, **args: next(states)
+    with pytest.raises(Error, match="display_changed"):
+        driver.execute("input_text", dict(method="auto", editor_action="none", clear=True, text="abc"))
+
+
+@pytest.mark.parametrize("size", [(80, 90), (180, 160)])
+async def test_non_native_image_rejected_before_masking(size):
+    driver, _ = simulated_driver(size)
+    with pytest.raises(Error, match="image_size_mismatch"):
+        driver.execute("screenshot", dict(include_ui=True))
+    assert not driver.views.views
