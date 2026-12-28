@@ -3,14 +3,36 @@
 DroidBox 是面向自托管环境的 Android 设备自动化网关，通过 Docker Compose 运行：
 
 - **Core（必选）**：管理共享 ADB、设备注册与隔离 Worker，对外提供 **MCP Streamable HTTP** 接口（`/mcp`），供支持 MCP 的 Agent 直接操作 Android 设备；另支持可选的 **HTTPS Android Agent 模式**（无需 ADB，手机安装独立 Agent 应用并手动开启会话，可独立运行或与 ADB 并存）。
-- **Web（可选，`--profile web`）**：提供简洁中文设备控制台，支持状态查看、ADB 设备只读投屏与带租约人工接管、ADB `Download` 目录文件收发，以及 Agent 设备状态/能力查看与配对撤销指引。
+- **Web（可选，`--profile web`）**：提供简洁中文设备控制台，支持状态查看、Agent 一次性二维码配对与网页一键解除配对、ADB 设备只读投屏与带租约人工接管、以及 ADB `Download` 目录文件收发。
 
 > [!WARNING]
 > **安全与信任边界**：默认 ADB 模式下，Core 与 Web 均**不提供用户认证与鉴权**，仅绑定本机回环地址（`127.0.0.1:8000`、`127.0.0.1:8080`），管理接口（`9000`）与 ADB 服务（`5037`）仅在 Compose 内部网络暴露。启用可选 **Agent 模式**（`compose.agent.yaml`）后，8000 端口切换为 **HTTPS**（Agent 使用证书固定和独立设备令牌，本地 MCP 使用独立 Bearer 令牌并校验回环 Host 与来源）。Core 管理接口改用私有 Unix 套接字，TCP 9000 不再监听。[可选 Web 控制台](docs/agent-mode.md#可选-web-控制台)使用独立的 `operator` 密码。远程访问 Web 时请使用可信 HTTPS 反向代理并配置 `WEB_ORIGIN`。
 
 ## 快速开始
 
-### 1. 准备环境变量与设备配置
+### 最短路径：一键启动 + 手机扫码配对（Android Agent，无需手写配置）
+
+适用于源码目录快速接入手机（自动检测本机唯一私有局域网 IPv4、生成 HTTPS 证书、启动带操作员密码的 Web，未配置 ADB 时默认纯 Agent 模式；需 Docker Compose `>= 2.24.4`）：
+
+```bash
+# 1. 一键构建并启动 Core + Web（多网卡时追加 --ip <本机局域网IP>）
+./droidbox up
+
+# 2. 在本机交互终端查看 Web 登录信息（用户名 operator，密码每次启动 Web 时重新生成）
+./droidbox login
+```
+
+1. 浏览器打开 `http://127.0.0.1:8080` 登录，点击 **添加设备** 显示 **120 秒单次有效二维码**（可随时刷新或 **复制链接**，关闭弹窗自动作废）。
+2. 在手机安装并打开 **DroidBox Agent**（构建见 `bash agent/build.sh`）-> 点击 **扫码配对**（也支持 **粘贴配对链接** 或 `droidbox://pair?...` 深链）-> 核对服务器地址与证书 SHA-256 指纹 -> **确认配对**。
+3. 配对后不会自动共享；在手机手动开启无障碍服务与会话通知后点击 **开始远程会话**（通知栏常驻 **立即停止**，网页或手机端均可随时 **解除配对**）。
+
+常用启停：`./droidbox restart`、`./droidbox stop`、`./droidbox up --dry-run`。完整说明、局域网/TLS 细节与能力对比见 [Android Agent 模式](docs/agent-mode.md)。
+
+---
+
+### 进阶：ADB / Redroid / USB 与手动 Docker Compose 部署
+
+#### 1. 准备环境变量与设备配置
 
 ```bash
 cp .env.example .env
@@ -24,7 +46,7 @@ cp .env.example .env
 - 已有网络 ADB 设备：无需覆盖文件，在 `.env` 中设置 `ADB_ADDRESSES=192.0.2.10:5555`（或在启动 Web 后动态添加）
 - 可选 Android Agent 模式（无需 ADB，或与 ADB 并存）：配合 `compose.agent.yaml`、HTTPS 局域网地址与手机端 Agent APK 使用，详见 [Android Agent 模式](docs/agent-mode.md)
 
-### 2. 启动服务
+#### 2. 启动服务
 
 #### 方式 A：发布前本地构建（源码构建）
 
@@ -61,10 +83,10 @@ docker compose --profile web up -d
 docker compose up -d
 ```
 
-### 3. 验证与接入
+#### 3. 验证与接入
 
-- **MCP 端点**：`http://127.0.0.1:8000/mcp`（Streamable HTTP，无状态 JSON 响应）。可先调用 `device_list` 获取稳定 `id` 与设备状态，完整工具说明见 [MCP 工具参考](docs/mcp-tools.md)。
-- **Web 控制台**：浏览器打开 `http://127.0.0.1:8080`（投屏解码需要支持 WebCodecs H.264 的浏览器，且仅在回环地址或 HTTPS 下可用）。
+- **MCP 端点**：默认 ADB 模式为 `http://127.0.0.1:8000/mcp`；启用 Agent 模式后为 `https://127.0.0.1:8000/mcp`（需先执行 `agent_cli mcp-token` 签发 Bearer 令牌并显式传 `device_id`）。详见 [MCP 工具参考](docs/mcp-tools.md) 与 [Android Agent 模式](docs/agent-mode.md)。
+- **Web 控制台**：浏览器打开 `http://127.0.0.1:8080`（ADB 投屏解码需要支持 WebCodecs H.264 的浏览器，且仅在回环地址或 HTTPS 下可用）。
 
 ## 配置与升级
 
@@ -133,6 +155,6 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 DroidBox 仓库**尚未选定项目自身的开源许可证**（当前不包含项目 `LICENSE` 文件）。项目运行与构建依赖以下上游组件，均遵循各自原许可证：
 
-- **后端与 Android 构建（`backend/`、`ime/`、`agent/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、`cryptography`（Apache-2.0 / BSD-3-Clause）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 与 Agent APK 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
-- **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
+- **后端与 Android 构建（`backend/`、`ime/`、`agent/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、`cryptography`（Apache-2.0 / BSD-3-Clause）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 与 Agent APK 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）、Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）与 ZXing Core 3.5.4（Apache-2.0，以 `agent/zxing.lock` 校验，用于 Agent 离线扫码）。
+- **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`、`qrcode.react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
 - **可选 Android 容器示例（`examples/`）**：`redroid/redroid`（Apache-2.0，基于 AOSP）。

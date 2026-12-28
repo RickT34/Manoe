@@ -34,14 +34,14 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
   - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤，运行阶段安装 `adb` 与 `aapt`）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=2`，无键盘 UI，同时内含 `AppCatalog` 辅助类；Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
   - **受控切换、编辑器动作与恢复**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:2`，临时切换为 DroidBox IME 并执行单次 `content call`（支持在写入验证通过后附带显式 `editor_action`），最后在 `finally`（及 `Core.close()`）通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。若传输已更换，需在设备上手动恢复原输入法后由管理员调用内部管理口 `POST /devices/{id}/recover-ime`（传当前 `transport_id`）只读核验解阻。测试签名仅限测试环境。
 
-- **可选 HTTPS Android Agent 传输（`agent/`、`backend/droidbox/agent*.py`）**：
-  - 设置 `DROIDBOX_AGENT_ORIGIN` 后，Core 的 8000 端口切换为 TLS（默认自签 EC P-256 证书位于 `./data/core/agent.crt`/`agent.key`，或通过 `DROIDBOX_TLS_CERT`/`DROIDBOX_TLS_KEY` 指定，并发上限 `96`），同时提供 `/agent/v1/{pair,session,poll,result,stop,revoke}` 与需 `Authorization: Bearer <mcp-token>`、回环 Host 及回环/网关来源校验的 `/mcp`。原生管理口仅监听 `127.0.0.1:9000`。Agent Compose 使用 `web-api` 卷上的 `/run/droidbox/core.sock`，不监听 TCP 9000。可选 Web 要求独立密码。设置 `DROIDBOX_NO_ADB=1` 时 `start.sh` 跳过 `adb server` 启动且 Core 不执行 ADB 发现。
-  - 配对链接（有效期 `120s`、单次消费）、设备令牌与 MCP 令牌均仅通过本地 CLI（`python -m droidbox.agent_cli`）显式签发/撤销，数据库仅存 SHA-256 摘要。
+- **可选 HTTPS Android Agent 传输（`agent/`、`backend/droidbox/agent*.py`、`droidbox`）**：
+  - 设置 `DROIDBOX_AGENT_ORIGIN` 后（或直接运行源码启动器 `./droidbox up`），Core 的 8000 端口切换为 TLS（默认自签 EC P-256 证书位于 `./data/core/agent.crt`/`agent.key`，或通过 `DROIDBOX_TLS_CERT`/`DROIDBOX_TLS_KEY` 指定，并发上限 `96`），同时提供 `/agent/v1/{pair,session,poll,result,stop,revoke}` 与需 `Authorization: Bearer <mcp-token>`、回环 Host 及回环/网关来源校验的 `/mcp`。原生管理口仅监听 `127.0.0.1:9000`。Agent Compose 使用 `web-api` 卷上的 `/run/droidbox/core.sock`，不监听 TCP 9000。可选 Web 要求独立操作员密码。设置 `DROIDBOX_NO_ADB=1` 时 `start.sh` 跳过 `adb server` 启动且 Core 不执行 ADB 发现。
+  - 一次性配对链接（有效期 `120s`、单次消费）可通过受私有管理口保护的 Web 二维码接口（`/pairing*`、支持刷新与取消）或本地 CLI（`python -m droidbox.agent_cli`）签发，MCP 令牌仅通过 CLI 签发；数据库仅存 SHA-256 摘要，并记录 `agent_history`（最近在线时间与上次会话能力）。
   - 每个在线 Agent 会话（单设备单会话，全局最多 `32` 个并发会话）对应一个 `AgentSession`/`AgentDriver`，复用既有 UI 树/快照引擎；对 `tap`/`swipe`/`input` 强绑定 `expected={package,width,height,rotation}` 并在 Android 端与 Core 端双重拦截受保护页面，无自动回退至 ADB。详细接入与能力对比见 [Android Agent 模式](agent-mode.md)。
 
 ### Web（`web/`，可选）
 
-- **严格路由与同源校验（`server.mjs`、`core.mjs`、`devices.mjs`）**：静态托管前端页面，仅放行白名单 `/api/*` 管理/文件路由，校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-DroidBox: 1` 请求头；不转发 `/takeover`、`/renew`、`/release` 等内部租约接口。按设备驱动类型展示 Agent 能力与配对/撤销 CLI 指引，仅对 ADB 设备开放投屏、接管、文件与重连控制。
+- **严格路由与同源校验（`server.mjs`、`core.mjs`、`devices.mjs`）**：静态托管前端页面，仅放行白名单 `/api/*` 管理/配对/文件路由，校验 `Host`、`Origin`、`Sec-Fetch-Site` 与 `X-DroidBox: 1` 请求头；不转发 `/takeover`、`/renew`、`/release` 等内部租约接口。Agent 模式下通过操作员认证与私有管理口提供一次性二维码配对、状态/历史能力展示与网页解除配对；仅对 ADB 设备开放投屏、接管、文件与重连控制。
 - **独立投屏与租约接管（`session.mjs`、`screen.mjs`）**：
   - WebSocket `/stream/{id}/view` 以 `control=false` 直连共享 ADB 推送 `scrcpy-server` v3.3.3（H.264、最高 1280px、30fps、4Mbps、无音频、无剪贴板同步），不申请租约且丢弃任何输入消息。
   - WebSocket `/stream/{id}/control` 先向 Core 申请接管租约（清空并阻塞等待中的 MCP/文件任务），在 10 秒心跳与每次注入触控/按键前校验并续期；关闭弹窗或连接断开时主动释放，若释放请求失败则最晚在 30 秒 TTL 到期后自动失效。

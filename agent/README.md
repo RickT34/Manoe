@@ -2,6 +2,21 @@
 
 A separate, opt-in Android client for the HTTPS listener described in [Agent v1](../backend/AGENT_PROTOCOL.md). It uses a user-enabled accessibility service. The IME remains a separate offline APK. No Android shell, automatic service activation, boot receiver, Web port or inbound listener is required.
 
+## Quickstart
+
+From the repository root (no extra mandatory `.env` setup; pass `--ip <LAN IPv4>` if the host has multiple private interfaces):
+
+```sh
+./droidbox up
+./droidbox login
+```
+
+1. Open `http://127.0.0.1:8080`, log in as `operator`, and click **添加设备** to show a single-use QR code (expires in 120s; refreshable; cancelled on close).
+2. On the phone, install and open **DroidBox Agent**, tap **扫码配对** (offline camera scan; falls back to **粘贴配对链接** if camera is unavailable/denied, and also handles `droidbox://pair?url=…&pin=…&code=…` VIEW links), verify the server origin and full SHA-256 fingerprint, then tap **确认配对**.
+3. Pairing leaves the device offline. Manually enable Accessibility Service and session notifications, then tap **开始远程会话** (persistent **立即停止** notification; revoke anytime from Web or the app).
+
+For manual Compose/native/CLI setup and ADB coexistence, see [docs/agent-mode.md](../docs/agent-mode.md).
+
 ## Build
 
 Camera2 supplies luminance frames to ZXing Core 3.5.4 on the device. The build verifies the Maven Central jar against `agent/zxing.lock` and includes its [Apache 2.0 license](assets/zxing-license.txt) in the APK. Scanning requires no Google service or network access. The JVM suite decodes synthetic pairing QR codes at four rotations, with inverted luminance and camera row padding.

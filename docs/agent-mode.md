@@ -9,6 +9,28 @@ DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.ag
 > - Agent 会将当前屏幕/界面内容发送到已配对 Core（Core 可能缓存或记录）；开启会话前请关闭隐私应用。
 > - 在 Android 15 Redroid 实测中，经测试专用隧道验证了应用端 TLS 配对、会话、点按、停止与撤销流程，直接容器到宿主机桥接未通；实际局域网部署直接通过受信任局域网 HTTPS 通信，无需隧道。当前构建使用测试签名，切勿用于生产分发。
 
+## 快速开始（最短路径：一键启动 + 网页扫码）
+
+源码目录下**无需额外必填配置**（需 Docker Compose `>= 2.24.4`）：
+
+```bash
+# 1. 启动 Agent TLS Core + 操作员认证 Web（多网卡时指定 --ip <私有局域网IPv4>）
+./droidbox up
+
+# 2. 在本机交互终端查看当前 Web 密码（用户名 operator）
+./droidbox login
+```
+
+1. **网页出码**：打开 `http://127.0.0.1:8080` 登录，点击 **添加设备** 展示一次性二维码（**120 秒过期**，可点击 **刷新二维码** 或 **复制链接**，关闭弹窗/离开页面自动作废；若同时启用 ADB 会另显示 **添加 ADB** 按钮）。
+2. **手机配对**：打开已安装的 **DroidBox Agent**（构建见下方第 1 节），任选以下入口之一：
+   - **扫码配对**：使用设备本地相机离线解码（ZXing Core 3.5.4，无需网络/Google 服务）；无相机或拒绝权限时自动回退到手动输入；
+   - **粘贴配对链接**：直接读取剪贴板中的 `droidbox://pair?...` 或手动粘贴；
+   - **深链拉起**：在受信任环境中点击 `droidbox://pair?url=...&pin=...&code=...` 链接。
+3. **核对确认**：无论哪种入口都会弹出确认框，核对服务器地址与完整叶证书 SHA-256 指纹后点击 **确认配对**。配对后设备仍为**离线未共享**状态，网页自动提示配对成功。
+4. **授权、开始与撤销**：在手机手动开启无障碍服务与会话通知 -> 点击 **开始远程会话**（确认共享弹窗；通知栏常驻 **立即停止**，随时可停且不会静默重连）。需要撤销时，可在网页设备行点击 **解除配对**（立即结束会话并失效凭据），或在手机端点击 **解除配对**。
+
+> `./droidbox` 仅支持私有局域网 IPv4（自动发现单网卡或通过 `--ip` 指定），无 `compose.override.yaml` 且未配置 `ADB_ADDRESSES` / `DROIDBOX_NO_ADB` 时自动启用 `DROIDBOX_NO_ADB=1` 与 `DROIDBOX_MCP_GATEWAY=auto`，并在校验端口与私有 Unix 套接字配置后才启动。支持 `up`、`restart`、`stop`、`login` 与 `--dry-run`。
+
 ## 1. 构建与安装 Agent APK
 
 在 Linux 主机仓库根目录运行（需 JDK 21、Bash、`curl`、`unzip`、`sha256sum`、`python3`；ARM64 另需原生 `aapt2` 位于 `/usr/lib/android-sdk/build-tools/debian/aapt2` 或通过 `AAPT2` 指定）：
@@ -17,7 +39,7 @@ DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.ag
 bash agent/build.sh
 ```
 
-- 构建脚本使用 `ime/toolchain.lock` 校验工具链并运行 JVM 单测，产物为 `agent/build/droidbox-agent-test.apk`（CI 的 `android-agent` 任务也会上传同名产物 `droidbox-agent-test`）。
+- 构建脚本校验 `ime/toolchain.lock` 与 `agent/zxing.lock`（内置 Apache-2.0 许可的 ZXing Core 3.5.4 离线二维码解码）并运行 JVM 单测，产物为 `agent/build/droidbox-agent-test.apk`（`0.2.0`，`versionCode=2`，CI 的 `android-agent` 任务也会上传产物 `droidbox-agent-test`）。
 - 本地测试密钥生成在 `${XDG_CACHE_HOME:-$HOME/.cache}/droidbox-ime/agent-test.p12`（公开测试口令），CI 使用临时密钥签名。不同签名密钥无法覆盖升级，换包前请先卸载手机上旧版 `io.droidbox.agent`。
 - 将 APK 手动安装到目标 Android 手机（DroidBox 不会自动安装或自动授权）。
 
@@ -93,7 +115,9 @@ uv run --directory backend --locked python app.py
 - **默认自签证书**：首次启动或执行 `pair` 时，Core 在数据目录生成 365 天有效期的 EC P-256 证书 `./data/core/agent.crt` 与私钥 `./data/core/agent.key`（权限 `0600`），SAN 同时包含 `DROIDBOX_AGENT_ORIGIN` 的主机名/IP、`127.0.0.1` 与 `localhost`。
 - **自定义证书**：将匹配的 PEM 证书与私钥放入 Core 数据目录（容器内路径 `/data/...`），并在 `.env` 中同时设置 `DROIDBOX_TLS_CERT` 与 `DROIDBOX_TLS_KEY`。更换证书会改变叶证书指纹，已配对手机需重新配对。
 
-### 生成一次性配对链接并配对
+### 手动 CLI 生成配对链接（无 Web 时）
+
+若未启用 Web 控制台，可直接在主机生成一次性 120 秒配对链接：
 
 ```bash
 # Docker 模式（原生模式在 backend/ 下用相同 DROIDBOX_DATA 与 DROIDBOX_AGENT_ORIGIN 运行）
@@ -101,8 +125,7 @@ docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbo
 ```
 
 1. 命令输出一条 **2 分钟内有效、单次使用**的 `droidbox://pair?url=...&pin=...&code=...` 链接。**切勿转发、截图或写入日志**。
-2. 在手机打开 **DroidBox Agent**，填写**设备名称**并粘贴链接到**配对链接**，点击**核对服务器和证书**。
-3. 通过可信渠道逐字核对 `https://...` 地址与完整 64 位叶证书 DER SHA-256 指纹后，点击**确认配对**。配对后设备仍处于**已配对 · 未共享**（离线）状态。
+2. 在手机 **DroidBox Agent** 中点击 **粘贴配对链接**（或通过受信任应用打开深链），通过可信渠道逐字核对 `https://...` 地址与完整 64 位叶证书 DER SHA-256 指纹，确认设备名称后点击 **确认配对**。配对后设备仍处于**已配对 · 未共享**（离线）状态。
 
 ### 签发 MCP Bearer 令牌并接入本地 MCP
 
@@ -123,8 +146,9 @@ docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbo
 2. **显式开始**：点击**开始远程会话** -> 核对共享范围弹窗 -> 点击**开始并返回上一屏**。状态栏会显示常驻通知并附带**立即停止**按钮。
 3. **随时停止**：点击通知栏或应用内的**立即停止**可立即中断会话（离线同样生效）；锁屏、关闭无障碍或通知、断网或进程重启也会终止会话，**不会静默重连**，下次需再次手动开始。
 4. **撤销配对**：
-   - 手机端：停止会话后点击**解除配对**（删除本机凭据并通知 Core）。
-   - 主机端（手机离线或远程撤销失败时）：
+   - 网页端：在设备行点击 **解除配对** 并确认（立即停止在线会话并删除凭据）。
+   - 手机端：停止会话后点击 **解除配对**（删除本机凭据并通知 Core）。
+   - 主机 CLI（无 Web 或手机离线时）：
      ```bash
      docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli revoke "$AGENT_DEVICE_ID"
      ```
