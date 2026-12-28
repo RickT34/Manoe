@@ -8,27 +8,35 @@ import { streamSession } from "./session.mjs";
 import { openScreen } from "./screen.mjs";
 import { serverBytes } from "./artifact.mjs";
 
-function trusted(req, websocket = false) {
+export function webOrigin(env = process.env) {
+  if (!env.CORE_API_SOCKET) return env.WEB_ORIGIN;
+  const url = env.DROIDBOX_PUBLIC_URL || env.DROIDBOX_AGENT_ORIGIN ||
+    "http://" + (env.DROIDBOX_AGENT_BIND || "127.0.0.1") + ":" + (env.DROIDBOX_PORT || "8080");
+  return new URL(url).origin;
+}
+
+function trusted(req, configured, websocket = false) {
   const { host, origin, "sec-fetch-site": site } = req.headers;
-  const expected = process.env.WEB_ORIGIN || "http://" + host;
-  if (process.env.WEB_ORIGIN) {
+  const expected = configured || "http://" + host;
+  if (configured) {
     if (new URL(expected).host !== host) return false;
   } else if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d{1,5})?$/.test(host)) return false;
   if (site && site !== "same-origin") return false;
   if (origin !== undefined && origin !== expected) return false;
   if (websocket) return origin === expected;
-  // Same-origin GET requests normally omit Origin.
+  // Insecure LAN contexts omit Fetch Metadata. Cross-origin custom headers
+  // would require a CORS preflight, which the dashboard never grants.
   return req.headers["x-droidbox"] === "1" &&
-    (origin === expected || (req.method === "GET" && site === "same-origin"));
+    (origin === expected || req.method === "GET");
 }
 
 const assets = new Map([
-  ["/", ["index.html", "text/html;charset=utf-8"]],
-  ["/app.js", ["app.js", "text/javascript"]],
-  ["/app.css", ["app.css", "text/css"]],
+  ["/ui/", ["index.html", "text/html;charset=utf-8"]],
+  ["/ui/app.js", ["app.js", "text/javascript"]],
+  ["/ui/app.css", ["app.css", "text/css"]],
 ]);
 
-export function dashboard(core, open, password) {
+export function dashboard(core, open, password, configured = webOrigin()) {
   const expected = password && Buffer.from("Basic " + Buffer.from("operator:" + password).toString("base64"));
   function authorized(req) {
     if (!expected) return true;
@@ -41,15 +49,20 @@ export function dashboard(core, open, password) {
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     res.setHeader("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
     try {
+      const [path] = req.url.split("?");
+      if (path === "/ui" && ["GET", "HEAD"].includes(req.method)) {
+        return res.writeHead(308, { Location: "/ui/" + req.url.slice(3) }).end();
+      }
+      if (!path.startsWith("/ui/")) return res.writeHead(404).end();
       if (!authorized(req)) {
         return res.writeHead(401, { "WWW-Authenticate": 'Basic realm="DroidBox Web"' }).end();
       }
-      const asset = assets.get(req.url);
+      const asset = assets.get(path);
       if (asset && req.method === "GET") {
         const data = await readFile(new URL("./dist/" + asset[0], import.meta.url));
         return res.writeHead(200, { "Content-Type": asset[1] }).end(data);
       }
-      if (!trusted(req)) return res.writeHead(403).end();
+      if (!trusted(req, configured)) return res.writeHead(403).end();
       await proxy(req, res, core, Boolean(expected));
     } catch {
       res.writeHead(502).end();
@@ -57,8 +70,8 @@ export function dashboard(core, open, password) {
   });
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512 });
   server.on("upgrade", (req, socket, head) => {
-    const match = /^\/stream\/([a-f0-9]{32})\/(view|control)$/.exec(req.url);
-    if (!match || !authorized(req) || !trusted(req, true)) return socket.destroy();
+    const match = /^\/ui\/stream\/([a-f0-9]{32})\/(view|control)$/.exec(req.url);
+    if (!match || !authorized(req) || !trusted(req, configured, true)) return socket.destroy();
     sockets.handleUpgrade(req, socket, head, ws => {
       streamSession(ws, match[1], match[2] === "control", core, open);
     });
@@ -74,7 +87,7 @@ export async function start() {
     console.warn("scrcpy-server 3.3.3 missing or invalid. Run npm run build before streaming.");
   }
   let password;
-  if (process.env.CORE_API_SOCKET) {
+  if (process.env.CORE_API_SOCKET || process.env.DROIDBOX_WEB_AUTH === "1") {
     password = randomBytes(24).toString("base64url");
     await writeFile("/tmp/droidbox-web-password", password + "\n", { mode: 0o600 });
   }

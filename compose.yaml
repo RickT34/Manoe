@@ -4,6 +4,9 @@ services:
     init: true
     restart: unless-stopped
     environment:
+      DROIDBOX_PORT: "${DROIDBOX_PORT:-${MCP_PORT:-${WEB_PORT:-8080}}}"
+      DROIDBOX_AGENT_LISTEN: 0.0.0.0
+      DROIDBOX_WEB_PROXY: "1"
       DROIDBOX_NO_ADB: "${DROIDBOX_NO_ADB:-0}"
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
       DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
@@ -14,19 +17,17 @@ services:
       - ./data/apks:/opt/droidbox/apks:ro
       - ./data/adb:/root/.android
     ports:
-      - "127.0.0.1:${MCP_PORT:-8000}:8000"
-    expose:
-      - "9000"
-      - "5037"
+      - "127.0.0.1:${DROIDBOX_PORT:-${MCP_PORT:-${WEB_PORT:-8080}}}:8000"
 
   web:
     image: ${IMAGE_NAMESPACE:-droidbox}/web:${VERSION:-0.1.0}
     profiles: [web]
+    network_mode: service:core
     restart: unless-stopped
     depends_on: [core]
     environment:
-      CORE_API_URL: http://core:9000
-      ADB_SERVER_SOCKET: tcp:core:5037
+      HOST: 127.0.0.1
+      DROIDBOX_WEB_AUTH: "1"
+      CORE_API_URL: http://127.0.0.1:9000
+      ADB_SERVER_SOCKET: tcp:127.0.0.1:5037
       WEB_ORIGIN: "${WEB_ORIGIN:-}"
-    ports:
-      - "127.0.0.1:${WEB_PORT:-8080}:8080"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Launch the local checkout with Agent TLS and operator-authenticated Web."""
+"""Launch the local checkout with one Agent, MCP and Web address."""
 import argparse
 import ipaddress
 import json
@@ -8,10 +8,12 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from urllib.parse import urlsplit
 
 
 ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "backend"))
+from droidbox.public import origin, port
+
 COMPOSE = ["docker", "compose"]
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
@@ -63,24 +65,26 @@ def config(command, env, source=None):
 
 def settings():
     # Let Compose handle .env interpolation and shell precedence without sourcing it.
-    keys = ("DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_MCP_GATEWAY",
-            "MCP_PORT", "WEB_PORT", "DROIDBOX_NO_ADB", "ADB_ADDRESSES")
+    keys = ("DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_PUBLIC_URL", "WEB_ORIGIN",
+            "DROIDBOX_TLS_CERT", "DROIDBOX_TLS_KEY", "DROIDBOX_PORT", "MCP_PORT", "WEB_PORT",
+            "DROIDBOX_NO_ADB", "ADB_ADDRESSES")
     variables = {key: "$" + "{" + key + ":-}" for key in keys}
     source = json.dumps({"services": {"probe": {"image": "scratch", "environment": variables}}})
     return config(COMPOSE + ["-f", "-"], os.environ, source)["probe"]["environment"]
 
 
 def options(values, ip, override):
-    bind = ip or values.get("DROIDBOX_AGENT_BIND") or choose_ip()
-    if not lan_ip(bind):
+    proxy = values.get("DROIDBOX_PUBLIC_URL")
+    bind = ip or values.get("DROIDBOX_AGENT_BIND") or ("127.0.0.1" if proxy else choose_ip())
+    if not lan_ip(bind) and not (proxy and bind == "127.0.0.1"):
         raise SystemExit("请通过 --ip 指定私有局域网 IPv4 地址。")
-    origin = values.get("DROIDBOX_AGENT_ORIGIN") or f"https://{bind}:{values.get('MCP_PORT') or 8000}"
-    parsed = urlsplit(origin)
-    if (parsed.scheme != "https" or not parsed.hostname or parsed.hostname == "0.0.0.0"
-            or parsed.username is not None or parsed.path or parsed.query or parsed.fragment):
-        raise SystemExit("DROIDBOX_AGENT_ORIGIN 必须是 HTTPS 服务地址。")
-    result = dict(DROIDBOX_AGENT_BIND=bind, DROIDBOX_AGENT_ORIGIN=origin,
-                  DROIDBOX_MCP_GATEWAY=values.get("DROIDBOX_MCP_GATEWAY") or "auto")
+    try:
+        result = dict(DROIDBOX_AGENT_BIND=bind, DROIDBOX_PORT=port(values), DROIDBOX_AGENT_MODE="1",
+                      DROIDBOX_AGENT_ORIGIN=values.get("DROIDBOX_AGENT_ORIGIN") or "",
+                      DROIDBOX_PUBLIC_URL=proxy or "")
+        origin({**values, **result})
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     if not override and not values.get("ADB_ADDRESSES") and not values.get("DROIDBOX_NO_ADB"):
         result["DROIDBOX_NO_ADB"] = "1"
     return result
@@ -93,8 +97,7 @@ def launch(cmd, env, restart):
                                   "--entrypoint", "python", "core", "-m",
                                   "droidbox.agent_cli", "check-tls"], env=env)
     if probe.returncode == 78:
-        raise SystemExit("TLS 证书校验失败，未启动服务。请核对地址、证书 SAN 和私钥。"
-                         "更换 IP 后的恢复步骤见 docs/agent-mode.md。")
+        raise SystemExit("Agent 配置校验失败。请检查旧版 TLS 证书 SAN 和已配对设备，或移除冲突的配置。")
     probe.check_returncode()
     flags = ["--force-recreate"] if restart else []
     subprocess.run(cmd + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "60", *flags],
@@ -131,18 +134,22 @@ def main():
     web, core = services["web"], services["core"]
     sock = core["environment"].get("CORE_API_SOCKET")
     if (not sock or sock != web["environment"].get("CORE_API_SOCKET")
-            or not core["environment"].get("DROIDBOX_AGENT_ORIGIN")
-            or any(s.get("network_mode") == "host" for s in (core, web))
-            or len(web.get("ports", [])) != 1 or web["ports"][0].get("host_ip") != "127.0.0.1"
-            or web["ports"][0]["target"] != 8080
-            or any(p.get("host_ip") not in ("127.0.0.1", env["DROIDBOX_AGENT_BIND"])
-                   or p["target"] != 8000 for p in core.get("ports", []))):
+            or core["environment"].get("DROIDBOX_AGENT_MODE") != "1"
+            or core.get("network_mode") == "host" or web.get("network_mode") != "service:core"
+            or web.get("ports") or web["environment"].get("HOST") != "127.0.0.1"
+            or len(core.get("ports", [])) != 1
+            or any(p.get("host_ip") != env["DROIDBOX_AGENT_BIND"] or p["target"] != 8000
+                   or str(p["published"]) != env["DROIDBOX_PORT"] for p in core["ports"])):
         raise SystemExit("端口或认证配置不安全，已停止。")
+    public = origin(core["environment"])
+    if public.startswith("http://"):
+        print("仅限可信局域网，HTTP 会明文传输凭据和画面。")
     if args.dry_run:
-        print("Dry run", args.action, env["DROIDBOX_AGENT_ORIGIN"])
+        print("Dry run", args.action, public)
     else:
         launch(cmd, env, args.action == "restart")
-    print(f"Web http://127.0.0.1:{web['ports'][0]['published']}")
+    print(f"Web {public}/ui/")
+    print(f"MCP {public}/mcp")
     print("在本机终端运行 ./droidbox login 查看当前登录信息。")
 
 

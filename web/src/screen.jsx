@@ -25,8 +25,9 @@ export function Screen({ id, mode, close }) {
     setError("");
     setReady(false);
     pointer.current = undefined;
-    if (!WebCodecsVideoDecoder.isSupported) {
-      setError("需要支持 WebCodecs 的浏览器，请使用本机地址或 HTTPS");
+    if (!window.isSecureContext || !WebCodecsVideoDecoder.isSupported) {
+      setError(window.isSecureContext ? "当前浏览器不支持 WebCodecs 视频解码" :
+        "局域网 HTTP 页面无法使用 WebCodecs 投屏，请通过 HTTPS 或本机回环地址访问。");
       return;
     }
     let decoder, ws, done = false;
@@ -59,7 +60,7 @@ export function Screen({ id, mode, close }) {
       decoder = new WebCodecsVideoDecoder({ codec: ScrcpyVideoCodecId.H264, renderer });
       const writer = decoder.writable.getWriter();
       writer.closed.catch(fail);
-      ws = new WebSocket("/stream/" + id + "/" + mode);
+      ws = new WebSocket("/ui/stream/" + id + "/" + mode);
       connection.current = ws;
       ws.binaryType = "arraybuffer";
       ws.onmessage = event => {

@@ -6,7 +6,7 @@ fi
 trap 'exit 0' TERM INT
 trap 'kill $(jobs -pr) 2>/dev/null || true; wait' EXIT
 
-adb -a -P 5037 nodaemon server >/dev/null 2>&1 &
+adb -P 5037 nodaemon server >/dev/null 2>&1 &
 for attempt in {1..50}; do
     if (exec 3<>/dev/tcp/127.0.0.1/5037) 2>/dev/null; then
         break

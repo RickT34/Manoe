@@ -16,6 +16,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
+from .public import origin as configured_origin
+
 
 def digest(value):
     return hashlib.sha256(value.encode()).digest()
@@ -124,9 +126,16 @@ class Credentials:
             CREATE TABLE IF NOT EXISTS agent_tls (slot INTEGER PRIMARY KEY, pin TEXT NOT NULL);
         """)
 
+    def check_migration(self):
+        active = self.db.execute("SELECT pin FROM agent_tls WHERE slot=1").fetchone()
+        if active and active[0] and self.db.execute("SELECT 1 FROM agent_devices LIMIT 1").fetchone():
+            raise TLSIdentityError("Existing pinned devices: keep DROIDBOX_AGENT_ORIGIN or revoke them before migration")
+
     def record_identity(self, origin, cert, key):
-        pin = validate_identity(origin, cert, key)
+        pin = validate_identity(origin, cert, key) if cert else ""
         with self.db:
+            if not pin:
+                self.check_migration()
             self.db.execute("INSERT OR REPLACE INTO agent_tls VALUES(1, ?)", (pin,))
 
     def pair_link(self, origin, cert, key=None):
@@ -138,7 +147,9 @@ class Credentials:
         self.db.execute("DELETE FROM web_pairings WHERE expires<=?", (now - 3600,))
 
     def _issue(self, origin, cert, key, web=False):
-        pin = validate_identity(origin, cert, key or cert.with_suffix(".key"))
+        pin = validate_identity(origin, cert, key or cert.with_suffix(".key")) if cert else ""
+        if not pin and (not origin or configured_origin(os.environ) != origin):
+            raise TLSIdentityError("Pairing origin changed. Restart Core")
         active = self.db.execute("SELECT pin FROM agent_tls WHERE slot=1").fetchone()
         if active and active[0] != pin:
             raise TLSIdentityError("Agent certificate changed on disk. Restart Core before pairing")
@@ -147,7 +158,8 @@ class Credentials:
         self.cleanup(now)
         expires = now + 120
         self.db.execute("INSERT INTO pairing VALUES (?,?)", (digest(code), expires))
-        result = {"link": "droidbox://pair?" + urlencode(dict(url=origin, pin=pin, code=code))}
+        result = {"link": "droidbox://pair?" + urlencode(
+            dict(url=origin, pin=pin, code=code) if pin else dict(url=origin, code=code))}
         if web:
             uid = secrets.token_hex(16)
             self.db.execute("INSERT INTO web_pairings VALUES (?,?,?,NULL)", (uid, digest(code), expires))
@@ -213,17 +225,20 @@ def main():
     parser.add_argument("action", choices=["pair", "mcp-token", "revoke", "check-tls"])
     parser.add_argument("device_id", nargs="?")
     args = parser.parse_args()
-    origin = os.environ.get("DROIDBOX_AGENT_ORIGIN")
+    origin = configured_origin(os.environ)
     if not origin:
         parser.error("Agent mode disabled")
     os.umask(0o077)
     directory = Path(os.environ.get("DROIDBOX_DATA", "/data"))
     if args.action == "check-tls":
-        certificates(directory, origin)
+        if os.getenv("DROIDBOX_AGENT_ORIGIN"):
+            certificates(directory, origin)
+        elif (directory / "devices.sqlite3").is_file():
+            Credentials(sqlite3.connect(directory / "devices.sqlite3")).check_migration()
         return
     store = Credentials(sqlite3.connect(directory / "devices.sqlite3"))
     if args.action == "pair":
-        cert, key = certificates(directory, origin)
+        cert, key = certificates(directory, origin) if os.getenv("DROIDBOX_AGENT_ORIGIN") else (None, None)
         print(store.pair_link(origin, cert, key))
     elif args.action == "mcp-token":
         print(store.rotate())
@@ -234,7 +249,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except TLSIdentityError as exc:
+    except ValueError as exc:
         import sys
         print(str(exc), file=sys.stderr)
         sys.exit(78)

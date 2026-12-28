@@ -48,6 +48,8 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
 
 // Only these method/path pairs may cross the public HTTP boundary.
 export function route(method, url, operator = false) {
+  if (!url.startsWith("/ui/api/")) return;
+  url = url.slice(3);
   if (operator && (
     (url === "/api/pairing/options" && method === "GET") ||
     (url === "/api/pairing" && method === "POST") ||

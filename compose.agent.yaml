@@ -1,20 +1,24 @@
 services:
   core:
     environment:
-      DROIDBOX_AGENT_ORIGIN: "${DROIDBOX_AGENT_ORIGIN:?set the HTTPS origin}"
-      DROIDBOX_AGENT_LISTEN: 0.0.0.0
+      DROIDBOX_AGENT_MODE: "1"
+      DROIDBOX_AGENT_ORIGIN: "${DROIDBOX_AGENT_ORIGIN:-}"
+      DROIDBOX_AGENT_BIND: "${DROIDBOX_AGENT_BIND:-127.0.0.1}"
+      DROIDBOX_PUBLIC_URL: "${DROIDBOX_PUBLIC_URL:-}"
+      WEB_ORIGIN: "${WEB_ORIGIN:-}"
       CORE_API_SOCKET: /run/droidbox/core.sock
-      DROIDBOX_MCP_GATEWAY: "${DROIDBOX_MCP_GATEWAY:-}"
       DROIDBOX_TLS_CERT: "${DROIDBOX_TLS_CERT:-}"
       DROIDBOX_TLS_KEY: "${DROIDBOX_TLS_KEY:-}"
     ports: !override
-      - "${DROIDBOX_AGENT_BIND:?set the server LAN IP}:${MCP_PORT:-8000}:8000"
-      - "127.0.0.1:${MCP_PORT:-8000}:8000"
+      - "${DROIDBOX_AGENT_BIND:-127.0.0.1}:${DROIDBOX_PORT:-${MCP_PORT:-${WEB_PORT:-8080}}}:8000"
     volumes:
       - web-api:/run/droidbox
-    expose: !override ["5037"]
   web:
     environment:
+      DROIDBOX_AGENT_BIND: "${DROIDBOX_AGENT_BIND:-127.0.0.1}"
+      DROIDBOX_PORT: "${DROIDBOX_PORT:-${MCP_PORT:-${WEB_PORT:-8080}}}"
+      DROIDBOX_PUBLIC_URL: "${DROIDBOX_PUBLIC_URL:-}"
+      DROIDBOX_AGENT_ORIGIN: "${DROIDBOX_AGENT_ORIGIN:-}"
       CORE_API_SOCKET: /run/droidbox/core.sock
     volumes:
       - web-api:/run/droidbox:ro

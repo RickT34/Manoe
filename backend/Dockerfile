@@ -18,5 +18,5 @@ ENV PATH="/app/.venv/bin:$PATH"
 COPY backend/app.py backend/start.sh ./
 COPY backend/droidbox/ droidbox/
 COPY --from=keyboard /src/ime/build/droidbox-ime-test.apk ./droidbox-ime.apk
-EXPOSE 8000 9000 5037
+EXPOSE 8000
 CMD ["bash", "start.sh"]

@@ -174,7 +174,7 @@ function formatSize(bytes) {
 }
 
 async function api(path, method = "GET", data) {
-  const response = await fetch("/api" + path, {
+  const response = await fetch("/ui/api" + path, {
     method, mode: "same-origin", redirect: "error", headers: { "X-DroidBox": "1" },
     cache: "no-store", keepalive: method === "DELETE" && path.startsWith("/pairing/"),
     body: method === "PUT" ? data : JSON.stringify(data),

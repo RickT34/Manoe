@@ -119,17 +119,23 @@ def operator_peer(req, allowed):
     return peer is not None and (peer.is_loopback or peer == allowed)
 
 
-def secure(app, hub, allowed=None):
+def secure(app, hub, allowed=None, public=None, pinned=True):
     async def serve(scope, receive, send):
         if scope["type"] != "http":
             return await app(scope, receive, send)
         req = Request(scope, receive)
         path = scope["path"]
         try:
-            if scope["scheme"] != "https":
+            if pinned and scope["scheme"] != "https":
                 raise Error("https_required", 403)
+            if public:
+                hosts = req.headers.getlist("host")
+                if len(hosts) != 1 or hosts[0].lower() != public.split("://", 1)[1].lower():
+                    raise Error("not_found", 404)
+                if "origin" in req.headers and req.headers.getlist("origin") != [public]:
+                    raise Error("forbidden", 403)
             if path == "/mcp":
-                if not operator_peer(req, allowed):
+                if not public and not operator_peer(req, allowed):
                     raise Error("not_found", 404)
                 token = bearer(req)
                 if not hub.db.execute("SELECT 1 FROM mcp_secret WHERE hash=?", (digest(token),)).fetchone():

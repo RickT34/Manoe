@@ -2,23 +2,71 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WebSocket } from "ws";
-import { dashboard } from "../server.mjs";
+import { dashboard, webOrigin } from "../server.mjs";
 import { coreClient, route } from "../core.mjs";
 import { supports } from "../devices.mjs";
 
 const id = "a".repeat(32);
-const device = "/api/devices/" + id;
+const device = "/ui/api/devices/" + id;
+
+test("assets, API and streams remain under the forwarded /ui/ prefix", async t => {
+  const origin = await serve(t, { request: async () => Response.json([]) });
+  const redirect = await fetch(origin + "/ui?a=1%20b&b=2", { redirect: "manual" });
+  assert.equal(redirect.status, 308);
+  assert.equal(redirect.headers.get("location"), "/ui/?a=1%20b&b=2");
+  for (const path of ["/", "/app.js", "/app.css", "/api/devices", "/ui/api/unknown"]) {
+    const res = await fetch(origin + path, { headers: { "X-DroidBox":"1", origin } });
+    assert.equal(res.status, 404);
+  }
+  const source = file => readFile(new URL("../src/" + file, import.meta.url), "utf8");
+  assert.match(await source("index.html"), /href="\/ui\/app.css"[\s\S]*src="\/ui\/app.js"/);
+  assert.match(await source("app.jsx"), /fetch\("\/ui\/api"/);
+  assert.match(await source("screen.jsx"), /new WebSocket\("\/ui\/stream\//);
+  const ws = new WebSocket(origin.replace("http:", "ws:") + "/stream/" + id + "/view", { origin });
+  await once(ws, "error");
+});
+
+test("explicit public origin controls proxy HTTP and WebSocket trust", async t => {
+  const lan = { CORE_API_SOCKET: "/private", DROIDBOX_PORT: "18000", DROIDBOX_AGENT_BIND: "10.1.2.3" };
+  assert.equal(webOrigin(lan), "http://10.1.2.3:18000");
+  const expected = webOrigin({ ...lan, DROIDBOX_PUBLIC_URL: "https://desk.example" });
+  assert.equal(expected, "https://desk.example");
+  const { server } = dashboard({ request: async () => Response.json([]) }, null, "test", expected);
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const port = server.address().port;
+  const headers = { Host: "desk.example", "X-DroidBox":"1",
+    Authorization:"Basic " + Buffer.from("operator:test").toString("base64") };
+  const { request } = await import("node:http");
+  async function get(extra) {
+    const req = request({ host: "127.0.0.1", port, path: "/ui/api/devices", headers: { ...headers, ...extra } });
+    req.end();
+    const [res] = await once(req, "response");
+    res.resume();
+    return res.statusCode;
+  }
+  assert.equal(await get({}), 200);
+  assert.equal(await get({ Origin: expected }), 200);
+  assert.equal(await get({ Origin: "http://desk.example" }), 403);
+  assert.equal(await get({ Host: "evil.example", "X-Forwarded-Host": "desk.example" }), 403);
+  assert.equal(await get({ Authorization: "Bearer test" }), 401);
+  for (const origin of ["http://desk.example", "https://wrong.example"]) {
+    const ws = new WebSocket("ws://127.0.0.1:" + port + "/ui/stream/" + id + "/view", { origin, headers });
+    await once(ws, "error");
+  }
+});
 
 test("only dashboard operations and valid file names match", () => {
   for (const [method, url] of [
-    ["GET", "/api/devices"], ["PATCH", device], ["POST", device + "/reconnect"],
-    ["POST", "/api/tcp"], ["DELETE", "/api/tcp"], ["GET", device + "/files"],
+    ["GET", "/ui/api/devices"], ["PATCH", device], ["POST", device + "/reconnect"],
+    ["POST", "/ui/api/tcp"], ["DELETE", "/ui/api/tcp"], ["GET", device + "/files"],
     ["PUT", device + "/files/test.txt"],
-  ]) assert.equal(route(method, url), url.slice(4));
+  ]) assert.equal(route(method, url), url.slice(7));
   for (const suffix of ["/takeover", "/renew", "/release", "/shell", "/files/%2f",
     "/files/%2e%2e", "/files/%252f", "/files/%", "/files/a?b", "/files/a/b"]) {
     for (const method of ["GET", "PUT", "POST"]) assert.equal(route(method, device + suffix), undefined);
@@ -53,14 +101,14 @@ test("Agent Web authenticates before HTTP or WS and only proxies over the socket
   const origin = await serve(t, coreClient("http://invalid.invalid", socket), "test-only");
   const headers = { origin, "X-DroidBox": "1" };
   for (const authorization of ["", "Basic invalid"]) {
-    const reply = await fetch(origin + "/api/devices", { headers: { ...headers, authorization } });
+    const reply = await fetch(origin + "/ui/api/devices", { headers: { ...headers, authorization } });
     assert.equal(reply.status, 401);
   }
-  const ws = new WebSocket(origin.replace("http:", "ws:") + "/stream/" + id + "/view", { origin });
+  const ws = new WebSocket(origin.replace("http:", "ws:") + "/ui/stream/" + id + "/view", { origin });
   await once(ws, "error");
   assert.equal(hits, 0);
   headers.authorization = "Basic " + Buffer.from("operator:test-only").toString("base64");
-  assert.deepEqual(await (await fetch(origin + "/api/devices", { headers })).json(), rows);
+  assert.deepEqual(await (await fetch(origin + "/ui/api/devices", { headers })).json(), rows);
   assert.equal(hits, 1);
 });
 
@@ -68,10 +116,10 @@ test("API rejects absent proof, foreign origins and unknown routes before Core",
   const origin = await serve(t, {});
   const headers = { "X-DroidBox": "1" };
   for (const extra of [{}, { origin: "null" }, { origin: "https://example.org" }]) {
-    const response = await fetch(origin + "/api/tcp", { method: "POST", headers: { ...headers, ...extra } });
+    const response = await fetch(origin + "/ui/api/tcp", { method: "POST", headers: { ...headers, ...extra } });
     assert.equal(response.status, 403);
   }
-  const reply = await fetch(origin + "/api/adb", { headers: { ...headers, origin } });
+  const reply = await fetch(origin + "/ui/api/adb", { headers: { ...headers, origin } });
   assert.equal(reply.status, 404);
 });
 
@@ -84,7 +132,7 @@ test("pairing requires operator credentials, same origin and private socket", as
   const origin = await serve(t, core, "local-test");
   const auth = "Basic " + Buffer.from("operator:local-test").toString("base64");
   const headers = { "X-DroidBox": "1", origin, authorization: auth };
-  const target = origin + "/api/pairing";
+  const target = origin + "/ui/api/pairing";
   for (const [extra, code] of [
     [{ authorization: "" }, 401], [{ authorization: "Basic wrong" }, 401],
     [{ "X-DroidBox": "" }, 403], [{ origin: "https://example.org" }, 403],
@@ -95,7 +143,7 @@ test("pairing requires operator credentials, same origin and private socket", as
   for (const [password, privateSocket] of [[undefined, true], ["local-test", false]]) {
     const url = await serve(t, { ...core, privateSocket }, password);
     const h = { ...headers, origin: url };
-    assert.equal((await fetch(url + "/api/pairing", { method: "POST", headers: h })).status, 404);
+    assert.equal((await fetch(url + "/ui/api/pairing", { method: "POST", headers: h })).status, 404);
   }
   for (const suffix of ["/bad", "?code=bad", "/devices/" + id, "/" + id + "/revoke"]) {
     assert.equal((await fetch(target + suffix, { method: "POST", headers })).status, 404);
@@ -115,7 +163,7 @@ test("file bytes and Unicode filenames survive both directions", async t => {
   const file = device + "/files/" + encodeURIComponent("通知 (1).txt");
   const origin = await serve(t, { request: async (path, method, body) => {
     if (path === "/devices") return Response.json([{ id, online: true, enabled: true }]);
-    assert.equal(path, file.slice(4));
+    assert.equal(path, file.slice(7));
     if (method === "GET") return new Response(data);
     assert.deepEqual(data, body);
     return Response.json({ size: body.length });
@@ -129,15 +177,15 @@ test("file bytes and Unicode filenames survive both directions", async t => {
 });
 
 test("Agent rows only expose management edits, never ADB routes or pairing tokens", async t => {
-  const agent = "/api/devices/agent_" + id;
-  assert.equal(route("PATCH", agent), agent.slice(4));
+  const agent = "/ui/api/devices/agent_" + id;
+  assert.equal(route("PATCH", agent), agent.slice(7));
   for (const path of [agent + "/files", agent + "/files/a", agent + "/reconnect",
-    agent + "/takeover", agent + "/revoke", agent + "?code=x", "/api/agent/v1/pair"]) {
+    agent + "/takeover", agent + "/revoke", agent + "?code=x", "/ui/api/agent/v1/pair"]) {
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) assert.equal(route(method, path), undefined);
   }
   const origin = await serve(t, {});
   for (const mode of ["view", "control"]) {
-    const ws = new WebSocket(origin.replace("http:", "ws:") + "/stream/agent_" + id + "/" + mode, { origin });
+    const ws = new WebSocket(origin.replace("http:", "ws:") + "/ui/stream/agent_" + id + "/" + mode, { origin });
     await once(ws, "error");
   }
 });
@@ -176,7 +224,7 @@ test("WebSocket checks origin and route, startup failure releases lease", async 
       return { token: "secret", ttl: 30, serial: "server", transport_id: "8" };
     },
   });
-  const url = origin.replace("http:", "ws:") + "/stream/" + id + "/control";
+  const url = origin.replace("http:", "ws:") + "/ui/stream/" + id + "/control";
   for (const [target, source] of [[url, undefined], [url, "http://localhost"], [url + "?serial=foo", origin]]) {
     const ws = new WebSocket(target, { origin: source });
     await once(ws, "error");

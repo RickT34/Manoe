@@ -32,7 +32,9 @@ def test_explicit_options_and_adb_preserved(launcher):
     options = launcher["options"]
     env = {"DROIDBOX_AGENT_BIND": "192.168.1.4", "DROIDBOX_AGENT_ORIGIN": "https://example.org",
            "DROIDBOX_MCP_GATEWAY": "172.19.0.1", "DROIDBOX_NO_ADB": "0"}
-    assert options(env, None, False) == {k: v for k, v in env.items() if k != "DROIDBOX_NO_ADB"}
+    legacy = options(env, None, False)
+    assert legacy["DROIDBOX_AGENT_ORIGIN"] == "https://example.org"
+    assert "DROIDBOX_NO_ADB" not in legacy
     assert "DROIDBOX_NO_ADB" not in options({"ADB_ADDRESSES": "test:5555"}, "10.1.1.1", False)
     assert "DROIDBOX_NO_ADB" not in options({}, "10.1.1.1", True)
     assert options({}, "10.1.1.1", False)["DROIDBOX_NO_ADB"] == "1"
@@ -79,17 +81,18 @@ def test_dry_run_does_not_start_services(launcher, monkeypatch, capsys):
     monkeypatch.setitem(state, "settings", lambda: {"MCP_PORT": "8123"})
     socket = {"CORE_API_SOCKET": "/run/droidbox/core.sock"}
     services = {
-        "core": {"environment": dict(socket, DROIDBOX_AGENT_ORIGIN="https://10.1.2.3:8123"),
-                 "ports": [{"target": 8000, "host_ip": "10.1.2.3"}]},
-        "web": {"environment": socket, "ports": [{"target": 8080, "host_ip": "127.0.0.1", "published": "8181"}]},
+        "core": {"environment": dict(socket, DROIDBOX_AGENT_MODE="1", DROIDBOX_AGENT_BIND="10.1.2.3",
+                                     DROIDBOX_PORT="8123"),
+                 "ports": [{"target": 8000, "host_ip": "10.1.2.3", "published": "8123"}]},
+        "web": {"environment": dict(socket, HOST="127.0.0.1"), "network_mode": "service:core"},
     }
     monkeypatch.setitem(state, "config", lambda *args: services)
     start = Mock()
     monkeypatch.setattr(launcher["subprocess"], "run", start)
     launcher["main"]()
     out = capsys.readouterr().out
-    assert "https://10.1.2.3:8123" in out and "127.0.0.1:8181" in out
-    services["web"]["ports"][0]["host_ip"] = "0.0.0.0"
+    assert "http://10.1.2.3:8123/ui/" in out and "http://10.1.2.3:8123/mcp" in out
+    services["web"]["ports"] = [{"host_ip": "0.0.0.0"}]
     with pytest.raises(SystemExit):
         launcher["main"]()
     start.assert_not_called()
