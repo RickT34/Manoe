@@ -16,6 +16,7 @@ from PIL import Image
 
 from app import production
 from droidbox import agent
+from droidbox import http as management
 from droidbox.agent_driver import AgentDriver
 from droidbox.agent_http import gateway
 from droidbox.execution import Error
@@ -95,11 +96,11 @@ async def test_protocol(env):
     assert core.listing() == []
 
 
-async def fake_phone(client, session, actions):
+async def fake_phone(client, session, actions, info=INFO):
     png = io.BytesIO()
     Image.new("RGB", (160, 180), "white").save(png, "PNG")
     results = {
-        "info": INFO,
+        "info": info,
         "screenshot": {"png": base64.b64encode(png.getvalue()).decode()},
         "tree": {"xml": '<hierarchy><node text="Go" bounds="[10,10][40,40]" clickable="true"/>'
                         '<node password="true" text="secret" bounds="[0,40][10,60]"/></hierarchy>'},
@@ -125,17 +126,23 @@ async def fake_phone(client, session, actions):
         assert (await client.post(ROOT+"result", json=reply)).status_code == 409
 
 
-async def test_real_mcp_without_adb(env):
+@pytest.mark.parametrize("api", [31, 34])
+async def test_real_mcp_without_adb(env, api):
     core, app, client, uid, secret = env
-    session = await start(client)
+    session = await start(client, dict(META, sdk=api))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=management.build(core)),
+                                 base_url="http://localhost") as admin:
+        record, = (await admin.get("/devices")).raise_for_status().json()
+        assert record["sdk"] == api and set(record["capabilities"]) == agent.OPS
     actions = []
     async with asyncio.timeout(10), asyncio.TaskGroup() as group:
-        group.create_task(fake_phone(client, session, actions))
+        group.create_task(fake_phone(client, session, actions, dict(INFO, sdk=api)))
         async with sdk(app, secret) as m:
             assert len((await m.list_tools()).tools) == 11
             assert (await m.call_tool("device_info", {})).isError
             devices = (await m.call_tool("device_list", {})).structuredContent["result"]
             assert devices[0]["id"] == uid and "session_id" not in devices[0]
+            assert record == devices[0]
 
             async def call(tool, **args):
                 reply = await m.call_tool(tool, dict(device_id=uid, **args))
@@ -159,6 +166,33 @@ async def test_real_mcp_without_adb(env):
                 assert (await m.call_tool("app", dict(device_id=uid, action=action, package="test.app"))).isError
         await client.post(ROOT+"stop", json=session)
     assert actions == ["tap", "swipe", "input", "key", "open"]
+
+
+async def test_protected_diagnostics_and_dashboard_launch(env):
+    _, app, phone, uid, secret = env
+    session = await start(phone, dict(META, sdk=31))
+    info = dict(INFO, sdk=31, package="", activity="must-not-escape")
+    actions = []
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(fake_phone(phone, session, actions, info))
+        async with sdk(app, secret) as m:
+            async def call(tool, **args):
+                return await m.call_tool(tool, dict(device_id=uid, **args))
+            reply = await call("device_info")
+            assert not reply.isError
+            data = reply.structuredContent or json.loads(reply.content[0].text)
+            assert data["sdkInt"] == 31 and data["foregroundProtected"]
+            assert data["current_app"] == {"package": "", "activity": ""}
+            assert not data["canOpenFromDashboard"] and "must-not-escape" not in str(data)
+            assert not (await call("app", action="info", package="test.app")).isError
+            assert (await call("app", action="open", package="test.app")).isError
+            info["canOpen"] = True
+            for tool, args in (("input_text", dict(text="test")), ("key", dict(key="back")),
+                               ("screenshot", {}), ("click", dict(x=10, y=12))):
+                assert (await call(tool, **args)).isError
+            assert not (await call("app", action="open", package="test.app")).isError
+            assert actions == ["open"]
+        await phone.post(ROOT+"stop", json=session)
 
 
 async def test_revoke_pending_and_queued(env):

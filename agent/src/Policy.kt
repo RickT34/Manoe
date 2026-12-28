@@ -8,7 +8,12 @@ import java.security.MessageDigest
 internal val secretPattern = Regex("[A-Za-z0-9_-]{43}")
 internal val idPattern = Regex("[a-f0-9]{32}")
 
-internal class TargetScreen(val pkg: String, val width: Int, val height: Int, val rotation: Int) {
+internal fun sessionCapabilities(sdk: Int): List<String> {
+    require(sdk >= 30)
+    return listOf("info", "tree", "screenshot", "apps", "tap", "swipe", "input", "key", "open")
+}
+
+internal data class TargetScreen(val pkg: String, val width: Int, val height: Int, val rotation: Int) {
     init {
         require(packagePattern.matches(pkg) && width in 1..16384 && height in 1..16384 && rotation in 0..3)
     }
@@ -18,6 +23,50 @@ internal class TargetScreen(val pkg: String, val width: Int, val height: Int, va
 
     fun contains(x: Int, y: Int) = x in 0 until width && y in 0 until height
     fun fits(w: Int, h: Int) = w == width && h == height && w.toLong() * h <= 16_777_216
+}
+
+// Only redundant foreground metadata reads can share a check. Never authorize content
+// or an action from an earlier capture, even if the app has kept the same window.
+internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
+                              val bounds: String, val ime: String?)
+
+internal class ForegroundCheck(val window: WindowKey, val time: Long) {
+    fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..1500L
+    fun reusable(op: String, current: WindowKey, now: Long) =
+        op == "info" && fresh(current, now) && now - time <= 600L
+}
+
+internal fun acceptsWindow(pkg: String, op: String, dashboardFocused: Boolean) =
+    if (pkg == "io.droidbox.agent") dashboardFocused && (op == "open" || op == "info")
+    else !protectedPackage(pkg)
+
+internal fun captureWait(last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
+    val wait = maxOf(0L, last + (if (retry) 600 else 400) - now)
+    return wait.takeIf { now + it + 50 < deadline }
+}
+
+// Some pre-34 devices return a successful capture with a black app layer. Sample only
+// the inset app interior, never use system bars, the IME or a single bright dot as proof.
+internal inline fun visibleInterior(left: Int, top: Int, right: Int, bottom: Int,
+                                    pixel: (Int, Int) -> Int?): Boolean {
+    val w = right - left
+    val h = bottom - top
+    if (w < 48 || h < 48) return false
+    var variedRows = 0
+    for (row in 0 until 48) {
+        val y = top + h * (row + 6) / 60
+        var low = 255
+        var high = 0
+        for (col in 0 until 48) {
+            val p = pixel(left + w * (col + 6) / 60, y) ?: continue
+            if (p ushr 24 < 240) continue
+            val luminance = ((p shr 16 and 255) + 2 * (p shr 8 and 255) + (p and 255)) / 4
+            low = minOf(low, luminance)
+            high = maxOf(high, luminance)
+        }
+        if (high - low >= 20 && ++variedRows >= 3) return true
+    }
+    return false
 }
 
 internal fun expected(fields: Map<String, Any>): TargetScreen {
@@ -149,14 +198,14 @@ internal fun replacement(old: String, start: Int, end: Int, text: String, clear:
 
 internal fun protectedPackage(pkg: String): Boolean {
     val p = pkg.lowercase()
-    return p == "android" || p == "io.droidbox.agent" ||
+    return p == "android" || p == "io.droidbox.agent" || "settings" in p.split('.') ||
         listOf("permissioncontroller", "packageinstaller", "systemui", "keyguard", "credential",
             "authenticator", "password", "securitycenter", "biometric", "keychain", "wallet",
-            "settings", "com.google.android.gms", "com.android.vending").any { it in p }
+            "com.google.android.gms", "com.android.vending").any { it in p }
 }
 
 internal fun sensitive(label: String): Boolean = listOf(
     "password", "passcode", "passkey", "credential", "permission", "grantpermissions",
     "biometric", "keyguard", "confirmdevice", "twofactor", "verification code", "one-time code",
-    "otp", "login", "signin", "sign in", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
+    "otp", "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
 ).any { label.contains(it, ignoreCase = true) }

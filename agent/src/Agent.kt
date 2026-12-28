@@ -11,9 +11,7 @@ import java.util.concurrent.Executors
 
 internal const val CHANNEL = "remote_session"
 private const val NOTICE = 42
-internal val capabilities = if (Build.VERSION.SDK_INT >= 34)
-    listOf("info", "tree", "screenshot", "apps", "tap", "swipe", "input", "key", "open")
-else listOf("info", "screenshot", "apps")
+internal val capabilities = sessionCapabilities(Build.VERSION.SDK_INT)
 
 class Stop : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -34,6 +32,7 @@ class Agent : Application() {
     internal var credential: Credential? = null
         private set
     @Volatile internal var bridge: Bridge? = null
+    @Volatile internal var dashboardFocused = false
     @Volatile private var current: Session? = null
     internal val running get() = current != null
     internal var stopping = false
@@ -133,7 +132,7 @@ class Agent : Application() {
         val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
         nm.notify(NOTICE, Notification.Builder(this, CHANNEL)
             .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
-            .setContentTitle(if (pending) "正在停止 · 等待当前手势结束" else if (Build.VERSION.SDK_INT >= 34) "DroidBox 正在共享屏幕和控制权" else "DroidBox 正在共享屏幕")
+            .setContentTitle(if (pending) "正在停止 · 等待当前手势结束" else "DroidBox 正在共享屏幕和控制权")
             .setContentText(origin).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open).setDeleteIntent(halt).setOngoing(true)
             .addAction(Notification.Action.Builder(null, "立即停止", halt).build()).build())
@@ -149,6 +148,7 @@ class Agent : Application() {
             changed?.invoke()
             return
         }
+        service.newSession()
         val s = Session(service, cred)
         current = s
         message = "正在连接…"

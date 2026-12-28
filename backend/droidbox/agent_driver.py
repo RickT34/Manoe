@@ -53,14 +53,18 @@ class AgentDriver:
         if (not all(type(n) is int and 0 < n <= 16384 for n in (w, h, data["sdk"]))
                 or type(data["rotation"]) is not int or data["rotation"] not in range(4)
                 or type(data["screenOn"]) is not bool
+                or type(data.get("canOpen", False)) is not bool
                 or not all(isinstance(data[k], str) and len(data[k]) <= 512
                            for k in ("package", "model", "activity"))):
             raise Error("bad_agent_info", 422)
         if self.expected is not None and any(data[k] != v for k, v in self.expected.items()):
             raise Error("display_changed", 409)
+        package = data["package"] if data["screenOn"] else ""
         return dict(width=w, height=h, displayRotation=data["rotation"],
-                    currentPackageName=data["package"], model=data["model"], sdkInt=data["sdk"],
-                    current_app={"package": data["package"], "activity": data["activity"]},
+                    currentPackageName=package, model=data["model"], sdkInt=data["sdk"],
+                    current_app={"package": package, "activity": data["activity"] if package else ""},
+                    foregroundProtected=not package,
+                    canOpenFromDashboard=bool(not package and data["screenOn"] and data.get("canOpen")),
                     screenOn=data["screenOn"])
 
     def app_current(self):
@@ -91,8 +95,9 @@ class AgentDriver:
             raise Error(UNSUPPORTED, 422)
         state = self.info
         foreground = state["current_app"]
-        if (not state["screenOn"] or not foreground["package"] or foreground["package"] in BLOCKED
-                or "permission" in foreground["activity"].lower()):
+        dashboard_open = op == "open" and state["canOpenFromDashboard"]
+        if (not state["screenOn"] or (not foreground["package"] and not dashboard_open)
+                or foreground["package"] in BLOCKED or "permission" in foreground["activity"].lower()):
             raise Error("protected_screen", 403)
         if op in {"tap", "swipe", "input"}:
             if self.expected is None:
@@ -152,6 +157,8 @@ class AgentDriver:
             return self._execute(method, args)
         # The lane serializes requests. Keep one target across validation and every dispatch.
         state = self.info
+        if state["foregroundProtected"]:
+            raise Error("protected_screen", 403)
         self.expected = dict(package=state["currentPackageName"], width=state["width"],
                              height=state["height"], rotation=state["displayRotation"])
         try:

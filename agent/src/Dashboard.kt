@@ -32,9 +32,8 @@ class Dashboard : Activity() {
     private var reviewing: AlertDialog? = null
     private var feedback = ""
     private val update = { render() }
-    private val sharing get() = if (Build.VERSION.SDK_INT >= 34)
-        "屏幕、界面文本、设备信息和可启动应用列表将发送给服务器。对方可以点击、滑动、输入文字、按系统键并打开应用。"
-    else "屏幕、设备信息和可启动应用列表将发送给服务器。此系统版本仅支持查看。"
+    private val sharing = "屏幕、界面文本、设备信息和可启动应用列表将发送给服务器。对方可以点击、滑动、输入文字、按系统键并打开应用。" +
+        if (Build.VERSION.SDK_INT < 34) "此系统无法直接核验窗口保护标记，请勿打开敏感页面。" else ""
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -95,7 +94,13 @@ class Dashboard : Activity() {
         if (scanning) openCamera()
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        agent.dashboardFocused = hasFocus && agent.changed === update
+    }
+
     override fun onPause() {
+        agent.dashboardFocused = false
         agent.changed = null
         scanner?.close()
         scanner = null

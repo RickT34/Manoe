@@ -27,7 +27,9 @@ private fun JSONObject.screen(): TargetScreen {
     return expected(obj.keys().asSequence().associateWith { obj.get(it) })
 }
 
-private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect, val ime: Rect?)
+private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect, val ime: Rect?, generation: Long) {
+    val key = WindowKey(screen, root.windowId, generation, bounds.flattenToString(), ime?.flattenToString())
+}
 private fun Node.rect() = Rect().also(::getBoundsInScreen)
 private fun Node.privateField(): Boolean {
     val type = inputType and (EditorInfo.TYPE_MASK_CLASS or EditorInfo.TYPE_MASK_VARIATION)
@@ -40,7 +42,14 @@ private fun Node.privateField(): Boolean {
 class Bridge : AccessibilityService() {
     private val agent get() = application as Agent
     @Volatile private var foreground: Pair<String, String>? = null
+    @Volatile private var generation = 0L
+    private var verified: ForegroundCheck? = null
     private var lastCapture = 0L
+
+    internal fun newSession() {
+        generation++
+        foreground = null
+    }
 
     override fun onServiceConnected() {
         agent.bridge = this
@@ -48,6 +57,7 @@ class Bridge : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        generation++
         if (!agent.running) {
             foreground = null
         } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
@@ -90,17 +100,19 @@ class Bridge : AccessibilityService() {
             "width" to display.width, "height" to display.height)
     }
 
-    private fun surface(previous: Surface? = null): Surface {
+    private fun surface(previous: Surface? = null, op: String = ""): Surface {
+        val epoch = generation
         requireSafe(agent.unlocked())
         val list = windows
         val window = list.singleOrNull { it.isActive && it.isFocused && it.type == Window.TYPE_APPLICATION }
             ?: throw Rejected("protected_screen")
-        if (Build.VERSION.SDK_INT >= 33) requireSafe(window.displayId == Display.DEFAULT_DISPLAY)
+        requireSafe(window.displayId == Display.DEFAULT_DISPLAY)
         val root = rootInActiveWindow ?: throw Rejected("not_ready")
         val pkg = root.packageName?.toString() ?: throw Rejected("not_ready")
         val screen = geometry(pkg)
         val bounds = Rect().also(window::getBoundsInScreen)
-        requireSafe(window.id == root.windowId && !protectedPackage(pkg) && !window.isInPictureInPictureMode)
+        requireSafe(window.id == root.windowId && acceptsWindow(pkg, op, agent.dashboardFocused) &&
+            !window.isInPictureInPictureMode)
         requireSafe(bounds.intersect(root.rect()))
         requireSafe(!sensitive(window.title?.toString().orEmpty()) &&
             !sensitive(foreground?.takeIf { it.first == pkg }?.second.orEmpty()))
@@ -109,6 +121,7 @@ class Bridge : AccessibilityService() {
             if (other.id == window.id) continue
             val rect = Rect().also(other::getBoundsInScreen)
             if (other.type == Window.TYPE_INPUT_METHOD) {
+                requireSafe(ime == null && !rect.isEmpty)
                 ime = rect
                 continue
             }
@@ -129,10 +142,10 @@ class Bridge : AccessibilityService() {
             }
             requireSafe(!Rect.intersects(rect, bounds) && other.layer < window.layer)
         }
-        requireSafe(!bounds.isEmpty)
-        if (previous != null) requireSafe(previous.root.windowId == window.id &&
-            previous.screen.matches(screen) && previous.bounds == bounds && previous.ime == ime)
-        return Surface(root, screen, bounds, ime)
+        requireSafe(bounds.intersect(0, 0, screen.width, screen.height) && generation == epoch)
+        val result = Surface(root, screen, bounds, ime, epoch)
+        if (previous != null) requireSafe(previous.key == result.key)
+        return result
     }
 
     private fun inspect(s: Surface, xml: Boolean): String {
@@ -187,15 +200,49 @@ class Bridge : AccessibilityService() {
     }
 
     private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean): Bitmap? {
-        // Android rate-limits captures. A per-window probe rejects FLAG_SECURE before access.
-        val delay = lastCapture + 400 - SystemClock.elapsedRealtime()
+        verified = null
+        val display = Build.VERSION.SDK_INT < 34
+        for (attempt in 0..1) {
+            val hardware = try {
+                captureOnce(s, deadline, live, pixels || display, attempt > 0)
+            } catch (e: Rejected) {
+                if (e.code == "not_ready" && attempt == 0) continue
+                throw e
+            }
+            val bmp = try {
+                hardware?.copy(Bitmap.Config.ARGB_8888, pixels)
+            } finally { hardware?.recycle() }
+            var keep = false
+            try {
+                if (display || pixels) requireSafe(bmp != null)
+                if (display) {
+                    val r = s.bounds
+                    requireSafe(visibleInterior(r.left, r.top, r.right, r.bottom) { x, y ->
+                        if (s.ime?.contains(x, y) == true) null else bmp!!.getPixel(x, y)
+                    })
+                }
+                live()
+                surface(s)
+                verified = ForegroundCheck(s.key, lastCapture)
+                keep = pixels
+                return if (pixels) bmp else null
+            } finally { if (!keep) bmp?.recycle() }
+        }
+        throw Rejected("not_ready")
+    }
+
+    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean,
+                            retry: Boolean): Bitmap? {
+        val delay = captureWait(lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
+            ?: throw Rejected("timeout")
         if (delay > 0) Thread.sleep(delay)
         live()
         surface(s)
         val result = CompletableFuture<Bitmap?>()
         val callback = object : TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) {
-                result.completeExceptionally(Rejected("protected_screen"))
+                result.completeExceptionally(Rejected(
+                    if (errorCode == ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT) "not_ready" else "protected_screen"))
             }
             override fun onSuccess(shot: ScreenshotResult) {
                 val buffer = shot.hardwareBuffer
@@ -219,21 +266,21 @@ class Bridge : AccessibilityService() {
         if (Build.VERSION.SDK_INT >= 34) {
             takeScreenshotOfWindow(s.root.windowId, mainExecutor, callback)
         } else {
-            check(pixels)
             takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
         }
         try {
             return result.get(minOf(2000L, deadline-SystemClock.elapsedRealtime()), TimeUnit.MILLISECONDS)
-        } catch (_: java.util.concurrent.ExecutionException) {
-            throw Rejected("protected_screen")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause as? Rejected ?: Rejected("protected_screen"))
+        } catch (_: java.util.concurrent.TimeoutException) {
+            throw Rejected("timeout")
         } finally {
             result.cancel(false)
         }
     }
 
     private fun screenshot(s: Surface, deadline: Long, live: () -> Unit): JSONObject {
-        val hardware = capture(s, deadline, live, true) ?: throw Rejected("not_ready")
-        val bmp = try { hardware.copy(Bitmap.Config.ARGB_8888, true) } finally { hardware.recycle() }
+        val bmp = capture(s, deadline, live, true) ?: throw Rejected("not_ready")
         try {
             live()
             val current = surface(s)
@@ -269,19 +316,37 @@ class Bridge : AccessibilityService() {
         return launchable
     }
 
+    private fun diagnostics(deadline: Long, live: () -> Unit): JSONObject {
+        val display = geometry(packageName)
+        val result = json("model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
+            "width" to display.width, "height" to display.height, "rotation" to display.rotation,
+            "screenOn" to agent.unlocked(), "package" to "", "activity" to "")
+        try {
+            val s = surface(op = "info")
+            if (s.screen.pkg == packageName) {
+                surface(s, "info")
+                return result.put("canOpen", true)
+            }
+            inspect(s, false)
+            if (verified?.reusable("info", s.key, SystemClock.elapsedRealtime()) != true) {
+                capture(s, deadline, live, false)
+                inspect(surface(s), false)
+            }
+            val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
+            surface(s)
+            requireSafe(display.copy(pkg = s.screen.pkg) == s.screen)
+            result.put("package", s.screen.pkg).put("activity", activity)
+        } catch (_: Rejected) {
+            verified = null
+        }
+        return result
+    }
+
     internal fun execute(op: String, args: JSONObject, deadline: Long, live: () -> Unit): JSONObject {
         live()
-        val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
-        val s = surface()
-        val screen = s.screen
-        if (target != null) requireSafe(screen.matches(target))
-        inspect(s, false)
         if (op == "info") {
             args.exact()
-            surface(s)
-            return json("model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
-                "width" to screen.width, "height" to screen.height, "rotation" to screen.rotation, "screenOn" to true)
-                .put("package", screen.pkg).put("activity", foreground?.takeIf { it.first == screen.pkg }?.second ?: "")
+            return diagnostics(deadline, live)
         }
         if (op == "apps") {
             args.exact()
@@ -292,12 +357,35 @@ class Bridge : AccessibilityService() {
             }
             return json("apps" to rows)
         }
+        val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
+        val s = surface(op = op)
+        val screen = s.screen
+        if (target != null) requireSafe(screen.matches(target))
+        if (op == "open") {
+            args.exact("package")
+            val intent = catalog()[args.string("package")] ?: throw Rejected("unsupported")
+            if (screen.pkg != packageName) {
+                inspect(s, false)
+                capture(s, deadline, live, false)
+                inspect(surface(s), false)
+            }
+            val proof = verified
+            verified = null
+            live()
+            val now = surface(s, "open")
+            requireSafe(screen.pkg == packageName || proof?.fresh(now.key, SystemClock.elapsedRealtime()) == true)
+            live()
+            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+            return json("ok" to true)
+        }
+        inspect(s, false)
         if (op == "screenshot") {
             args.exact()
             return screenshot(s, deadline, live)
         }
-        if (Build.VERSION.SDK_INT < 34) throw Rejected("unsupported")
         capture(s, deadline, live, false)
+        val proof = verified ?: throw Rejected("protected_screen")
+        if (op != "tree") verified = null
         fun checked(): Surface {
             live()
             val current = surface(s)
@@ -307,6 +395,7 @@ class Bridge : AccessibilityService() {
         fun dispatch() {
             live()
             val now = surface(s)
+            requireSafe(proof.fresh(now.key, SystemClock.elapsedRealtime()))
             if (op == "input" || op == "tap" || op == "swipe") requireSafe(screen.permits(target, now.screen))
             live()
         }
@@ -378,13 +467,6 @@ class Bridge : AccessibilityService() {
                     node.textSelectionEnd == end && node.windowId == s.root.windowId && node.packageName == screen.pkg)
                 dispatch()
                 if (!node.performAction(Node.ACTION_SET_TEXT, bundle)) throw Rejected("no_focus")
-            }
-            "open" -> {
-                args.exact("package")
-                val intent = catalog()[args.string("package")] ?: throw Rejected("unsupported")
-                checked()
-                dispatch()
-                startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
             }
             "key" -> {
                 args.exact("key")
