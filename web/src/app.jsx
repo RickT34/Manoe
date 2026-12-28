@@ -2,12 +2,26 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   Box, CircleAlert, Download, Eye, File, FolderOpen, Hand, Pencil, Plus, Power,
-  RefreshCw, RotateCw, Smartphone, SmartphoneNfc, Trash2, Upload, X,
+  RefreshCw, RotateCw, Smartphone, SmartphoneNfc, Trash2, Upload, X, Link2, Unlink,
 } from "lucide-react";
 import { Screen } from "./screen.jsx";
+import { isAdb, supports } from "../devices.mjs";
 import "./app.css";
 
 const limit = 8 << 20;
+const capabilities = {
+  info: "设备信息", tree: "界面树", screenshot: "截图", apps: "应用列表", input: "输入",
+  tap: "点按", swipe: "滑动", key: "按键", open: "打开应用",
+};
+
+function AgentGuide({ id, close }) {
+  return <>
+    <p>{id ? "在 Core 主机执行以下命令，撤销后需重新配对。" : "在已启用 Agent 的 Core 主机生成一次性配对链接。"}</p>
+    <code className="command">docker compose exec core python -m droidbox.agent_cli {id ? "revoke " + id : "pair"}</code>
+    {!id && <p>两分钟内在手机的 DroidBox Agent 中粘贴链接，核对地址和证书指纹后确认配对。请勿分享链接或截图。</p>}
+    <footer><button onClick={close}>关闭</button></footer>
+  </>;
+}
 const errors = {
   404: "设备或地址已移除", 409: "设备忙或状态已变化，请刷新重试", 413: "文件超过 8 MiB",
   422: "请检查输入内容", 423: "设备已被接管，请先释放控制权", 429: "设备繁忙，请稍后重试",
@@ -112,33 +126,44 @@ function status(d) {
 }
 
 function Device({ device: d, show, change, pending }) {
+  const agent = d.driver === "agent" && /^agent_[a-f0-9]{32}$/.test(d.id);
+  const adb = isAdb(d);
+  const aliases = adb ? (d.aliases ?? []).join(" · ") : d.model;
+  const caps = Object.keys(capabilities).filter(key => d.capabilities?.includes(key));
   const path = "/devices/" + d.id;
   const ready = d.online && d.enabled;
   const locked = d.takeover || pending;
   const edit = () => show({ title: "重命名", label: "设备名称", value: d.name,
     save: name => change(path, "PATCH", { name }) });
   const state = status(d);
-  const sub = d.online ? (rpcLabels[d.rpc] || "RPC " + d.rpc) : (adbLabels[d.adb] || d.adb);
+  const sub = adb ? (d.online ? (rpcLabels[d.rpc] || "RPC " + d.rpc) : (adbLabels[d.adb] || d.adb)) : null;
   return <article>
     <div className="identity">
       <Smartphone/>
-      <div><strong>{d.name}</strong><small title={d.aliases.join(" · ")}>{d.aliases.join(" · ")}</small></div>
+      <div><strong>{d.name}</strong><small className="connection">
+        <span data-agent={agent}>{agent ? "Agent" : adb ? "ADB" : "未知连接"}</span>{aliases}
+      </small></div>
       <button title="重命名" aria-label="重命名" onClick={edit} disabled={pending}><Pencil/></button>
     </div>
     <div className="status">
       <b data-state={state}>{state}</b>
-      <small>{sub}</small>
+      {sub && <small>{sub}</small>}
     </div>
     <div className="actions">
-      <button disabled={!ready} onClick={() => show({ device: d, mode: "view" })}><Eye/>查看</button>
-      <button disabled={!ready || locked} onClick={() => show({ device: d, mode: "control" })}><Hand/>接管</button>
-      <button disabled={!ready || locked} onClick={() => show({ device: d, mode: "files" })}><FolderOpen/>文件</button>
+      {agent && <small className="caps">{ready ? caps.map(key => capabilities[key]).join(" · ") || "暂无可用能力"
+        : d.enabled ? "等待手机连接" : "已暂停连接"}</small>}
+      {supports(d, "stream") && <button disabled={!ready} onClick={() => show({ device: d, mode: "view" })}><Eye/>查看</button>}
+      {supports(d, "stream") && supports(d, "takeover") &&
+        <button disabled={!ready || locked} onClick={() => show({ device: d, mode: "control" })}><Hand/>接管</button>}
+      {supports(d, "files") && <button disabled={!ready || locked} onClick={() => show({ device: d, mode: "files" })}><FolderOpen/>文件</button>}
     </div>
     <div className="options">
-      <button title="重新连接" aria-label="重新连接" disabled={locked || d.busy} onClick={() => change(path + "/reconnect", "POST")}><RotateCw/></button>
+      {supports(d, "reconnect") && <button title="重新连接" aria-label="重新连接" disabled={locked || d.busy} onClick={() => change(path + "/reconnect", "POST")}><RotateCw/></button>}
       <button title={d.enabled ? "停用" : "启用"} aria-label={d.enabled ? "停用" : "启用"} aria-pressed={d.enabled} disabled={locked}
         onClick={() => change(path, "PATCH", { enabled: !d.enabled })}><Power/></button>
-      {d.removable.map(address => <button key={address} disabled={locked} title={"移除 " + address} aria-label={"移除 " + address}
+      {agent && <button title="撤销配对指引" aria-label="撤销配对指引"
+        onClick={() => show({ title: "撤销配对 · " + d.name, guide: true, id: d.id })}><Unlink/></button>}
+      {adb && d.removable?.map(address => <button key={address} disabled={locked} title={"移除 " + address} aria-label={"移除 " + address}
         onClick={() => show({ title: "移除 TCP 地址", confirm: address,
           save: () => change("/tcp", "DELETE", { address }) })}><Trash2/></button>)}
     </div>
@@ -194,9 +219,10 @@ function App() {
       </small>
     </header>
     <main>
-      <div className="tools">
+      <div className="tools device-tools">
         <h1>设备管理</h1>
         <button onClick={refresh} title="刷新设备" aria-label="刷新设备"><RefreshCw/></button>
+        <button onClick={() => show({ title: "配对 Agent", guide: true })}><Link2/>配对 Agent</button>
         <button onClick={add} className="primary" disabled={pending}><Plus/>添加设备</button>
       </div>
       <nav>{["全部", "在线", "忙碌", "接管中", "离线", "停用"].map(name =>
@@ -211,7 +237,8 @@ function App() {
         </section>)}
     </main>
     {dialog && <Dialog close={close} title={dialog.title || modes[dialog.mode] + " · " + dialog.device.name}>
-      {dialog.mode === "files" ? <Files device={dialog.device}/> : dialog.mode ?
+      {dialog.guide ? <AgentGuide id={dialog.id} close={close}/> :
+        dialog.mode === "files" ? <Files device={dialog.device}/> : dialog.mode ?
         <Screen id={dialog.device.id} mode={dialog.mode} close={close}/> :
         <form onSubmit={event => {
           event.preventDefault();

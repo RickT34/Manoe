@@ -118,7 +118,7 @@ export async function streamSession(ws, id, control, core, open) {
 
   let failure = "offline";
   try {
-    binding = await core.resolve(id);
+    binding = await core.resolve(id, control);
     if (!active()) return;
     if (control) {
       failure = "busy";

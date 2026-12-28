@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { WebSocket } from "ws";
 import { dashboard } from "../server.mjs";
-import { route } from "../core.mjs";
+import { coreClient, route } from "../core.mjs";
+import { supports } from "../devices.mjs";
 
 const id = "a".repeat(32);
 const device = "/api/devices/" + id;
@@ -43,6 +44,7 @@ test("file bytes and Unicode filenames survive both directions", async t => {
   const data = Buffer.from([0, 1, 255]);
   const file = device + "/files/" + encodeURIComponent("通知 (1).txt");
   const origin = await serve(t, { request: async (path, method, body) => {
+    if (path === "/devices") return Response.json([{ id, online: true, enabled: true }]);
     assert.equal(path, file.slice(4));
     if (method === "GET") return new Response(data);
     assert.deepEqual(data, body);
@@ -54,6 +56,45 @@ test("file bytes and Unicode filenames survive both directions", async t => {
   const reply = await fetch(origin + file, { headers });
   assert.equal(reply.headers.get("content-disposition"), "attachment");
   assert.deepEqual(Buffer.from(await reply.arrayBuffer()), data);
+});
+
+test("Agent rows only expose management edits, never ADB routes or pairing tokens", async t => {
+  const agent = "/api/devices/agent_" + id;
+  assert.equal(route("PATCH", agent), agent.slice(4));
+  for (const path of [agent + "/files", agent + "/files/a", agent + "/reconnect",
+    agent + "/takeover", agent + "/revoke", agent + "?code=x", "/api/agent/v1/pair"]) {
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE"]) assert.equal(route(method, path), undefined);
+  }
+  const origin = await serve(t, {});
+  for (const mode of ["view", "control"]) {
+    const ws = new WebSocket(origin.replace("http:", "ws:") + "/stream/agent_" + id + "/" + mode, { origin });
+    await once(ws, "error");
+  }
+});
+
+test("current driver and capabilities gate files, reconnect, stream and takeover", async t => {
+  const row = { id, driver: "agent", online: true, enabled: true, serial: "fake", transport_id: "1" };
+  assert.equal(supports(row, "stream"), false);
+  const calls = [];
+  const origin = await serve(t, { request: async path => {
+    calls.push(path);
+    return Response.json([row]);
+  } });
+  const headers = { "X-DroidBox": "1", origin };
+  for (const [method, suffix] of [["GET", "/files"], ["GET", "/files/a"], ["PUT", "/files/a"], ["POST", "/reconnect"]]) {
+    const reply = await fetch(origin + device + suffix, { method, headers });
+    assert.equal(reply.status, 404);
+  }
+  assert.deepEqual(calls, Array(4).fill("/devices"));
+  t.mock.method(globalThis, "fetch", async () => Response.json([row]));
+  const core = coreClient(origin);
+  await assert.rejects(core.resolve(id), /Unavailable/);
+  row.driver = "adb";
+  row.capabilities = ["stream"];
+  assert.equal((await core.resolve(id)).serial, row.serial);
+  await assert.rejects(core.resolve(id, true), /Unavailable/);
+  row.enabled = false;
+  await assert.rejects(core.resolve(id), /Unavailable/);
 });
 
 test("WebSocket checks origin and route, startup failure releases lease", async t => {

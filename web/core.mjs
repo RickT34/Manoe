@@ -1,3 +1,5 @@
+import { supports } from "./devices.mjs";
+
 export const fileLimit = 8 << 20;
 
 export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:9000") {
@@ -17,10 +19,11 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
 
   return {
     request,
-    async resolve(id) {
+    async resolve(id, control = false) {
       const devices = await json("/devices", "GET");
       const device = devices.find(row => row.id === id);
-      if (!device?.enabled || !device.online || !device.serial || !device.transport_id) {
+      if (!supports(device, "stream") || (control && !supports(device, "takeover")) ||
+          !device.enabled || !device.online || !device.serial || !device.transport_id) {
         throw new Error("Unavailable");
       }
       return { serial: device.serial, transport_id: device.transport_id };
@@ -33,6 +36,7 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
 export function route(method, url) {
   if (url === "/api/devices" && method === "GET") return "/devices";
   if (url === "/api/tcp" && ["POST", "DELETE"].includes(method)) return "/tcp";
+  if (method === "PATCH" && /^\/api\/devices\/agent_[a-f0-9]{32}$/.test(url)) return url.slice(4);
   const match = /^\/api(\/devices\/[a-f0-9]{32})(\/reconnect|\/files)?(?:\/([^/?#]+))?$/.exec(url);
   if (!match) return;
   const [, device, action, name] = match;
@@ -60,6 +64,17 @@ export async function proxy(req, res, core) {
     chunks.push(chunk);
   }
   const body = req.method === "GET" ? undefined : Buffer.concat(chunks);
+  const target = /^\/devices\/([a-f0-9]{32})\/(files|reconnect)/.exec(path);
+  if (target) {
+    const list = await core.request("/devices", "GET");
+    if (!list.ok) {
+      await list.body?.cancel();
+      return res.writeHead(502).end();
+    }
+    const row = (await list.json()).find(d => d.id === target[1]);
+    if (!supports(row, target[2])) return res.writeHead(404).end();
+    if (target[2] === "files" && (!row.enabled || !row.online)) return res.writeHead(503).end();
+  }
   const reply = await core.request(path, req.method, body, path.includes("/files") ? 40000 : 8000);
   const download = reply.ok && req.method === "GET" && path.includes("/files/");
   const bytes = Buffer.from(await reply.arrayBuffer());

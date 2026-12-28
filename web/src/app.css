@@ -33,6 +33,12 @@ article:last-child { border-bottom: 0 }
 article:hover { background: #fafcfd }
 .identity { overflow-wrap: anywhere }
 .identity > svg { width: 22px; height: 22px; color: #62788a }
+.connection { margin-top: 3px }
+.connection span { display: inline-block; color: #41576b; background: #edf1f4; font-weight: 600; padding: 0 5px; border-radius: 4px; margin-right: 6px }
+.connection span[data-agent=true] { background: #e9edfc; color: #475892 }
+.caps { max-width: 244px; line-height: 1.8 }
+.command { display: block; padding: 12px; background: #edf2f5; border-radius: 6px; overflow-wrap: anywhere; user-select: all }
+.device-tools { flex-wrap: wrap }
 .status { display: grid; justify-items: start; gap: 3px }
 .status b { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; font-weight: 600; font-size: 12px; color: #546572; background: #edf1f4 }
 b[data-state=在线] { color: #066655; background: #ddf0ea }
@@ -58,6 +64,8 @@ canvas.interactive { touch-action: none; cursor: pointer; user-select: none }
   .status { justify-items: end; text-align: right }
 }
 @media (max-width: 490px) {
+  .device-tools h1 { flex-basis: calc(100% - 60px) }
+  .device-tools button:not([aria-label]) { flex: 1 }
   main { margin-top: 18px }
   article { padding: 12px; gap: 10px }
   .actions, .options { grid-column: 1 / -1; justify-self: stretch }
