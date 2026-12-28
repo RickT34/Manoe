@@ -1,4 +1,4 @@
-# DroidBox Agent 0.3.1
+# DroidBox Agent 0.4.0
 
 A separate, opt-in Android client for [Agent v1](../backend/AGENT_PROTOCOL.md). Web uses `/ui/`, MCP uses `/mcp` and the Agent posts only to `/agent/v1/` on the same origin. The IME remains a separate offline APK.
 
@@ -33,7 +33,11 @@ The artifact is `agent/build/droidbox-agent-test.apk`, package `io.droidbox.agen
 
 ## Compatibility
 
-Android 14+ provides a per-window secure capture check. Interactive sessions require this check before sending a hierarchy or dispatching any control. Android 11–13 advertise only `info`, `apps` and `screenshot`, using Android's protected display capture. APKs, device policies and OEM accessibility behavior can further restrict Android capture and background launches. The screen guard conservatively rejects system settings, permission and security screens, password or sensitive nodes, ambiguous overlapping windows and the Agent UI. Password hierarchies are withheld entirely. Screen content is sent to the selected Core, which can retain it. Keep private apps closed. No heuristic can identify every custom sensitive UI.
+Android 11 and later advertise all nine capabilities during a user-started session: `info`, `apps`, `screenshot`, `tree`, `tap`, `swipe`, `input`, `key` and `open`. The notification's Stop button ends access. Device policies and OEM accessibility behavior can further restrict capture and background launches.
+
+Android 11–13 use display capture and cannot directly verify another window's secure flag. Android 14+ uses per-window capture. Both paths check the app interior for visible detail before sharing content or controlling the app. Blank or ambiguous frames can block access even on an ordinary page. The guard excludes the keyboard and system bars, rejects permission dialogs, sensitive fields and overlapping windows, and withholds password hierarchies entirely. Keep private apps closed. The selected Core can retain shared content, and no heuristic can identify every sensitive screen.
+
+When foreground checks fail, `device_info` still reports device and display diagnostics with empty package and activity fields. The launchable app catalog remains available. From the focused Agent dashboard, an explicit `app(action="open")` can launch an eligible application without exposing the dashboard or enabling other controls there.
 
 For `tap`, `swipe` and `input`, Core **must** attach this nested argument from the foreground and native geometry validated for the operation, alongside the ordinary operation fields. Preserve the original checked values through dispatch.
 
@@ -46,7 +50,7 @@ All four keys are mandatory with exact types. No default or substitution from th
 ## QA on a dedicated test system
 
 1. Use a dedicated network and the [Core instructions](../backend/AGENT_PROTOCOL.md). Use a private data directory and `DROIDBOX_NO_ADB=1`. Keep the CLI and server configuration identical.
-2. Install the signed APK on an authorized Android 14+ test device. Check both new link formats and legacy pinned HTTPS with fresh codes. Verify that HTTP confirmation starts disabled and that cancel sends no request. Avoid putting live codes in command lines, captures or logs.
+2. Test both Android 11–13 and Android 14+ on authorized devices. Install the signed APK and check both new link formats and legacy pinned HTTPS with fresh codes. Verify that HTTP confirmation starts disabled and that cancel sends no request. Avoid putting live codes in command lines, captures or logs.
 3. Check that pairing alone leaves the device offline. Enable the accessibility service and session notification manually from the app. Honor OS restrictions. Tap **开始远程会话** and confirm. Verify the persistent notification names the server and offers **立即停止**. The previous screen returns. Open an ordinary disposable test app locally.
 4. From an authenticated local MCP client on the same listener, check `device_list` and pass that explicit Agent ID to every call. Check native dimensions, foreground, tree bounds, PNG and app list. On a disposable field, test clear and insertion into a selection. Check one harmless tap, swipe, Back, launch and observe the resulting UI independently.
 5. In a lab Core integration harness omit each expected field and vary package, width, height or rotation after the original observation. No action should reach Android. Exercise secure windows, password fields, permission dialogs and the lock screen with synthetic data. Check error-only replies. Rotate between observation and dispatch. Send a duplicate ID and an expired request. Confirm no replay.

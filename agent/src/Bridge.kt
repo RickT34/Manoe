@@ -27,8 +27,10 @@ private fun JSONObject.screen(): TargetScreen {
     return expected(obj.keys().asSequence().associateWith { obj.get(it) })
 }
 
-private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect, val ime: Rect?, generation: Long) {
-    val key = WindowKey(screen, root.windowId, generation, bounds.flattenToString(), ime?.flattenToString())
+private fun Rect.frame() = Frame(left, top, right, bottom)
+private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect, val ime: Rect?,
+                      window: Rect, generation: Long) {
+    val key = WindowKey(screen, root.windowId, generation, bounds.frame(), ime?.frame(), window.frame())
 }
 private fun Node.rect() = Rect().also(::getBoundsInScreen)
 private fun Node.privateField(): Boolean {
@@ -110,7 +112,8 @@ class Bridge : AccessibilityService() {
         val root = rootInActiveWindow ?: throw Rejected("not_ready")
         val pkg = root.packageName?.toString() ?: throw Rejected("not_ready")
         val screen = geometry(pkg)
-        val bounds = Rect().also(window::getBoundsInScreen)
+        val frame = Rect().also(window::getBoundsInScreen)
+        val bounds = Rect(frame)
         requireSafe(window.id == root.windowId && acceptsWindow(pkg, op, agent.dashboardFocused) &&
             !window.isInPictureInPictureMode)
         requireSafe(bounds.intersect(root.rect()))
@@ -143,7 +146,7 @@ class Bridge : AccessibilityService() {
             requireSafe(!Rect.intersects(rect, bounds) && other.layer < window.layer)
         }
         requireSafe(bounds.intersect(0, 0, screen.width, screen.height) && generation == epoch)
-        val result = Surface(root, screen, bounds, ime, epoch)
+        val result = Surface(root, screen, bounds, ime, frame, epoch)
         if (previous != null) requireSafe(previous.key == result.key)
         return result
     }
@@ -201,44 +204,36 @@ class Bridge : AccessibilityService() {
 
     private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean): Bitmap? {
         verified = null
-        val display = Build.VERSION.SDK_INT < 34
         for (attempt in 0..1) {
             val hardware = try {
-                captureOnce(s, deadline, live, pixels || display, attempt > 0)
+                captureOnce(s, deadline, live, attempt > 0)
             } catch (e: Rejected) {
                 if (e.code == "not_ready" && attempt == 0) continue
                 throw e
             }
             val bmp = try {
-                hardware?.copy(Bitmap.Config.ARGB_8888, pixels)
-            } finally { hardware?.recycle() }
+                hardware.copy(Bitmap.Config.ARGB_8888, pixels) ?: throw Rejected("protected_screen")
+            } finally { hardware.recycle() }
             var keep = false
             try {
-                if (display || pixels) requireSafe(bmp != null)
-                if (display) {
-                    val r = s.bounds
-                    requireSafe(visibleInterior(r.left, r.top, r.right, r.bottom) { x, y ->
-                        if (s.ime?.contains(x, y) == true) null else bmp!!.getPixel(x, y)
-                    })
-                }
+                requireSafe(visibleCapture(Build.VERSION.SDK_INT, pixels, s.key, bmp.width, bmp.height, bmp::getPixel))
                 live()
                 surface(s)
                 verified = ForegroundCheck(s.key, lastCapture)
                 keep = pixels
                 return if (pixels) bmp else null
-            } finally { if (!keep) bmp?.recycle() }
+            } finally { if (!keep) bmp.recycle() }
         }
         throw Rejected("not_ready")
     }
 
-    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean,
-                            retry: Boolean): Bitmap? {
+    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean): Bitmap {
         val delay = captureWait(lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
             ?: throw Rejected("timeout")
         if (delay > 0) Thread.sleep(delay)
         live()
         surface(s)
-        val result = CompletableFuture<Bitmap?>()
+        val result = CompletableFuture<Bitmap>()
         val callback = object : TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) {
                 result.completeExceptionally(Rejected(
@@ -247,11 +242,8 @@ class Bridge : AccessibilityService() {
             override fun onSuccess(shot: ScreenshotResult) {
                 val buffer = shot.hardwareBuffer
                 try {
-                    if (!pixels || result.isDone) {
-                        result.complete(null)
-                        return
-                    }
-                    if (!s.screen.fits(buffer.width, buffer.height)) {
+                    if (result.isDone) return
+                    if (buffer.width.toLong() * buffer.height > 16_777_216) {
                         onFailure(-1)
                         return
                     }

@@ -27,8 +27,9 @@ internal data class TargetScreen(val pkg: String, val width: Int, val height: In
 
 // Only redundant foreground metadata reads can share a check. Never authorize content
 // or an action from an earlier capture, even if the app has kept the same window.
+internal data class Frame(val left: Int, val top: Int, val right: Int, val bottom: Int)
 internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
-                              val bounds: String, val ime: String?)
+                              val bounds: Frame, val ime: Frame?, val window: Frame = bounds)
 
 internal class ForegroundCheck(val window: WindowKey, val time: Long) {
     fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..1500L
@@ -45,28 +46,50 @@ internal fun captureWait(last: Long, now: Long, deadline: Long, retry: Boolean):
     return wait.takeIf { now + it + 50 < deadline }
 }
 
-// Some pre-34 devices return a successful capture with a black app layer. Sample only
-// the inset app interior, never use system bars, the IME or a single bright dot as proof.
+// Window captures can be window-local. Only probes may accept that exact geometry.
+internal inline fun visibleCapture(sdk: Int, pixels: Boolean, key: WindowKey, width: Int, height: Int,
+                                   pixel: (Int, Int) -> Int): Boolean {
+    val local = !key.screen.fits(width, height)
+    val frame = key.window
+    if (local && (sdk < 34 || pixels || width != frame.right - frame.left ||
+            height != frame.bottom - frame.top || width.toLong() * height > 16_777_216)) return false
+    val x0 = if (local) frame.left else 0
+    val y0 = if (local) frame.top else 0
+    val r = key.bounds
+    if (r.left < x0 || r.top < y0 || r.right - x0 > width || r.bottom - y0 > height) return false
+    val ime = key.ime
+    return visibleInterior(r.left, r.top, r.right, r.bottom) { x, y ->
+        if (ime != null && x in ime.left until ime.right && y in ime.top until ime.bottom) null
+        else pixel(x - x0, y - y0)
+    }
+}
+
+// A successful capture can still be blank on either API. Compare relative intensity
+// within the app, trimming isolated pixels so dark themes and sparse text work.
 internal inline fun visibleInterior(left: Int, top: Int, right: Int, bottom: Int,
                                     pixel: (Int, Int) -> Int?): Boolean {
     val w = right - left
     val h = bottom - top
     if (w < 48 || h < 48) return false
-    var variedRows = 0
-    for (row in 0 until 48) {
-        val y = top + h * (row + 6) / 60
-        var low = 255
-        var high = 0
-        for (col in 0 until 48) {
-            val p = pixel(left + w * (col + 6) / 60, y) ?: continue
+    val histogram = IntArray(256)
+    var samples = 0
+    for (row in 0 until 64) {
+        val y = top + h * (row + 8) / 80
+        for (col in 0 until 64) {
+            val p = pixel(left + w * (col + 8) / 80, y) ?: continue
             if (p ushr 24 < 240) continue
-            val luminance = ((p shr 16 and 255) + 2 * (p shr 8 and 255) + (p and 255)) / 4
-            low = minOf(low, luminance)
-            high = maxOf(high, luminance)
+            histogram[maxOf(p shr 16 and 255, p shr 8 and 255, p and 255)]++
+            samples++
         }
-        if (high - low >= 20 && ++variedRows >= 3) return true
     }
-    return false
+    if (samples < 64) return false
+    var low = 0
+    var high = 255
+    var below = 0
+    var above = 0
+    while (below + histogram[low] < 6) below += histogram[low++]
+    while (above + histogram[high] < 6) above += histogram[high--]
+    return high - low >= 8
 }
 
 internal fun expected(fields: Map<String, Any>): TargetScreen {
