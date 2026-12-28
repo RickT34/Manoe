@@ -41,6 +41,8 @@ def hierarchy(device):
         tree = etree.fromstring(raw.encode(), etree.XMLParser(resolve_entities=False, no_network=True))
     except etree.XMLSyntaxError:
         raise UIError("invalid hierarchy") from None
+    if getattr(device, "remote", False) is True:
+        device.verify_tree(tree)
     for field in tree.iter():
         if field.get("password") == "true":
             for child in field.iter():

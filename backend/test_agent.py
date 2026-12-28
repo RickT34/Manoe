@@ -213,22 +213,104 @@ async def test_revoke_pending_and_queued(env):
         assert (await client.post(ROOT+"result", json=late)).status_code == 401
 
 
-async def test_timeout_no_replay(env, monkeypatch):
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_late_read_does_not_complete_successor(env, monkeypatch, cancel):
     core, _, client, uid, _ = env
     from droidbox.execution import TIMEOUTS
-    monkeypatch.setitem(TIMEOUTS, "device_info", .1)
+    if not cancel:
+        monkeypatch.setitem(TIMEOUTS, "device_info", .1)
     session = await start(client)
     lane = core.resolve(uid)
     async with asyncio.timeout(3):
         task = asyncio.create_task(lane.call("device_info", {}))
         cmd = (await client.post(ROOT+"poll", json=session)).json()
-        with pytest.raises(Error):
+        successor = asyncio.create_task(lane.call("window_size", {}))
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else Error):
             await task
+        second = (await client.post(ROOT+"poll", json=session)).raise_for_status().json()
+        assert second["id"] != cmd["id"]
         late = dict(session, id=cmd["id"], result=INFO)
+        assert (await client.post(ROOT+"result", json=dict(late, id="wrong"))).status_code == 409
+        assert (await client.post(ROOT+"result", json=late)).raise_for_status().json() == {}
         assert (await client.post(ROOT+"result", json=late)).status_code == 409
-        new = await start(client)
+        assert not successor.done()
+        await respond(client, session, second, dict(INFO, width=240))
+        assert await successor == dict(width=240, height=180)
         monkeypatch.setattr(agent, "POLL", .01)
-        assert (await client.post(ROOT+"poll", json=new)).json() == {}
+        assert (await client.post(ROOT+"poll", json=session)).json() == {}
+
+
+async def respond(client, session, cmd, result):
+    response = await client.post(ROOT+"result", json=dict(session, id=cmd["id"], result=result))
+    assert response.raise_for_status().json() == {}
+
+
+@pytest.mark.parametrize("op", ["info", "tap"])
+async def test_undelivered_command_removed(env, op):
+    core, _, client, uid, _ = env
+    session = await start(client)
+    lane = core.resolve(uid)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(lane.command(op, {}, agent.time.monotonic()+1))
+        await asyncio.sleep(0)
+        assert lane.pending and not lane.pending.delivered
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert lane.pending is None
+        next_read = asyncio.create_task(lane.call("device_info", {}))
+        cmd = (await client.post(ROOT+"poll", json=session)).raise_for_status().json()
+        assert cmd["op"] == "info"
+        await respond(client, session, cmd, INFO)
+        assert (await next_read)["width"] == 160
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+async def test_ambiguous_write_closes_session_without_replay(env, monkeypatch, cancel):
+    from droidbox.execution import TIMEOUTS
+    core, _, client, uid, _ = env
+    session = await start(client)
+    lane = core.resolve(uid)
+    if not cancel:
+        monkeypatch.setitem(TIMEOUTS, "click", .2)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(lane.call("click", dict(x=1, y=2)))
+        first = (await client.post(ROOT+"poll", json=session)).json()
+        await respond(client, session, first, INFO)
+        cmd = (await client.post(ROOT+"poll", json=session)).json()
+        assert cmd["op"] == "tap"
+        if cancel:
+            task.cancel()
+        with pytest.raises(asyncio.CancelledError if cancel else Error):
+            await task
+        assert lane.closed
+        assert (await client.post(ROOT+"result", json=dict(session, id=cmd["id"], result={"ok": True}))).status_code == 409
+        assert (await client.post(ROOT+"poll", json=session)).status_code == 409
+
+
+async def test_observation_timeout_then_late_android_error(env, monkeypatch):
+    from droidbox import execution
+    core, _, client, uid, _ = env
+    session = await start(client)
+    lane = core.resolve(uid)
+    assert execution.budget("screenshot", {"wait_ms": 500}, True) == 25.5
+    assert execution.budget("screenshot", {}, False) == 10
+    monkeypatch.setattr(execution, "AGENT_SCREENSHOT_SECONDS", .2)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(lane.call("click", dict(x=1, y=2), observation=dict(wait_ms=0)))
+        for op, result in [("info", INFO), ("tap", {"ok": True}), ("info", INFO)]:
+            cmd = (await client.post(ROOT+"poll", json=session)).json()
+            assert cmd["op"] == op
+            await respond(client, session, cmd, result)
+        shot = (await client.post(ROOT+"poll", json=session)).json()
+        assert shot["op"] == "screenshot"
+        outcome = await task
+        assert outcome["action_completed"] and outcome["retry"] is False and outcome["observation_error"]
+        response = await client.post(ROOT+"result", json=dict(session, id=shot["id"], error="timeout"))
+        assert response.raise_for_status().json() == {}
+        assert core.resolve(uid) is lane
 
 
 async def test_expiry_limits_and_peer_restrictions(env, tmp_path):
@@ -360,7 +442,7 @@ async def test_poll_wait_is_not_added_to_remaining_budget(env, monkeypatch):
     clock.monotonic = lambda: 100.12575
     job = asyncio.create_task(lane.command("info", {}, 101))
     reply = await polling
-    assert (reply["poll_wait_ms"], reply["timeout_ms"]) == (125, 874)
+    assert (reply["poll_wait_ms"], reply["timeout_ms"]) == (125, 874 + agent.READ_GRACE * 1000)
     lane.result({"id": reply["id"], "result": INFO})
     await job
 
@@ -400,6 +482,63 @@ async def test_input_foreground_race():
     driver.rpc = lambda op, **args: next(states)
     with pytest.raises(Error, match="display_changed"):
         driver.execute("input_text", dict(method="auto", editor_action="none", clear=True, text="abc"))
+
+
+@pytest.mark.parametrize("rotation,package", [("1", "test.app"), ("0", "other.app"), (None, None)])
+async def test_xpath_stale_or_legacy_hierarchy(rotation, package):
+    driver, display = simulated_driver()
+    calls = []
+
+    def rpc(op, **args):
+        calls.append(op)
+        if op == "info":
+            return display.copy()
+        assert op == "tree"
+        display["width"] += 10
+        rot = f' rotation="{rotation}"' if rotation else ""
+        pkg = f' package="{package}"' if package else ""
+        return {"xml": f'<hierarchy{rot}><node{pkg} bounds="[0,0][50,50]"/></hierarchy>'}
+
+    driver.rpc = rpc
+    with pytest.raises(Error, match="display_changed"):
+        driver.execute("click", dict(xpath="//node"))
+    assert calls == (["info", "tree", "info"] if not rotation else ["info", "tree"])
+
+
+async def test_changed_during_png_capture():
+    driver, display = simulated_driver()
+    original = driver.rpc
+
+    def rpc(op, **args):
+        if op == "screenshot":
+            display["rotation"] = 2
+        return original(op, **args)
+
+    driver.rpc = rpc
+    with pytest.raises(Error, match="display_changed"):
+        driver.execute("screenshot", {})
+    assert not driver.views.views
+
+
+async def test_expired_read_result_before_timer_fires_then_disconnect(env, monkeypatch):
+    core, _, client, uid, _ = env
+    session = await start(client)
+    lane = core.resolve(uid)
+    clock = SimpleNamespace(monotonic=lambda: 100.)
+    monkeypatch.setattr(agent, "time", clock)
+    lane.deadline = 120
+    async with asyncio.timeout(2):
+        read = asyncio.create_task(lane.command("info", {}, 101))
+        cmd = (await client.post(ROOT+"poll", json=session)).json()
+        clock.monotonic = lambda: 101.
+        await respond(client, session, cmd, INFO)
+        with pytest.raises(Error, match="agent_timeout"):
+            await read
+        assert not lane.closed
+        disconnected = SimpleNamespace(is_disconnected=lambda: asyncio.sleep(0, result=True))
+        with pytest.raises(Error, match="disconnected"):
+            await lane.poll(disconnected)
+        assert lane.closed
 
 
 @pytest.mark.parametrize("size", [(80, 90), (180, 160)])

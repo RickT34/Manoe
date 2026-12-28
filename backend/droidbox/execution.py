@@ -18,6 +18,13 @@ MAX_WAITERS = 32
 LEASE_SECONDS = 30
 TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15,
             "find": 15, "wait_for": 35, "app": 45}
+AGENT_SCREENSHOT_SECONDS = 25
+
+
+def budget(method, args, remote):
+    if remote and method == "screenshot":
+        return AGENT_SCREENSHOT_SECONDS + (args.get("wait_ms") or 0) / 1000
+    return TIMEOUTS.get(method, 30)
 
 
 class Error(Exception):
@@ -285,7 +292,7 @@ class Lane:
             self.check()
             if method in {"screenshot", "click", "swipe"}:
                 args = dict(args, _revision=revision)
-            async with asyncio.timeout(TIMEOUTS.get(method, 30)):
+            async with asyncio.timeout(budget(method, args, self.remote)):
                 if method == "input_text" and not self.remote:
                     backend = args.get("method", "auto")
                     action = args.get("editor_action", "none")
@@ -325,7 +332,10 @@ class Lane:
                     self.check()
                     if revision != self.epoch or self.worker is None:
                         raise Error("device changed")
-                    async with asyncio.timeout(TIMEOUTS["screenshot"] + observation["wait_ms"] / 1000):
+                    timeout = budget("screenshot", observation, self.remote)
+                    if not self.remote:
+                        timeout += observation["wait_ms"] / 1000
+                    async with asyncio.timeout(timeout):
                         frame = await self.exchange("screenshot", dict(observation, _revision=revision))
                     if not frame.get("data") or not frame["meta"].get("snapshot_id") or not frame["mime"]:
                         raise Error("invalid observation")

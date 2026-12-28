@@ -4,6 +4,7 @@ import asyncio
 import json
 import secrets
 import time
+from dataclasses import dataclass
 from time import time as wall_time
 
 from .agent_cli import Credentials, digest
@@ -12,6 +13,18 @@ from .execution import Error, Lane
 IDLE = 20
 POLL = 12
 OPS = {"info", "tree", "screenshot", "apps", "input", "tap", "swipe", "key", "open"}
+READS = {"info", "tree", "screenshot", "apps"}
+# Android checks its own deadline even after POST /result returns.
+READ_GRACE = 5
+
+
+@dataclass
+class Command:
+    job: dict
+    future: asyncio.Future
+    deadline: float
+    owner: object
+    delivered: bool = False
 
 
 class AgentSession(Lane):
@@ -27,7 +40,7 @@ class AgentSession(Lane):
         self.notice = asyncio.Event()
         self.pending = None
         self.polling = False
-        self.delivered = False
+        self.late = {}
         self.closed = False
         self.last_seen = int(wall_time())
         self.saved = 0
@@ -54,8 +67,10 @@ class AgentSession(Lane):
         self.seen(flush=True)
         self.invalidate("agent_offline")
         self.notice.set()
+        self.late.clear()
         if self.pending:
-            self.pending[1].cancel()
+            self.pending.future.cancel()
+            self.pending = None
         if self.hub.sessions.get(self.id) is self:
             self.hub.sessions.pop(self.id)
 
@@ -65,31 +80,50 @@ class AgentSession(Lane):
     async def recover_ime(self, transport):
         raise Error("unsupported_agent_capability", 422)
 
-    async def command(self, op, args, deadline):
+    def abandon(self, owner):
+        cmd = self.pending
+        if not cmd or cmd.owner is not owner:
+            return
+        self.pending = None
+        self.notice.clear()
+        cmd.future.cancel()
+        if cmd.delivered:
+            if cmd.job["op"] not in READS:
+                self.stop()
+                return
+            # Retain only the ID. Never let an old command complete a successor.
+            if len(self.late) >= 32:
+                self.late.pop(next(iter(self.late)))
+            self.late[cmd.job["id"]] = cmd.deadline + READ_GRACE + IDLE
+
+    async def command(self, op, args, deadline, owner=None):
         self.check()
+        if owner is not None and owner.aborted:
+            raise Error("agent_cancelled", 409)
         if op not in OPS or op not in self.metadata["capabilities"]:
             raise Error("unsupported_agent_capability", 422)
         if self.pending or deadline <= time.monotonic():
             raise Error("agent_unavailable", 503)
         job = dict(id=secrets.token_hex(16), op=op, args=args)
         future = asyncio.get_running_loop().create_future()
-        self.deadline = min(self.deadline, deadline)
-        self.pending = (job, future, deadline)
-        self.delivered = False
+        self.pending = cmd = Command(job, future, deadline, owner)
         self.notice.set()
         try:
             async with asyncio.timeout(max(0, deadline-time.monotonic())):
                 return await future
-        except (TimeoutError, asyncio.CancelledError):
-            self.stop()
-            raise Error("agent_disconnected_outcome_unknown", 503) from None
-        finally:
-            self.pending = None
-            self.notice.clear()
+        except (TimeoutError, asyncio.CancelledError) as exc:
+            if self.pending is cmd:
+                self.abandon(owner)
+            if isinstance(exc, asyncio.CancelledError) and asyncio.current_task().cancelling():
+                raise
+            if cmd.delivered and op not in READS:
+                raise Error("agent_disconnected_outcome_unknown", 503) from None
+            raise Error("agent_offline" if self.closed else "agent_timeout",
+                        503 if self.closed else 504) from None
 
     async def poll(self, request):
         self.check()
-        if self.polling or (self.delivered and self.pending):
+        if self.polling or (self.pending and self.pending.delivered):
             raise Error("already_polling_or_inflight")
         self.polling = True
         self.seen()
@@ -107,18 +141,23 @@ class AgentSession(Lane):
                     await asyncio.wait_for(self.notice.wait(), min(.25, end-time.monotonic()))
                 except TimeoutError:
                     pass
-            if self.closed or not self.pending:
+            if self.closed:
                 raise Error("stale_session")
             self.check()
-            job, _, deadline = self.pending
+            cmd = self.pending
+            if not cmd:
+                return {}
             now = time.monotonic()
-            remaining = int((deadline - now) * 1000)
-            if remaining <= 0:
-                self.stop()
-                raise Error("expired")
-            self.delivered = True
-            self.deadline = deadline
-            return dict(job, timeout_ms=remaining, poll_wait_ms=max(0, int((now - started) * 1000)))
+            remaining = int((cmd.deadline - now) * 1000)
+            if remaining <= 0 or cmd.future.done():
+                self.abandon(cmd.owner)
+                return {}
+            cmd.delivered = True
+            self.deadline = cmd.deadline
+            if cmd.job["op"] in READS:
+                remaining = min(45000, remaining + READ_GRACE * 1000)
+                self.deadline = max(now + IDLE, cmd.deadline + READ_GRACE + IDLE)
+            return dict(cmd.job, timeout_ms=remaining, poll_wait_ms=max(0, int((now - started) * 1000)))
         except asyncio.CancelledError:
             self.stop()
             raise
@@ -127,14 +166,29 @@ class AgentSession(Lane):
 
     def result(self, body):
         self.check()
-        if not self.pending or not self.delivered or body["id"] != self.pending[0]["id"]:
+        now = time.monotonic()
+        uid = body["id"]
+        if not isinstance(uid, str):
             raise Error("stale_command")
-        _, future, deadline = self.pending
-        if future.done() or time.monotonic() >= deadline:
-            raise Error("expired")
-        self.deadline = time.monotonic() + IDLE
+        if self.late.pop(uid, 0) > now:
+            if not self.pending or not self.pending.delivered:
+                self.deadline = now + IDLE
+            self.seen()
+            return
+        cmd = self.pending
+        if not cmd or not cmd.delivered or uid != cmd.job["id"]:
+            raise Error("stale_command")
+        future = cmd.future
+        self.pending = None
+        self.deadline = now + IDLE
         self.notice.clear()
-        self.delivered = False
+        if future.done() or now >= cmd.deadline:
+            future.cancel()
+            if cmd.job["op"] not in READS:
+                self.stop()
+                raise Error("expired")
+            self.seen()
+            return
         if "error" in body:
             # Never relay arbitrary device-supplied text to MCP.
             code = body["error"]

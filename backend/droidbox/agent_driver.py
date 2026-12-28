@@ -8,7 +8,7 @@ import time
 from PIL import Image
 
 from . import apps, ui, worker
-from .execution import Error, TIMEOUTS
+from .execution import Error, budget
 from .snapshots import Snapshots
 
 UNSUPPORTED = "unsupported_agent_capability"
@@ -25,29 +25,38 @@ class AgentDriver:
         self.views = Snapshots()
         self.jsonrpc = self
         self.expected = None
+        self.aborted = False
+        self.sample = None
+        self.tree_target = False
+        self.recheck = False
 
     async def close(self):
-        self.session.stop()
+        self.aborted = True
+        self.session.abandon(self)
 
     async def call(self, method, args):
-        self.deadline = time.monotonic() + TIMEOUTS.get(method, 30)
+        self.deadline = time.monotonic() + budget(method, args, True)
         try:
             return await asyncio.to_thread(self.execute, method, args)
-        except asyncio.CancelledError:
-            self.session.stop()
+        except (asyncio.CancelledError, TimeoutError):
+            # A cancelled to_thread may still run. Retire this adapter and fence
+            # any RPC it schedules after its lane has moved on.
+            await self.close()
             raise
         except (worker.Rejected, apps.AppError, ui.UIError):
             raise Error("agent_request_rejected", 422) from None
 
     def rpc(self, op, **args):
-        if self.session.closed or time.monotonic() >= self.deadline:
+        if self.aborted or self.session.closed or time.monotonic() >= self.deadline:
             raise Error("agent_offline", 503)
         future = asyncio.run_coroutine_threadsafe(
-            self.session.command(op, args, self.deadline), self.loop)
+            self.session.command(op, args, self.deadline, self), self.loop)
         return future.result(timeout=max(.01, self.deadline-time.monotonic()))
 
     @property
     def info(self):
+        if self.sample is not None:
+            return self.sample
         data = self.rpc("info")
         w, h = data["width"], data["height"]
         if (not all(type(n) is int and 0 < n <= 16384 for n in (w, h, data["sdk"]))
@@ -60,12 +69,15 @@ class AgentDriver:
         if self.expected is not None and any(data[k] != v for k, v in self.expected.items()):
             raise Error("display_changed", 409)
         package = data["package"] if data["screenOn"] else ""
-        return dict(width=w, height=h, displayRotation=data["rotation"],
+        state = dict(width=w, height=h, displayRotation=data["rotation"],
                     currentPackageName=package, model=data["model"], sdkInt=data["sdk"],
                     current_app={"package": package, "activity": data["activity"] if package else ""},
                     foregroundProtected=not package,
                     canOpenFromDashboard=bool(not package and data["screenOn"] and data.get("canOpen")),
                     screenOn=data["screenOn"])
+        if self.expected is not None:
+            self.sample = state
+        return state
 
     def app_current(self):
         return self.info["current_app"]
@@ -75,13 +87,28 @@ class AgentDriver:
         return info["width"], info["height"]
 
     def dump_hierarchy(self):
+        self.sample = None
         xml = self.rpc("tree")["xml"]
         if not isinstance(xml, str) or len(xml) > 2_000_000:
             raise Error("bad_agent_tree", 422)
         return xml
 
+    def verify_tree(self, tree):
+        if self.expected is None:
+            return
+        rotation = tree.get("rotation")
+        packages = {node.get("package") for node in tree.iter("node")}
+        if ((rotation is not None and rotation != str(self.expected["rotation"]))
+                or packages - {None, self.expected["package"]}):
+            raise Error("display_changed", 409)
+        # Android verifies the window during tree export and checks the full
+        # expected geometry again at gesture dispatch. Older XML needs info.
+        if self.tree_target and rotation is not None and packages == {self.expected["package"]}:
+            self.sample = self.initial
+
     def screenshot(self):
         size = self.window_size()
+        self.sample = None
         data = base64.b64decode(self.rpc("screenshot")["png"], validate=True)
         with Image.open(io.BytesIO(data), formats=["PNG"]) as img:
             if img.width * img.height > 16_777_216:
@@ -93,6 +120,8 @@ class AgentDriver:
     def mutate(self, op, **args):
         if op not in self.session.metadata["capabilities"]:
             raise Error(UNSUPPORTED, 422)
+        if self.recheck:
+            self.sample = None
         state = self.info
         foreground = state["current_app"]
         dashboard_open = op == "open" and state["canOpenFromDashboard"]
@@ -104,6 +133,8 @@ class AgentDriver:
                 raise Error("missing_expected_display", 409)
             args["expected"] = self.expected
         self.views.views.clear()
+        self.sample = None
+        self.tree_target = False
         if self.rpc(op, **args).get("ok") is not True:
             raise Error("agent_rejected", 422)
         return True
@@ -155,16 +186,25 @@ class AgentDriver:
             raise Error(UNSUPPORTED, 422)
         if method not in {"click", "xpath_click", "swipe", "input_text", "screenshot"}:
             return self._execute(method, args)
-        # The lane serializes requests. Keep one target across validation and every dispatch.
+        if method == "screenshot" and args.get("wait_ms") is not None:
+            time.sleep(args["wait_ms"] / 1000)
+            args = dict(args, wait_ms=None)
+        # Pin the initial display for this operation only. Never reuse a sample
+        # across captures, gestures, observations or independent client calls.
         state = self.info
         if state["foregroundProtected"]:
             raise Error("protected_screen", 403)
         self.expected = dict(package=state["currentPackageName"], width=state["width"],
                              height=state["height"], rotation=state["displayRotation"])
+        self.sample = self.initial = state
+        self.tree_target = method in {"click", "xpath_click"} and bool(args.get("xpath") or args.get("selector"))
+        self.recheck = method == "input_text" or args.get("snapshot_id") is not None
         try:
             return self._execute(method, args)
         finally:
             self.expected = None
+            self.sample = self.initial = None
+            self.tree_target = self.recheck = False
 
     def _execute(self, method, args):
         if method == "device_info":
