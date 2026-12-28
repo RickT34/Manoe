@@ -1,171 +1,240 @@
-# DroidBox
+<div align="center">
 
-DroidBox 是面向自托管环境的 Android 设备自动化网关，通过 Docker Compose 运行：
+<img src="docs/assets/hero.svg" alt="DroidBox — 让你的 AI 助手直接帮你操作安卓手机" width="100%">
 
-- **Core（必选）**：管理共享 ADB、设备注册与隔离 Worker，对外提供 **MCP Streamable HTTP** 接口（`/mcp`），供支持 MCP 的 Agent 直接操作 Android 设备；另支持可选的 **HTTPS Android Agent 模式**（无需 ADB，手机安装独立 Agent 应用并手动开启会话，可独立运行或与 ADB 并存）。
-- **Web（可选，`--profile web`）**：提供简洁中文设备控制台，支持状态查看、Agent 一次性二维码配对与网页一键解除配对、ADB 设备只读投屏与带租约人工接管、以及 ADB `Download` 目录文件收发。
+<br/>
 
-> [!WARNING]
-> **安全与信任边界**：所有入口共享**单一对外端口**（`DROIDBOX_PORT`，默认 `8080`）：`/ui/`（Web 控制台）、`/mcp`（MCP）、`/agent/v1/`（可选 Agent）。
-> - 默认 ADB Compose 仅绑定 `127.0.0.1`，`/mcp` 本机无鉴权，`/ui/` 启用操作员 HTTP Basic 登录（用户名 `operator`，密码每次启动 Web 重新生成）。
-> - 启用 Agent 模式（`compose.agent.yaml`）后：`/mcp` 需要独立 Bearer 令牌（`agent_cli mcp-token`），`/agent/v1/` 使用设备令牌，Core 管理口改用私有 Unix 套接字。
-> - **直连局域网 HTTP 会明文传输密码、令牌与画面**，仅限隔离可信局域网（且远端 HTTP 下浏览器禁用 WebCodecs 投屏）。如需加密访问，请配置 `DROIDBOX_PUBLIC_URL=https://...` 并在自有反向代理终结 TLS（完整 Nginx 示例见 [Android Agent 模式](docs/agent-mode.md)）。
+[![Version](https://img.shields.io/badge/Android_App-v0.5.0-087763?style=flat-square)](agent/README.md)
+[![Platforms](https://img.shields.io/badge/电脑支持-Windows_%7C_macOS_%7C_Linux-334155?style=flat-square)](docs/deploy.md)
+[![Android](https://img.shields.io/badge/手机支持-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](docs/agent-mode.md)
+[![License](https://img.shields.io/badge/License-Apache--2.0-2563EB?style=flat-square)](LICENSE)
 
-## 快速开始
+<p align="center">
+  <strong>中文</strong> · <a href="README.en.md">English</a>
+</p>
 
-### 最短路径：一键启动 + 手机扫码配对（单端口，无需手写配置）
+<p align="center">
+  <strong>把安卓手机接入你的 AI 助手（Claude、Cursor、Antigravity、Codex 等）</strong><br/>
+</p>
 
-适用于源码目录快速接入手机（默认在唯一私有局域网 IPv4 上启动单端口可信局域网 HTTP：`http://<局域网IP>:8080` 承载 `/ui/`、`/mcp` 与 `/agent/v1/`；未配置 ADB 时默认纯 Agent 模式；需 Docker Compose `>= 2.24.4`）：
+<p align="center">
+  <a href="#-为什么选择-droidbox">核心亮点</a> ·
+  <a href="#-快速开始">快速开始</a> ·
+  <a href="#-界面预览">界面预览</a> ·
+  <a href="#-隐私与安全">隐私与安全</a> ·
+  <a href="#-精准页面定位">页面定位</a> ·
+  <a href="#-开发者与进阶文档">开发者文档</a>
+</p>
 
-```bash
-# 1. 一键构建并启动 Core + Web（多网卡时追加 --ip <私有局域网IPv4>）
-./droidbox up
-
-# 2. 在本机交互终端查看 Web 登录信息（用户名 operator，密码每次启动 Web 时重新生成）
-./droidbox login
-```
-
-1. 打开启动器输出的控制台地址（如 `http://<局域网IP>:8080/ui/`）登录，点击 **添加设备** 显示 **120 秒单次有效二维码**（可刷新或 **复制链接**，关闭弹窗自动作废）。
-2. 在手机安装并打开 **DroidBox Agent 0.5.0**（构建见 `bash agent/build.sh`）-> 点击 **扫码配对**（或 **粘贴配对链接** / `droidbox://pair?...` 深链）-> 核对地址并勾选明文风险后点击 **允许 HTTP 配对**（反向代理 HTTPS 下核对域名后点击 **确认配对**）。
-3. 首次完成一次性配对与系统权限开启（无障碍服务 + 会话通知）后不会自动共享；日常使用时在手机点击 **开始远程会话** 即可接入自动化（停留在 Agent 首页时 Core 也可直接调用 `app(action="open")` 打开普通应用；通知栏常驻 **立即停止**，网页或手机端均可随时 **解除配对**）。
-
-常用启停：`./droidbox restart`、`./droidbox stop`、`./droidbox up --dry-run`。反向代理 HTTPS（Nginx 示例）、双端口迁移与能力对比见 [Android Agent 模式](docs/agent-mode.md)。
+</div>
 
 ---
 
-### 进阶：ADB / Redroid / USB 与手动 Docker Compose 部署
+## 🌟 为什么选择 DroidBox？
 
-#### 1. 准备环境变量与设备配置
+相比强依赖 USB 数据线、配置繁琐、盲猜像素坐标的传统手机自动化方案，DroidBox 聚焦做好三件事：
 
-```bash
-cp .env.example .env
-```
+- **⚡ 懒人式部署，独立 App 扫码即连**：支持 Windows / macOS / Linux 免 Docker 原生启动，把仓库链接发给 AI 助手即可全程自动代装；手机无需插线与 ADB，装上独立 App 扫个码 2 秒接入，支持后台保活与断网自动重连（也支持 ADB / Redroid）。
+- **🎯 强大的页面定位功能**：融合无障碍控件树、纯视觉轮廓补全、密集画面自动分区，无论是常规应用还是纯画布小游戏，都能先看清再精准点击，操作前自动校验画面防点错（详见 [精准页面定位](#-精准页面定位)）。
+- **🧰 精简而强大的工具集**：把繁杂的手机操作收敛为 **12 个高内聚 MCP 工具**，内置 `batch` 单回合批量连招、动画稳定等待与多档客户端画质预设。
 
-按目标设备类型选择一份示例（详见 [设备与存储示例](docs/examples.md)）：
+---
 
-- 单台 Redroid（需要支持 Binder 的 Linux 主机）：`cp examples/compose.redroid.yaml compose.override.yaml`
-- 多台 Redroid：`cp examples/compose.multi-redroid.yaml compose.override.yaml`
-- Linux USB 直通：`cp examples/compose.usb.yaml compose.override.yaml`
-- 已有网络 ADB 设备：无需覆盖文件，在 `.env` 中设置 `ADB_ADDRESSES=192.0.2.10:5555`（或在启动 Web 后动态添加）
-- 可选 Android Agent 模式（无需 ADB，或与 ADB 并存）：配合 `compose.agent.yaml`、HTTPS 局域网地址与手机端 Agent APK 使用，详见 [Android Agent 模式](docs/agent-mode.md)
+## 🚀 快速开始
 
-#### 2. 启动服务
+### 最省事的方法：直接让 AI 帮你装
 
-#### 方式 A：发布前本地构建（源码构建）
+> [!TIP]
+> 把本仓库的链接直接发给你的 AI 助手（Antigravity / Claude Code / Cursor / Codex / OpenCode 等），对它说：
+>
+> **「帮我部署 DroidBox 并连接我的安卓手机」**
+>
+> AI 会自动读取本仓库内置的 [`AGENTS.md`](AGENTS.md)，帮你检测电脑环境、启动服务、配置好连接，再一步步引导你扫码连手机。
 
-使用 `compose.build.yaml` 构建本地镜像。注意：显式传入 `-f` 时 Docker Compose **不会**自动加载 `compose.override.yaml`，如有设备覆盖文件需显式追加：
+---
 
-```bash
-# 含设备覆盖文件 + Web 控制台
-docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --profile web up --build -d
+### 如果你想自己动手，也只需 3 步
 
-# 仅启动 Core（无设备覆盖文件，使用 .env 中的 ADB_ADDRESSES）
-docker compose -f compose.yaml -f compose.build.yaml up --build -d
-```
+#### 第 1 步：在电脑上启动服务（Windows / macOS / Linux 均可，无需 Docker）
 
-> 构建 `core` 镜像时会在构建阶段编译并打包测试签名的 `droidbox-ime.apk`（拉取并校验 `ime/toolchain.lock` 中的工具链，执行 JVM 单元测试）；构建 `web` 镜像时会自动下载 `scrcpy-server` v3.3.3 并校验 SHA-256。离线构建 `web` 前请先将已校验文件放入 `web/scrcpy-server`。
-
-#### 方式 B：GHCR 发布后使用预构建镜像
-
-发布 `vX.Y.Z` 标签后，CI 会向 GHCR 推送 `linux/amd64` 与 `linux/arm64` 多架构镜像，并生成附带 `compose.yaml`、`examples/` 与 `.env` 的发布包（`droidbox-vX.Y.Z`）。
-
-使用发布包或在本仓库 `.env` 中指定镜像命名空间与版本：
-
-```dotenv
-IMAGE_NAMESPACE=ghcr.io/<owner>/<repo>
-VERSION=0.1.0
-```
-
-然后直接启动（未指定 `-f` 时自动加载 `compose.override.yaml`）：
+只需要电脑有 **Python 3.11+**（或 [`uv`](https://docs.astral.sh/uv/)），装了 Node.js 22+ 还会自动附带网页控制台：
 
 ```bash
-# 启动 Core + Web
-docker compose --profile web up -d
-
-# 仅启动 Core
-docker compose up -d
+# Linux / macOS
+git clone https://github.com/RickT34/DroidBox.git && cd DroidBox
+./droidbox up --mode native
 ```
 
-#### 3. 验证与接入
+```powershell
+# Windows (PowerShell / CMD)
+git clone https://github.com/RickT34/DroidBox.git; cd DroidBox
+.\droidbox.cmd up --mode native
+```
 
-所有路径共享同一端口（默认 `8080`，优先级：`DROIDBOX_PORT` > `MCP_PORT` > `WEB_PORT` > `8080`）：
+#### 第 2 步：在手机上安装 App 并扫码配对
 
-- **Web 控制台**：`http://127.0.0.1:8080/ui/`（`/ui` 自动 308 跳转至 `/ui/`；用户名为 `operator`，通过 `docker compose --profile web exec web cat /tmp/droidbox-web-password` 或 `./droidbox login` 查看密码；ADB 投屏解码需要支持 WebCodecs H.264 的浏览器，且仅在回环地址或 HTTPS 下可用）。
-- **MCP 端点**：默认 ADB 模式为 `http://127.0.0.1:8080/mcp`；启用 Agent 模式后为 `<公开Origin>/mcp`（需先执行 `agent_cli mcp-token` 签发 Bearer 令牌并显式传 `device_id`）。详见 [MCP 工具参考](docs/mcp-tools.md) 与 [Android Agent 模式](docs/agent-mode.md)。
-- **Agent 端点**：`<公开Origin>/agent/v1/`（仅 Agent 模式启用）。
+1. 在 Android 11+ 手机上下载并安装 **DroidBox Agent 0.5.0**（从本仓库 [Releases](../../releases) 下载 `droidbox-agent-v0.5.0.apk`）。
+2. 在电脑打开启动后显示的网页控制台地址（在终端运行 `./droidbox login` 查看密码），点 **添加设备** 弹出二维码；或者直接在终端运行 `./droidbox pair` 获取配对链接。
+3. 打开手机上的 **DroidBox Agent**，扫一下二维码确认连接。
 
-## 配置与升级
+#### 第 3 步：打开权限并开始使用
 
-### 环境变量（`.env`）
+1. 在手机 App 首页按 **权限引导卡片** 依次开启 **无障碍服务** 和 **通知权限**（缺哪项点哪项，会自动跳转到对应设置页）。
+2. 点击 **开始远程会话**。
+3. 把电脑上生成的连接密钥（运行 `./droidbox mcp-key create --name my-ai` 或在网页端点击 **MCP 密钥** 创建）填进你的 AI 助手，就可以开始让 AI 帮你操作手机了！
 
-| 变量 | 默认值 | 说明 |
+---
+
+## ✨ 你能用它做什么
+
+| 场景 | 例子 |
+| --- | --- |
+| **日常效率自动化** | 让 AI 帮你打开笔记查资料、填表单、搜商品比价、整理待办，不再自己反复点屏幕 |
+| **连续操作与小游戏** | 支持一次下发一整串点击/滑动动作，玩小游戏、走多步向导流畅不卡顿 |
+| **无人值守挂机** | 手机端可开启后台保活、断网自动重连与开机自启，手机放桌面上随时待命 |
+| **多台设备统一管** | 一台电脑同时连多台无线手机或有线/模拟器测试机，一个网页全看全管 |
+
+---
+
+## 📸 界面预览
+
+<div align="center">
+  <img src="docs/assets/ui-showcase.svg" alt="DroidBox 电脑网页控制台与手机端界面预览" width="100%">
+</div>
+
+- **电脑端网页控制台**：一眼看清哪些手机在线、点一下弹 120 秒一次性二维码配对、给不同的 AI 助手分别发独立钥匙（随时单独撤销）。
+- **手机端 App（v0.5.0）**：不需要数据线，界面直接显示当前已开的权限、能用的功能，以及三档隐私保护开关。
+
+---
+
+## 🛡️ 隐私与安全
+
+我们把**控制权始终留在你的手机手里**：
+
+- **数据不出局域网**：所有截屏、页面内容和指令只在你的手机和你自己的电脑之间直连，不经过任何第三方云服务器。
+- **3 档保护，仅手机本地可改**：
+  - **严格模式（默认）**：适合日常主力机，拦截锁屏、系统敏感页和支付相关界面。
+  - **平衡模式（推荐）**：允许日常桌面、通知栏和返回操作，仍然拦截锁屏和敏感页面。
+  - **测试模式**：适合专门用来折腾的备用测试机（需在手机端手动弹窗确认开启）。
+  - **AI 永远无法远程修改这些安全设置**。
+- **密码自动遮黑**：遇到密码输入框，内容会自动隐藏、截屏区域自动遮黑。
+- **随时一键叫停**：通知栏常驻「立即停止」按钮，点一下立刻断开；也能随时在手机或网页端解除配对。
+
+---
+
+## 🎯 精准页面定位
+
+**把手机画面变成 AI 可以直接按编号点选、按语义查找、或按比例直击的操作目标。** 针对不同复杂度的手机页面，DroidBox 自动提供三种互补定位方式，所有坐标换算和画面防过期校验都由程序完成：
+
+- **密集页面自动分区 + 按编号点击**：页面控件超过 24 个时自动划成 `R01–R09` 九宫格，放大局部区域后标出 `T##`（无障碍控件）与 `V##`（视觉轮廓补全的非原生图标），AI 只需报编号即可精准点击；若期间弹窗覆盖或页面变化会自动拦截，绝不点错。
+- **语义选择器直点**：支持直接按按钮文字、无障碍描述或输入框提示词查找并点击（如 `label_contains="安装"`），无需拉取整页 XML。
+- **纯画布 / 游戏 `0–1000` 网格**：遇到完全没有控件树的 Canvas 或小游戏，零耗时叠加 `0–1000` 归一化标尺，直接按相对比例点击或用 `batch` 串联连招。
+
+<div align="center">
+  <img src="docs/assets/page-targeting.png" alt="DroidBox 页面定位：密集自动分区、T/V 编号标注与 0-1000 网格" width="100%">
+</div>
+
+```text
+screenshot(annotate=True)                       → 获取快照 S（控件密集时自动分为 R01–R09）
+screenshot(snapshot_id=S, region_id="R05")      → 放大局部，自动标出 T## 控件与 V## 视觉候选
+click(snapshot_id=S, target_id="T05")           → 校验画面未变后按编号精准点击「安装」
+click(x=500, y=820, coord_space="norm1000")     → 纯画布/游戏界面配合 grid=True 按比例直点
+```
+---
+
+## 🔧 开发者与进阶文档
+
+如果你关心底层架构、全部工具列表、Docker / Redroid / ADB 接入、HTTPS 反向代理或自定义参数，可以展开下方内容或直接查看详细文档：
+
+<details>
+<summary><strong>📐 系统架构与安全边界（单端口 · 原生 / Docker 双模式）</strong></summary>
+
+- **单一对外端口（默认 `8080`）**：`/ui/`（Web 控制台，操作员 HTTP Basic 登录）、`/mcp`（MCP Streamable HTTP，Bearer API Key 鉴权）、`/agent/v1/`（Android Agent 出站长轮询，设备独立 Token）。
+- **内部管理面隔离**：原生跨平台模式通过 `127.0.0.1` 随机端口 + 启动动态生成的 256-bit `CORE_API_TOKEN` 双向隔离；Docker 模式通过容器间私有 Unix Socket 隔离。
+- **HTTPS 反向代理**：需要跨网段加密访问或远端浏览器投屏时，配置 `DROIDBOX_PUBLIC_URL=https://...` 并配合 Nginx/Caddy 终结 TLS，详见 [Android Agent 模式](docs/agent-mode.md)。
+
+</details>
+
+<details>
+<summary><strong>🧰 12 个 MCP 工具 &amp; 客户端画质预设（--harness）</strong></summary>
+
+| 分类 | 工具 | 说明 |
 | --- | --- | --- |
-| `IMAGE_NAMESPACE` | `droidbox` | 镜像命名空间（GHCR 发布后设为 `ghcr.io/<owner>/<repo>`） |
-| `VERSION` | `0.1.0` | `core` 与 `web` 共用的镜像版本标签 |
-| `DROIDBOX_PORT` | `8080` | 共享 `/ui/`、`/mcp`、`/agent/v1/` 的宿主机端口；未设时依次回退 `MCP_PORT`、`WEB_PORT`、`8080`（拒绝浏览器禁用端口如 `10080`） |
-| `ADB_ADDRESSES` | 空 | 逗号或空格分隔的 `host:port` TCP ADB 地址列表（设备覆盖文件会覆盖此值） |
-| `DROIDBOX_IME_TARGETS` | 空 | 可选，逗号或空格分隔的精确 ADB 目标列表，用于**显式启用** DroidBox IME（默认关闭；仅建议在一次性单台 Redroid 中设为 `redroid:5555`） |
-| `DROIDBOX_LEGACY_TOOLS` | `0` | 设为 `1` 时恢复 4 个旧版兼容工具名（`open_app`、`xpath_find`、`window_size`、`xpath_click`，总计 15 个）；默认仅暴露 11 个默认工具 |
-| `DROIDBOX_INSTALL_APKS` | 空 | 可选，逗号分隔的 `package=<64位小写sha256>` 白名单；仅允许通过 `app(action="install")` 安装 `./data/apks/<package>.apk`（只读挂载至 `/opt/droidbox/apks:ro`） |
-| `DROIDBOX_NO_ADB` | `0` | 设为 `1` 时禁用当前 Core 实例的 ADB 守护进程与设备发现（用于纯 Agent 模式） |
-| `DROIDBOX_AGENT_BIND` | 空 | Agent 模式绑定地址：直连局域网 HTTP 设私有 IPv4（`./droidbox up` 自动检测）；配 `DROIDBOX_PUBLIC_URL` 时默认 `127.0.0.1` |
-| `DROIDBOX_PUBLIC_URL` | 空 | 可选，Agent 模式外部 HTTPS Origin（如 `https://desk.example.org`，无路径）；由自有反向代理终结 TLS 并保留 `Host`、`/ui/`、`/mcp`、`/agent/v1/` |
-| `WEB_ORIGIN` | 未设置 | 仅默认 ADB 模式（未启用 `compose.agent.yaml`）置于 HTTPS 反向代理后时填写精确公开 Origin（无末尾 `/`）；Agent 模式请改用 `DROIDBOX_PUBLIC_URL` 并移除不一致的旧 `WEB_ORIGIN` |
-| `DROIDBOX_AGENT_ORIGIN` / `DROIDBOX_TLS_CERT` / `DROIDBOX_TLS_KEY` | 空 | 仅旧版内置固定证书 HTTPS 使用；使用局域网 HTTP 或外部反代 HTTPS 时三项均留空 |
+| **设备** | `device_list` · `device_info` | 列出在线设备与细粒度能力；获取分辨率、前台应用与受保护状态 |
+| **看屏** | `screenshot` · `ui_tree` · `find` · `wait_for` | 截图（支持控件标注、0–1000 网格、画面稳定等待）、紧凑 UI 树、元素查找与等待 |
+| **操作** | `click` · `swipe` · `input_text` · `key` · `app` | 坐标/控件点击、滑动、文本输入、系统按键、应用启动与列表 |
+| **批处理** | `batch` | 单次请求串联 `tap` / `swipe` / `key` / `sleep` 并在末尾统一看屏 |
 
-### 从旧双端口配置迁移（如 `MCP_PORT=18000`、`WEB_PORT=10080`）
+针对不同 AI 客户端的图片内联体积限制，启动时可通过 `--harness` 一键切换画质预设：
+- `standard`（默认均衡） · `agy`（Antigravity 专用，自适应 ≤9.5 KB 内联免二次读图） · `compact`（省流量） · `hd`（1280px 高清）
 
-- 端口解析优先级为 **`DROIDBOX_PORT` > `MCP_PORT` > `WEB_PORT` > `8080`**，仅发布一个端口：
-  - 若 `.env` 同时保留 `MCP_PORT=18000` 与 `WEB_PORT=10080` 且未设 `DROIDBOX_PORT`，实际端口取 **`18000`**（`/ui/`、`/mcp`、`/agent/v1/` 共用 `18000`），`WEB_PORT=10080` 不再生效；
-  - 若仅保留 `WEB_PORT=10080`，启动会被拒绝——**`10080` 属于浏览器 Fetch 禁用端口**。
-- 推荐迁移：在 `.env` 改为 `DROIDBOX_PORT=18000`（或 `8080` 等允许端口），删除旧 `MCP_PORT`/`WEB_PORT`，并将客户端地址更新为 `<origin>/ui/` 与 `<origin>/mcp`。
+MCP 客户端配置示例：
 
-### 升级步骤
-
-持久化数据位于 `./data/`（Core 注册表、ADB 密钥、Redroid 数据），升级容器不会清空数据：
-
-```bash
-# 预构建镜像：更新 .env 中的 VERSION 后拉取并重建
-docker compose --profile web pull
-docker compose --profile web up -d
-
-# 本地构建：更新代码后重新构建
-docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --profile web up --build -d
+```json
+{
+  "url": "http://<你的电脑局域网IP>:8080/mcp",
+  "headers": {
+    "Authorization": "Bearer <你的 MCP API Key>"
+  }
+}
 ```
 
-> **IME 测试签名与 v0.2.0 升级注意**：`core` 镜像每次全新构建都会在临时 `tmpfs` 中生成新的测试签名密钥（不落盘进镜像），且当前 Core 拒绝覆盖安装并严格校验设备上已安装 `io.droidbox.ime` 的 `versionCode:2`（`0.2.0`）与 APK SHA-256。从旧版 `versionCode:1` 升级或重建 `core` 镜像后，若旧 Redroid/设备仍保留先前安装的 `io.droidbox.ime`，IME 输入会返回 `incompatible_version` 或 `untrusted_apk`，需先卸载旧包（`adb uninstall io.droidbox.ime`）或重置一次性 Redroid 数据目录。
+</details>
 
-## 权限、安全与状态约束
+<details>
+<summary><strong>🐳 常用命令、Docker Compose、ADB / Redroid 与环境变量</strong></summary>
 
-- **单端口与访问边界**：`compose.yaml` 仅将 `DROIDBOX_PORT`（默认 `8080`）映射到 `127.0.0.1`，`web` 通过 `network_mode: service:core` 共享网络且仅监听容器回环 `127.0.0.1:8080`（Core 代理 `/ui/`）；内部管理口（`127.0.0.1:9000` 或 Agent 模式 Unix 套接字）与 ADB `5037` 不对外暴露。
-- **容器权限要求**：
-  - Redroid 示例需要 Linux 内核支持 Binder，并使用 `privileged: true` 运行 Android 容器。
-  - USB 示例仅适用于 Linux 宿主机，需挂载 `/dev/bus/usb` 并配置 `device_cgroup_rules: ["c 189:* rwm"]`。
-- **持久化状态**：
-  - `./data/core/devices.sqlite3` 保存设备稳定 ID、自定义名称、启停状态、别名以及 Agent 哈希凭据/MCP 令牌哈希；启用 Agent 模式时默认 TLS 证书 `agent.crt`/`agent.key`（`0600`）也保存在 `./data/core/`；
-  - `./data/adb` 挂载为 `/root/.android`，保存 ADB 密钥对（删除会导致物理机/TCP 设备要求重新授权）；
-  - `./data/apks` 以只读方式挂载为 `/opt/droidbox/apks:ro`，仅用于存放经 `DROIDBOX_INSTALL_APKS` 声明 SHA-256 的本地待装 APK（拒绝软链接，校验包名与 256 MiB 上限，禁止覆盖已安装应用）；
-  - `./data/redroid*` 保存 Redroid Android 用户数据。
-- **运行时状态与限制**：
-  - 人工接管租约保存在 Core 内存中（TTL 30 秒，Web 持续续期），接管期间 MCP 工具与文件传输返回 `423`；
-  - 文件传输仅限设备 `/storage/emulated/0/Download` 目录，单文件上限 `8 MiB`，不支持覆盖已有文件；
-  - ADB 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**（Agent 模式下只读请求超时返回 `agent_timeout` 而不中断会话，已下发变更结果不确定时则断开会话且不重放），由调用方先确认画面或 UI 状态；
-  - `input_text` 默认使用剪贴板。插入时按选区比对完整文本，焦点或选区不明确时可能拒绝或返回未知结果，请勿自动重试。Core 在内存中保留原文本，工作进程退出后仍会检查剪贴板，仅在内容仍匹配本次写入时尝试恢复。剪贴板不可读时拒绝写入。按目标启用的 DroidBox IME 已在 Android 15 Redroid 多行测试框中验证，测试签名仅限测试环境。
-  - 若更换传输连接后仍显示 `restore_pending`，请先在设备上恢复之前的键盘和启用列表。管理员可在内部管理接口向 `POST /devices/{id}/recover-ime` 提交当前连接的 `{"transport_id":"数字编号"}`。Core 只读核对 Android 用户、Android ID 和原键盘配置，验证成功后解除阻塞，不会在新连接上自动改写设置。
+```bash
+./droidbox doctor [--json]                  # 检测环境、网卡与推荐启动方式
+./droidbox up --mode native                 # 免 Docker 原生启动（可选 --ip / --port / --harness / --no-web / --adb）
+./droidbox up --mode docker                 # Docker Compose 模式启动（需 Compose >= 2.24.4）
+./droidbox status / logs / restart / stop   # 运行状态、日志与启停管理
+./droidbox login / pair / mcp-key           # 查看 Web 密码、生成配对链接、管理 MCP 密钥
+```
 
-## 进阶文档
+- **构建 Android Agent APK**：在 Linux / WSL 执行 `bash agent/build.sh`（需 JDK 21，产出 `agent/build/droidbox-agent-test.apk`）。
+- **Docker / Redroid / USB / 网络 ADB**：完整配置、GHCR 镜像与双端口迁移见 [跨平台快速部署指南](docs/deploy.md) 与 [设备与存储示例](docs/examples.md)。
 
-- [MCP 工具参考](docs/mcp-tools.md)：默认 11 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、应用管理与白名单安装、选择器/等待、`include_ui` 联合观察、手势与 IME 编辑器动作
-- [Android Agent 模式](docs/agent-mode.md)：独立/并存快速开始、APK 构建安装、TLS 证书与配对、权限/停止/撤销、能力对比与局域网排障
-- [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、快照校验失效机制与完整超时/限额表
-- [设备与存储示例](docs/examples.md)：单/多 Redroid、USB、TCP 接入与数据目录管理
-- [性能与持续压测](docs/performance-testing.md)：离线并发回归与隔离 Redroid 只读 MCP 压测说明
-- [故障排查](docs/troubleshooting.md)：Binder、ADB 授权、接管冲突、投屏与文件传输常见问题
+</details>
 
-## 上游组件与许可证说明
+### 📚 完整文档索引
 
-DroidBox 仓库**尚未选定项目自身的开源许可证**（当前不包含项目 `LICENSE` 文件）。项目运行与构建依赖以下上游组件，均遵循各自原许可证：
+| 文档 | 适合谁看 |
+| --- | --- |
+| **[AGENTS.md](AGENTS.md)** | 给 AI Agent 直接读取的 5 步自动部署与引导手册 |
+| **[跨平台快速部署指南](docs/deploy.md)** | Windows / macOS / Linux 原生部署、防火墙放行与全部命令 |
+| **[Android Agent 模式](docs/agent-mode.md)** | 手机端能力详解、APK 本地构建与 HTTPS 反向代理配置 |
+| **[MCP 工具参考](docs/mcp-tools.md)** | 12 个 MCP 工具的完整参数、返回值与错误码 |
+| **[内部架构与超时](docs/architecture.md)** | Core / Web / Worker 隔离设计与超时限额 |
+| **[设备与存储示例](docs/examples.md)** | Redroid、Linux USB 直通与网络 ADB 接入 |
+| **[故障排查](docs/troubleshooting.md)** | 配对、权限拦截、小米/澎湃 OS 受限设置与常见问题 |
 
-- **后端与 Android 构建（`backend/`、`ime/`、`agent/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`httpx`（BSD-3-Clause）、`websockets`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、`cryptography`（Apache-2.0 / BSD-3-Clause）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 与 Agent APK 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）、Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）与 ZXing Core 3.5.4（Apache-2.0，以 `agent/zxing.lock` 校验，用于 Agent 离线扫码）。
-- **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`、`qrcode.react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
-- **可选 Android 容器示例（`examples/`）**：`redroid/redroid`（Apache-2.0，基于 AOSP）。
+---
+
+## 📄 开源协议与致谢
+
+本项目采用 **[Apache License 2.0](LICENSE)** 开源（Copyright © 2026 RickT34）。你可以自由使用、修改和分发本项目代码，在二次分发时请保留原有版权声明与许可证文本。
+
+### 上游组件与依赖
+
+DroidBox 的运行与构建基于以下优秀的开源项目，各组件均遵循其原有许可证：
+
+- **后端与 MCP 服务（`backend/`）**
+  - [`mcp`](https://github.com/modelcontextprotocol/python-sdk) — MIT
+  - [`starlette`](https://github.com/encode/starlette) / [`uvicorn`](https://github.com/encode/uvicorn) / [`httpx`](https://github.com/encode/httpx) / [`websockets`](https://github.com/python-websockets/websockets) / [`lxml`](https://github.com/lxml/lxml) — BSD-3-Clause
+  - [`uiautomator2`](https://github.com/openatx/uiautomator2) / [`adbutils`](https://github.com/openatx/adbutils) — MIT
+  - [`pillow`](https://github.com/python-pillow/Pillow) — MIT-CMU
+  - [`cryptography`](https://github.com/pyca/cryptography) — Apache-2.0 / BSD-3-Clause
+  - [`uv`](https://github.com/astral-sh/uv) — Apache-2.0 / MIT
+- **Android Agent 与离线 IME（`agent/`、`ime/`）**
+  - [Android SDK / Platform Tools (`adb`、`aapt`)](https://developer.android.com/) — Apache-2.0
+  - [Kotlin](https://github.com/JetBrains/kotlin) — Apache-2.0
+  - [ZXing Core 3.5.4](https://github.com/zxing/zxing)（手机端离线二维码解码） — Apache-2.0
+  - [Eclipse Temurin JDK 21](https://adoptium.net/)（仅构建阶段） — GPL-2.0 with Classpath Exception
+- **Web 控制台（`web/`）**
+  - [React / React DOM](https://github.com/facebook/react) / [`esbuild`](https://github.com/evanw/esbuild) / [`ws`](https://github.com/websockets/ws) — MIT
+  - [Tango ADB (`@yume-chan/adb*`、`@yume-chan/scrcpy*`)](https://github.com/yume-chan/ya-webadb) — MIT
+  - [`lucide-react`](https://github.com/lucide-icons/lucide) / [`qrcode.react`](https://github.com/zpao/qrcode.react) — ISC
+  - [`Genymobile/scrcpy`](https://github.com/Genymobile/scrcpy)（`scrcpy-server` v3.3.3） — Apache-2.0
+- **可选容器示例（`examples/`）**
+  - [`redroid/redroid`](https://github.com/remote-android/redroid-doc) — Apache-2.0

@@ -1,8 +1,10 @@
 import base64
+import hmac
 import json
 import re
 
 from starlette.applications import Starlette
+from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
@@ -96,7 +98,7 @@ def pairing_routes(core, pairing):
     ]
 
 
-def build(core, *, pairing=None):
+def build(core, *, pairing=None, internal_token=None):
     async def failure(request, exc):
         if isinstance(exc, Error):
             return JSONResponse({"error": str(exc)}, status_code=exc.status)
@@ -166,7 +168,7 @@ def build(core, *, pairing=None):
                         headers={"Content-Disposition": "attachment", "Cache-Control": "no-store"})
 
     prefix = "/devices/{id}"
-    return Starlette(exception_handlers={Error: failure, OSError: failure}, routes=[
+    app = Starlette(exception_handlers={Error: failure, OSError: failure}, routes=[
         *pairing_routes(core, pairing),
         Route("/health", health),
         Route("/device_list", devices),
@@ -181,3 +183,15 @@ def build(core, *, pairing=None):
         Route(prefix + "/files", transfer),
         Route(prefix + "/files/{name}", transfer, methods=["GET", "PUT"]),
     ])
+    if internal_token is not None:
+        class InternalAuthMiddleware(BaseHTTPMiddleware):
+            async def dispatch(self, request, call_next):
+                if request.url.path == "/health" and request.method == "GET":
+                    return await call_next(request)
+                supplied = request.headers.get("x-droidbox-internal-token", "")
+                if not hmac.compare_digest(supplied, internal_token):
+                    return JSONResponse({"error": "unauthorized"}, status_code=401,
+                                        headers={"Cache-Control": "no-store"})
+                return await call_next(request)
+        app.add_middleware(InternalAuthMiddleware)
+    return app

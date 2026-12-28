@@ -245,3 +245,32 @@ test("WebSocket checks origin and route, startup failure releases lease", async 
   assert.equal(reason.toString(), "missing");
   assert.deepEqual(calls, ["takeover", "release"]);
 });
+
+test("native CORE_API_TOKEN authenticates loopback Core requests and enables pairing/keys", async t => {
+  const token = "t".repeat(43);
+  assert.equal(webOrigin({ CORE_API_TOKEN: token, DROIDBOX_AGENT_BIND: "192.168.1.8", DROIDBOX_PORT: "18099" }),
+    "http://192.168.1.8:18099");
+  let seen = [];
+  const local = createServer((req, res) => {
+    seen.push([req.method, req.url, req.headers["x-droidbox-internal-token"]]);
+    res.end(JSON.stringify({ ok: true }));
+  });
+  local.listen(0, "127.0.0.1");
+  await once(local, "listening");
+  t.after(() => local.close());
+  const base = "http://127.0.0.1:" + local.address().port;
+  const client = coreClient(base, undefined, token);
+  assert.equal(client.privateSocket, true);
+  const origin = await serve(t, client, "native-pass");
+  const headers = {
+    origin,
+    "X-DroidBox": "1",
+    authorization: "Basic " + Buffer.from("operator:native-pass").toString("base64"),
+  };
+  assert.equal((await fetch(origin + "/ui/api/pairing/options", { headers })).status, 200);
+  assert.equal((await fetch(origin + "/ui/api/mcp-keys", { headers })).status, 200);
+  assert.deepEqual(seen, [
+    ["GET", "/pairing/options", token],
+    ["GET", "/mcp-keys", token],
+  ]);
+});

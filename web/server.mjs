@@ -1,6 +1,8 @@
 import { createServer } from "node:http";
 import { readFile, writeFile } from "node:fs/promises";
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { coreClient, proxy } from "./core.mjs";
@@ -9,7 +11,7 @@ import { openScreen } from "./screen.mjs";
 import { serverBytes } from "./artifact.mjs";
 
 export function webOrigin(env = process.env) {
-  if (!env.CORE_API_SOCKET) return env.WEB_ORIGIN;
+  if (!env.CORE_API_SOCKET && !env.CORE_API_TOKEN) return env.WEB_ORIGIN;
   const url = env.DROIDBOX_PUBLIC_URL || env.DROIDBOX_AGENT_ORIGIN ||
     "http://" + (env.DROIDBOX_AGENT_BIND || "127.0.0.1") + ":" + (env.DROIDBOX_PORT || "8080");
   return new URL(url).origin;
@@ -84,18 +86,23 @@ export async function start() {
   try {
     jar = await serverBytes();
   } catch {
-    console.warn("scrcpy-server 3.3.3 missing or invalid. Run npm run build before streaming.");
+    if (process.env.DROIDBOX_NO_ADB !== "1") {
+      console.warn("scrcpy-server 3.3.3 missing or invalid. Run npm run build before streaming.");
+    }
   }
   let password;
-  if (process.env.CORE_API_SOCKET || process.env.DROIDBOX_WEB_AUTH === "1") {
+  const passwordFile = process.env.DROIDBOX_WEB_PASSWORD_FILE ||
+    (process.platform === "win32" ? join(tmpdir(), "droidbox-web-password") : "/tmp/droidbox-web-password");
+  if (process.env.CORE_API_SOCKET || process.env.CORE_API_TOKEN || process.env.DROIDBOX_WEB_AUTH === "1") {
     password = randomBytes(24).toString("base64url");
-    await writeFile("/tmp/droidbox-web-password", password + "\n", { mode: 0o600 });
+    await writeFile(passwordFile, password + "\n", { mode: 0o600 });
   }
   const { server, sockets } = dashboard(coreClient(), (binding, control, signal) => {
     if (!jar) throw new Error("missing-server");
     return openScreen(binding, control, signal, jar);
   }, password);
-  server.listen(8080, process.env.HOST ?? "127.0.0.1");
+  const webPort = Number(process.env.DROIDBOX_WEB_PORT || 8080);
+  server.listen(webPort, process.env.HOST ?? "127.0.0.1");
   function shutdown() {
     server.close();
     for (const ws of sockets.clients) ws.terminate();

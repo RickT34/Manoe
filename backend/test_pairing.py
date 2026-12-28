@@ -150,3 +150,53 @@ async def test_web_mcp_api_keys_lifecycle(clients):
     assert (await web.delete("/mcp-keys/invalid")).status_code == 404
     assert (await web.get("/mcp-keys")).json() == {"keys": []}
     assert (await phone.get("/mcp-keys")).status_code == 404
+
+
+async def test_internal_token_protects_native_management_api(tmp_path):
+    core = Core(tmp_path / "devices.sqlite3", adb_enabled=False, agents=True)
+    origin = "http://192.168.1.10:18099"
+    token = "x" * 43
+    app = http.build(core, pairing=(origin, None, None), internal_token=token)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:9000")
+    assert (await client.get("/health")).status_code == 200
+    for path in ("/devices", "/pairing/options", "/mcp-keys"):
+        assert (await client.get(path)).status_code == 401
+        assert (await client.get(path, headers={"X-DroidBox-Internal-Token": "wrong"})).status_code == 401
+    auth = {"X-DroidBox-Internal-Token": token}
+    assert (await client.get("/pairing/options", headers=auth)).json() == {"adb": False, "agent": True}
+    created = await client.post("/mcp-keys", json={"name": "win-cli"}, headers=auth)
+    assert created.status_code == 201
+    key_id = created.json()["id"]
+    assert len((await client.get("/mcp-keys", headers=auth)).json()["keys"]) == 1
+    assert (await client.delete("/mcp-keys/" + key_id, headers=auth)).status_code == 200
+
+
+def test_agent_cli_mcp_key_commands(tmp_path, monkeypatch, capsys):
+    import json
+    import sys
+    from droidbox import agent_cli
+
+    monkeypatch.setenv("DROIDBOX_DATA", str(tmp_path))
+    monkeypatch.setenv("DROIDBOX_AGENT_MODE", "1")
+    monkeypatch.setenv("DROIDBOX_AGENT_BIND", "192.168.1.20")
+    monkeypatch.setenv("DROIDBOX_PORT", "18080")
+    monkeypatch.delenv("DROIDBOX_PUBLIC_URL", raising=False)
+    monkeypatch.delenv("DROIDBOX_AGENT_ORIGIN", raising=False)
+
+    monkeypatch.setattr(sys, "argv", ["agent_cli", "mcp-key-create", "--name", "agy-win", "--json"])
+    agent_cli.main()
+    created = json.loads(capsys.readouterr().out)
+    assert created["name"] == "agy-win"
+    assert created["mcp_url"] == "http://192.168.1.20:18080/mcp"
+    assert len(created["token"]) == 43
+
+    monkeypatch.setattr(sys, "argv", ["agent_cli", "mcp-key-list", "--json"])
+    agent_cli.main()
+    listed = json.loads(capsys.readouterr().out)
+    assert [k["id"] for k in listed["keys"]] == [created["id"]]
+
+    monkeypatch.setattr(sys, "argv", ["agent_cli", "mcp-key-revoke", created["id"]])
+    agent_cli.main()
+    monkeypatch.setattr(sys, "argv", ["agent_cli", "mcp-key-list", "--json"])
+    agent_cli.main()
+    assert json.loads(capsys.readouterr().out) == {"keys": []}

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import secrets
 import socket
 import subprocess
@@ -50,6 +51,39 @@ class Error(Exception):
 
 class Worker:
     def __init__(self, transport_id):
+        if sys.platform == "win32":
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen(1)
+            listener.settimeout(5)
+            port = listener.getsockname()[1]
+            token = secrets.token_hex(32)
+            env = {**os.environ, "DROIDBOX_WORKER_TOKEN": token}
+            self.process = subprocess.Popen(
+                [sys.executable, "-m", "droidbox.worker", transport_id, f"tcp:{port}"],
+                env=env, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            try:
+                conn, _ = listener.accept()
+                conn.settimeout(5)
+                auth = b""
+                while not auth.endswith(b"\n") and len(auth) < 128:
+                    chunk = conn.recv(128)
+                    if not chunk:
+                        break
+                    auth += chunk
+                if auth.decode("ascii", "ignore").strip() != token:
+                    conn.close()
+                    raise ConnectionError("worker handshake failed")
+                conn.setblocking(False)
+                self.sock = conn
+            except Exception:
+                self.process.kill()
+                raise
+            finally:
+                listener.close()
+            return
         self.sock, child = socket.socketpair()
         self.sock.setblocking(False)
         with child:

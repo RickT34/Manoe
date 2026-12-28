@@ -300,9 +300,16 @@ class Credentials:
 
 
 def main():
+    import json
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["pair", "mcp-token", "mcp-test-token", "revoke", "check-tls"])
-    parser.add_argument("device_id", nargs="?")
+    parser.add_argument("action", choices=[
+        "pair", "mcp-token", "mcp-test-token", "revoke", "check-tls",
+        "mcp-key-create", "mcp-key-list", "mcp-key-revoke",
+    ])
+    parser.add_argument("target", nargs="?")
+    parser.add_argument("--name")
+    parser.add_argument("--ttl", type=int)
+    parser.add_argument("--json", action="store_true", dest="as_json")
     args = parser.parse_args()
     origin = configured_origin(os.environ)
     if not origin:
@@ -315,6 +322,7 @@ def main():
         elif (directory / "devices.sqlite3").is_file():
             Credentials(sqlite3.connect(directory / "devices.sqlite3")).check_migration()
         return
+    directory.mkdir(parents=True, exist_ok=True)
     store = Credentials(sqlite3.connect(directory / "devices.sqlite3"))
     if args.action == "pair":
         cert, key = certificates(directory, origin) if os.getenv("DROIDBOX_AGENT_ORIGIN") else (None, None)
@@ -323,7 +331,27 @@ def main():
         print(store.rotate())
     elif args.action == "mcp-test-token":
         print(store.issue_test_token())
-    elif not store.revoke(args.device_id):
+    elif args.action == "mcp-key-create":
+        name = args.name or args.target
+        if not name:
+            parser.error("mcp-key-create requires --name <label>")
+        created = store.create_mcp_key(name, args.ttl)
+        if args.as_json:
+            print(json.dumps({**created, "mcp_url": f"{origin}/mcp"}, ensure_ascii=False))
+        else:
+            print(created["token"])
+    elif args.action == "mcp-key-list":
+        rows = store.list_mcp_keys()
+        if args.as_json:
+            print(json.dumps({"keys": rows}, ensure_ascii=False))
+        else:
+            for row in rows:
+                status = "expired" if row["expired"] else "active"
+                print(f"{row['id']}\t{row['name']}\t{row['prefix']}...\t{status}")
+    elif args.action == "mcp-key-revoke":
+        if not args.target or not store.revoke_mcp_key(args.target):
+            parser.error("unknown mcp key")
+    elif not args.target or not store.revoke(args.target):
         parser.error("unknown agent")
 
 

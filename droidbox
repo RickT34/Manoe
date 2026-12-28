@@ -1,13 +1,22 @@
 #!/usr/bin/env python3
-"""Launch the local checkout with one Agent, MCP and Web address."""
+"""Cross-platform launcher for DroidBox (native Python/Node or Docker Compose)."""
 import argparse
 import ipaddress
 import json
 import os
 from pathlib import Path
+import platform
 import re
+import secrets
+import shutil
+import signal
+import socket
+import sqlite3
 import subprocess
 import sys
+import time
+from urllib.error import URLError
+from urllib.request import urlopen
 
 
 ROOT = Path(__file__).resolve().parent
@@ -16,6 +25,14 @@ from droidbox.public import origin, port
 
 COMPOSE = ["docker", "compose"]
 PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
+RUN_DIR = Path(os.environ.get("DROIDBOX_RUN_DIR") or (ROOT / "data" / "run"))
+NATIVE_STATE = RUN_DIR / "native.json"
+ENV_KEYS = (
+    "DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_PUBLIC_URL", "WEB_ORIGIN",
+    "DROIDBOX_TLS_CERT", "DROIDBOX_TLS_KEY", "DROIDBOX_PORT", "MCP_PORT", "WEB_PORT",
+    "DROIDBOX_NO_ADB", "ADB_ADDRESSES", "DROIDBOX_HARNESS", "DROIDBOX_MAX_IMAGE_BYTES",
+    "DROIDBOX_IME_TARGETS", "DROIDBOX_LEGACY_TOOLS", "DROIDBOX_INSTALL_APKS",
+)
 
 
 def lan_ip(value):
@@ -43,18 +60,138 @@ def candidates(interfaces):
     return sorted(found)
 
 
+def macos_candidates(ifconfig_output):
+    found = set()
+    current = None
+    active = False
+    ips = []
+
+    def flush():
+        if current and active and re.fullmatch(r"en\d+", current):
+            for ip in ips:
+                if lan_ip(ip):
+                    found.add(ip)
+
+    for line in ifconfig_output.splitlines():
+        if line and not line[0].isspace():
+            flush()
+            current = line.split(":", 1)[0].strip()
+            active = False
+            ips = []
+            continue
+        stripped = line.strip()
+        if stripped == "status: active":
+            active = True
+        elif stripped.startswith("inet "):
+            parts = stripped.split()
+            if len(parts) >= 2:
+                ips.append(parts[1])
+    flush()
+    return sorted(found)
+
+
+def windows_candidates(ipconfig_output):
+    found = set()
+    ignore = False
+    for line in ipconfig_output.splitlines():
+        if line and not line[0].isspace() and line.rstrip().endswith(":"):
+            lower = line.lower()
+            ignore = any(k in lower for k in ("wsl", "hyper-v", "vethernet", "vmware", "virtualbox", "docker", "loopback", "tunnel", "bluetooth"))
+            continue
+        if ignore:
+            continue
+        if "ipv4" in line.lower():
+            match = re.search(r"(\d{1,3}(?:\.\d{1,3}){3})", line)
+            if match and lan_ip(match.group(1)):
+                found.add(match.group(1))
+    return sorted(found)
+
+
+def probe_route_ip():
+    for target in ("192.0.2.1", "10.255.255.254"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect((target, 80))
+                addr = sock.getsockname()[0]
+                if lan_ip(addr):
+                    return addr
+        except OSError:
+            pass
+    return None
+
+
+def detect_lan_ips():
+    if sys.platform.startswith("linux"):
+        try:
+            # Some iproute2 versions omit link_type with -4. Filter IPv4 in candidates().
+            rows = json.loads(subprocess.check_output(["ip", "-j", "addr", "show", "up"]))
+            ips = candidates(rows)
+            if ips:
+                return ips
+        except (OSError, subprocess.CalledProcessError, ValueError):
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["ifconfig"], text=True)
+            ips = macos_candidates(out)
+            if ips:
+                return ips
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    elif sys.platform == "win32":
+        routed = probe_route_ip()
+        try:
+            out = subprocess.check_output(["ipconfig"], text=True, errors="ignore")
+            ips = windows_candidates(out)
+            if routed and routed in ips:
+                return [routed]
+            if ips:
+                return ips
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        if routed:
+            return [routed]
+    routed = probe_route_ip()
+    return [routed] if routed else []
+
+
 def choose_ip():
-    try:
-        # Some iproute2 versions omit link_type with -4. Filter IPv4 in candidates().
-        rows = json.loads(subprocess.check_output(["ip", "-j", "addr", "show", "up"]))
-        ips = candidates(rows)
-    except (OSError, subprocess.CalledProcessError):
-        ips = []
+    if sys.platform.startswith("linux"):
+        try:
+            # Keep exact Linux iproute2 behavior so multi-NIC ambiguity is always surfaced.
+            rows = json.loads(subprocess.check_output(["ip", "-j", "addr", "show", "up"]))
+            ips = candidates(rows)
+        except (OSError, subprocess.CalledProcessError):
+            routed = probe_route_ip()
+            ips = [routed] if routed else []
+    else:
+        ips = detect_lan_ips()
     if len(ips) > 1:
         raise SystemExit("发现多个局域网地址，请使用 --ip 选择一个：" + "、".join(ips))
     if not ips:
         raise SystemExit("未找到可用网卡，请使用 --ip 指定本机的局域网 IPv4 地址。")
     return ips[0]
+
+
+def read_dotenv(path=None):
+    target = Path(path) if path else ROOT / ".env"
+    values = {}
+    if target.is_file():
+        for raw in target.read_text(encoding="utf-8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key:
+                values[key] = value
+    result = {}
+    for key in ENV_KEYS:
+        result[key] = os.environ.get(key) if key in os.environ else values.get(key, "")
+    return result
 
 
 def config(command, env, source=None):
@@ -65,31 +202,35 @@ def config(command, env, source=None):
 
 def settings():
     # Let Compose handle .env interpolation and shell precedence without sourcing it.
-    keys = ("DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_PUBLIC_URL", "WEB_ORIGIN",
-            "DROIDBOX_TLS_CERT", "DROIDBOX_TLS_KEY", "DROIDBOX_PORT", "MCP_PORT", "WEB_PORT",
-            "DROIDBOX_NO_ADB", "ADB_ADDRESSES", "DROIDBOX_HARNESS", "DROIDBOX_MAX_IMAGE_BYTES")
-    variables = {key: "$" + "{" + key + ":-}" for key in keys}
+    variables = {key: "$" + "{" + key + ":-}" for key in ENV_KEYS}
     source = json.dumps({"services": {"probe": {"image": "scratch", "environment": variables}}})
     return config(COMPOSE + ["-f", "-"], os.environ, source)["probe"]["environment"]
 
 
-def options(values, ip, override, harness=None):
-    proxy = values.get("DROIDBOX_PUBLIC_URL")
-    bind = ip or values.get("DROIDBOX_AGENT_BIND") or ("127.0.0.1" if proxy else choose_ip())
+def options(values, ip, override, harness=None, port_override=None, adb=False):
+    merged = dict(values)
+    if port_override:
+        merged["DROIDBOX_PORT"] = str(port_override)
+    proxy = merged.get("DROIDBOX_PUBLIC_URL")
+    bind = ip or merged.get("DROIDBOX_AGENT_BIND") or ("127.0.0.1" if proxy else choose_ip())
     if not lan_ip(bind) and not (proxy and bind == "127.0.0.1"):
         raise SystemExit("请通过 --ip 指定私有局域网 IPv4 地址。")
     try:
-        result = dict(DROIDBOX_AGENT_BIND=bind, DROIDBOX_PORT=port(values), DROIDBOX_AGENT_MODE="1",
-                      DROIDBOX_AGENT_ORIGIN=values.get("DROIDBOX_AGENT_ORIGIN") or "",
+        result = dict(DROIDBOX_AGENT_BIND=bind, DROIDBOX_PORT=port(merged), DROIDBOX_AGENT_MODE="1",
+                      DROIDBOX_AGENT_ORIGIN=merged.get("DROIDBOX_AGENT_ORIGIN") or "",
                       DROIDBOX_PUBLIC_URL=proxy or "")
-        origin({**values, **result})
+        origin({**merged, **result})
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     if harness:
         result["DROIDBOX_HARNESS"] = harness
-    elif values.get("DROIDBOX_HARNESS"):
-        result["DROIDBOX_HARNESS"] = values["DROIDBOX_HARNESS"]
-    if not override and not values.get("ADB_ADDRESSES") and not values.get("DROIDBOX_NO_ADB"):
+    elif merged.get("DROIDBOX_HARNESS"):
+        result["DROIDBOX_HARNESS"] = merged["DROIDBOX_HARNESS"]
+    if merged.get("DROIDBOX_MAX_IMAGE_BYTES"):
+        result["DROIDBOX_MAX_IMAGE_BYTES"] = merged["DROIDBOX_MAX_IMAGE_BYTES"]
+    if adb:
+        result["DROIDBOX_NO_ADB"] = "0"
+    elif not override and not merged.get("ADB_ADDRESSES") and not merged.get("DROIDBOX_NO_ADB"):
         result["DROIDBOX_NO_ADB"] = "1"
     return result
 
@@ -108,29 +249,616 @@ def launch(cmd, env, restart):
                    env=env, check=True)
 
 
+# --- Cross-platform runtime helpers ---
+
+def _version_tuple(text):
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text or "")
+    if not match:
+        return None
+    return tuple(int(part or 0) for part in match.groups())
+
+
+def _cmd_version(cmd):
+    try:
+        out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True, timeout=5)
+        return out.strip().splitlines()[0] if out.strip() else ""
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def docker_compose_ready():
+    if not shutil.which("docker"):
+        return False
+    try:
+        subprocess.run([*COMPOSE, "version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5, check=True)
+        subprocess.run(["docker", "info"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5, check=True)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def venv_python():
+    rel = Path("Scripts/python.exe") if sys.platform == "win32" else Path("bin/python")
+    return ROOT / "backend" / ".venv" / rel
+
+
+def pid_alive(pid):
+    if not isinstance(pid, int) or pid <= 0:
+        return False
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+                stderr=subprocess.DEVNULL, text=True, errors="ignore", timeout=5,
+            )
+            return str(pid) in out
+        except (OSError, subprocess.SubprocessError):
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def terminate_pid(pid):
+    if not pid_alive(pid):
+        return
+    if sys.platform == "win32":
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        return
+    deadline = time.monotonic() + 6
+    while time.monotonic() < deadline:
+        if not pid_alive(pid):
+            return
+        time.sleep(0.1)
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def load_native_state():
+    if not NATIVE_STATE.is_file():
+        return None
+    try:
+        return json.loads(NATIVE_STATE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def pick_free_port(exclude=()):
+    excluded = set(exclude)
+    for _ in range(32):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            candidate = sock.getsockname()[1]
+            if candidate not in excluded:
+                return candidate
+    raise SystemExit("无法分配空闲本地端口。")
+
+
+def check_http_health(url, timeout=1.5):
+    try:
+        with urlopen(url, timeout=timeout) as resp:
+            return resp.status == 200
+    except (URLError, OSError, TimeoutError):
+        return False
+
+
+def check_tcp_open(host, port_num, timeout=0.5):
+    try:
+        with socket.create_connection((host, port_num), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def tail_file(path, lines=30):
+    p = Path(path)
+    if not p.is_file():
+        return ""
+    content = p.read_text(encoding="utf-8", errors="ignore").splitlines()
+    return "\n".join(content[-lines:])
+
+
+def ensure_backend_env():
+    backend_dir = ROOT / "backend"
+    py = venv_python()
+    uv = shutil.which("uv")
+    if uv:
+        subprocess.run([uv, "sync", "--locked", "--no-dev", "--inexact"], cwd=backend_dir, check=True)
+        if py.is_file():
+            return py
+    if sys.version_info < (3, 11):
+        raise SystemExit("原生模式需要 Python >= 3.11 或安装 uv (https://docs.astral.sh/uv/)。")
+    if not py.is_file():
+        subprocess.run([sys.executable, "-m", "venv", str(backend_dir / ".venv")], check=True)
+    probe = subprocess.run([str(py), "-c", "import mcp, starlette, uvicorn, PIL, lxml, cryptography, httpx, websockets"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if probe.returncode != 0:
+        import tomllib
+        data = tomllib.loads((backend_dir / "pyproject.toml").read_text(encoding="utf-8"))
+        deps = data["project"]["dependencies"]
+        subprocess.run([str(py), "-m", "pip", "install", "--upgrade", *deps], check=True)
+    return py
+
+
+def node_ready():
+    node = shutil.which("node")
+    npm = shutil.which("npm")
+    if not node or not npm:
+        return False, None
+    ver = _cmd_version([node, "--version"])
+    parsed = _version_tuple(ver)
+    return bool(parsed and parsed >= (22, 0, 0)), ver
+
+
+def ensure_web_build(force=False):
+    web_dir = ROOT / "web"
+    npm = shutil.which("npm")
+    if not (web_dir / "node_modules").is_dir():
+        cmd = [npm, "ci"] if (web_dir / "package-lock.json").is_file() else [npm, "install"]
+        subprocess.run(cmd, cwd=web_dir, check=True)
+    if force or not (web_dir / "dist" / "app.js").is_file():
+        subprocess.run([npm, "run", "build"], cwd=web_dir, check=True)
+
+
+def spawn_detached(cmd, cwd, env, log_path):
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    kwargs = {"cwd": cwd, "env": env, "stdin": subprocess.DEVNULL}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        )
+    else:
+        kwargs["start_new_session"] = True
+    with open(log_path, "ab") as log_file:
+        proc = subprocess.Popen(cmd, stdout=log_file, stderr=subprocess.STDOUT, **kwargs)
+    return proc.pid
+
+
+def stop_native():
+    state = load_native_state()
+    if not state:
+        return False
+    for key in ("web_pid", "core_pid"):
+        pid = state.get(key)
+        if pid:
+            terminate_pid(pid)
+    pw = state.get("password_file")
+    if pw:
+        try:
+            Path(pw).unlink(missing_ok=True)
+        except OSError:
+            pass
+    try:
+        NATIVE_STATE.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return True
+
+
+def native_up(args):
+    values = read_dotenv()
+    opts = options(values, args.ip, False, args.harness, port_override=args.port, adb=args.adb)
+    public = origin({**values, **opts})
+    if public.startswith("http://"):
+        print("仅限可信局域网，HTTP 会明文传输凭据和画面。")
+    use_web = not args.no_web
+    has_node, node_ver = node_ready()
+    if use_web and not has_node:
+        use_web = False
+        print(f"提示：未检测到 Node.js >= 22（当前：{node_ver or '未安装'}），已切换为纯 Core 无界面模式（可用 pair / mcp-key 命令完成配对与接入）。")
+    if args.dry_run:
+        print("Dry run", args.action, "native", public)
+        if use_web:
+            print(f"Web {public}/ui/")
+        print(f"MCP {public}/mcp")
+        return
+
+    existing = load_native_state()
+    if existing and pid_alive(existing.get("core_pid")):
+        if args.action == "restart":
+            stop_native()
+        else:
+            print("DroidBox 原生服务已在运行（如需重建/应用新配置请执行 restart）。")
+            if existing.get("web_enabled"):
+                print(f"Web {existing['public']}/ui/")
+            print(f"MCP {existing['public']}/mcp")
+            return
+    elif existing:
+        stop_native()
+
+    py = ensure_backend_env()
+    if use_web:
+        ensure_web_build(force=args.action == "restart")
+
+    data_dir = Path(os.environ.get("DROIDBOX_DATA") or (ROOT / "data" / "core"))
+    data_dir.mkdir(parents=True, exist_ok=True)
+    RUN_DIR.mkdir(parents=True, exist_ok=True)
+    if sys.platform != "win32":
+        os.chmod(RUN_DIR, 0o700)
+
+    pub_port = int(opts["DROIDBOX_PORT"])
+    core_api_port = pick_free_port(exclude={pub_port})
+    web_port = pick_free_port(exclude={pub_port, core_api_port})
+    api_token = secrets.token_urlsafe(32)
+    password_file = RUN_DIR / "web-password"
+    password_file.unlink(missing_ok=True)
+
+    base_env = {**os.environ, **values, **opts}
+    core_env = {
+        **base_env,
+        "DROIDBOX_DATA": str(data_dir),
+        "DROIDBOX_AGENT_LISTEN": opts["DROIDBOX_AGENT_BIND"],
+        "DROIDBOX_LISTEN_PORT": str(pub_port),
+        "DROIDBOX_WEB_PROXY": "1" if use_web else "0",
+        "DROIDBOX_WEB_PORT": str(web_port),
+        "CORE_API_PORT": str(core_api_port),
+        "CORE_API_TOKEN": api_token,
+    }
+    probe = subprocess.run([str(py), "-m", "droidbox.agent_cli", "check-tls"],
+                           cwd=ROOT / "backend", env=core_env)
+    if probe.returncode == 78:
+        raise SystemExit("Agent 配置校验失败。请检查旧版 TLS 证书 SAN 和已配对设备，或移除冲突的配置。")
+    probe.check_returncode()
+
+    if core_env.get("DROIDBOX_NO_ADB") != "1":
+        adb = shutil.which("adb")
+        if adb:
+            subprocess.run([adb, "start-server"], stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=10)
+        else:
+            print("提示：未找到 adb，仅启用 Agent 模式。如需 ADB 请安装 Android Platform Tools。")
+            core_env["DROIDBOX_NO_ADB"] = "1"
+
+    core_log = RUN_DIR / "core.log"
+    web_log = RUN_DIR / "web.log"
+    core_pid = spawn_detached([str(py), "app.py"], ROOT / "backend", core_env, core_log)
+    deadline = time.monotonic() + 20
+    health_url = f"http://127.0.0.1:{core_api_port}/health"
+    while time.monotonic() < deadline:
+        if not pid_alive(core_pid):
+            raise SystemExit("Core 启动失败，最近日志：\n" + tail_file(core_log, 40))
+        if check_http_health(health_url):
+            break
+        time.sleep(0.2)
+    else:
+        terminate_pid(core_pid)
+        raise SystemExit("Core 健康检查超时，最近日志：\n" + tail_file(core_log, 40))
+
+    web_pid = None
+    if use_web:
+        web_env = {
+            **base_env,
+            "HOST": "127.0.0.1",
+            "DROIDBOX_WEB_PORT": str(web_port),
+            "DROIDBOX_WEB_AUTH": "1",
+            "DROIDBOX_WEB_PASSWORD_FILE": str(password_file),
+            "CORE_API_URL": f"http://127.0.0.1:{core_api_port}",
+            "CORE_API_TOKEN": api_token,
+            "ADB_SERVER_SOCKET": "tcp:127.0.0.1:5037",
+        }
+        web_pid = spawn_detached([shutil.which("node"), "server.mjs"], ROOT / "web", web_env, web_log)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            if not pid_alive(web_pid):
+                terminate_pid(core_pid)
+                raise SystemExit("Web 启动失败，最近日志：\n" + tail_file(web_log, 40))
+            if password_file.is_file() and check_tcp_open("127.0.0.1", web_port):
+                break
+            time.sleep(0.2)
+        else:
+            terminate_pid(web_pid)
+            terminate_pid(core_pid)
+            raise SystemExit("Web 启动超时，最近日志：\n" + tail_file(web_log, 40))
+
+    state = {
+        "mode": "native",
+        "public": public,
+        "bind": opts["DROIDBOX_AGENT_BIND"],
+        "port": pub_port,
+        "core_pid": core_pid,
+        "web_pid": web_pid,
+        "core_api_port": core_api_port,
+        "web_port": web_port if use_web else None,
+        "web_enabled": use_web,
+        "harness": opts.get("DROIDBOX_HARNESS", "standard"),
+        "no_adb": core_env.get("DROIDBOX_NO_ADB", "1") == "1",
+        "data_dir": str(data_dir),
+        "password_file": str(password_file) if use_web else None,
+        "core_log": str(core_log),
+        "web_log": str(web_log) if use_web else None,
+        "started_at": int(time.time()),
+    }
+    NATIVE_STATE.write_text(json.dumps(state, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if use_web:
+        print(f"Web {public}/ui/")
+    print(f"MCP {public}/mcp")
+    launcher_hint = "droidbox.cmd" if sys.platform == "win32" else "./droidbox"
+    if use_web:
+        print(f"在本机终端运行 {launcher_hint} login 查看 Web 登录密码。")
+    print(f"运行 {launcher_hint} pair 获取手机配对链接，或 {launcher_hint} mcp-key create --name <client> 创建 MCP API Key。")
+
+
+def paired_devices_summary(data_dir):
+    db_path = Path(data_dir) / "devices.sqlite3"
+    if not db_path.is_file():
+        return {"agent_devices": 0, "mcp_keys": 0}
+    try:
+        conn = sqlite3.connect(db_path)
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        agents = conn.execute("SELECT COUNT(*) FROM agent_devices").fetchone()[0] if "agent_devices" in tables else 0
+        keys = conn.execute("SELECT COUNT(*) FROM mcp_keys").fetchone()[0] if "mcp_keys" in tables else 0
+        conn.close()
+        return {"agent_devices": agents, "mcp_keys": keys}
+    except sqlite3.Error:
+        return {"agent_devices": 0, "mcp_keys": 0}
+
+
+def cmd_doctor(as_json=False):
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    py_ok = sys.version_info >= (3, 11)
+    uv_path = shutil.which("uv")
+    uv_ver = _cmd_version([uv_path, "--version"]) if uv_path else None
+    has_node, node_ver = node_ready()
+    docker_ok = docker_compose_ready()
+    adb_path = shutil.which("adb")
+    java_path = shutil.which("java")
+    ips = detect_lan_ips()
+    apk = ROOT / "agent" / "build" / "droidbox-agent-test.apk"
+    override = any((ROOT / f).is_file() for f in ("compose.override.yaml", "compose.override.yml"))
+    state = load_native_state()
+    native_running = bool(state and pid_alive(state.get("core_pid")))
+
+    if override and docker_ok:
+        recommended_mode = "docker"
+    elif py_ok or uv_path:
+        recommended_mode = "native"
+    elif docker_ok:
+        recommended_mode = "docker"
+    else:
+        recommended_mode = "install_python_or_uv"
+
+    cmd_prefix = "droidbox.cmd" if sys.platform == "win32" else "./droidbox"
+    ip_arg = f" --ip {ips[0]}" if len(ips) > 1 else ("" if len(ips) == 1 else " --ip <LAN_IPV4>")
+    if recommended_mode == "native":
+        rec_cmd = f"{cmd_prefix} up --mode native{ip_arg}" + ("" if has_node else " --no-web")
+    elif recommended_mode == "docker":
+        rec_cmd = f"{cmd_prefix} up --mode docker{ip_arg}"
+    else:
+        rec_cmd = "Install uv (https://docs.astral.sh/uv/) or Python >= 3.11"
+
+    warnings = []
+    if not has_node and recommended_mode == "native":
+        warnings.append("Node.js >= 22 未安装：仍可用纯 Core 无界面模式运行（--no-web），安装 Node 22+ 可开启 Web 控制台。")
+    if not ips:
+        warnings.append("未自动检测到私有局域网 IPv4，启动时请显式传 --ip <LAN_IPV4>。")
+    if len(ips) > 1:
+        warnings.append("检测到多个私有局域网 IPv4，启动时请使用 --ip 指定手机同一网段的地址。")
+    if sys.platform == "win32":
+        warnings.append("Windows 防火墙可能拦截局域网入站端口（默认 8080），如手机配对超时请放行专用网络入站 TCP。")
+
+    report = {
+        "os": sys.platform,
+        "arch": platform.machine(),
+        "python": {"version": py_ver, "ok": py_ok},
+        "uv": {"installed": bool(uv_path), "version": uv_ver},
+        "node": {"ok": has_node, "version": node_ver},
+        "docker_compose": {"ready": docker_ok},
+        "adb": {"installed": bool(adb_path)},
+        "java": {"installed": bool(java_path)},
+        "lan_ips": ips,
+        "apk": {"exists": apk.is_file(), "path": str(apk)},
+        "running": {
+            "native": native_running,
+            "public": state.get("public") if native_running else None,
+        },
+        "recommended_mode": recommended_mode,
+        "recommended_command": rec_cmd,
+        "warnings": warnings,
+    }
+    if as_json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        return
+    print(f"OS:             {report['os']} ({report['arch']})")
+    print(f"Python:         {py_ver} ({'OK' if py_ok else '需要 >= 3.11'})")
+    print(f"uv:             {uv_ver or '未安装'}")
+    print(f"Node.js:        {node_ver or '未安装'} ({'OK' if has_node else '可选，Web 控制台需要 >= 22'})")
+    print(f"Docker Compose: {'就绪' if docker_ok else '未安装或未启动（原生模式无需 Docker）'}")
+    print(f"ADB:            {'已安装' if adb_path else '未安装（Agent 模式无需 ADB）'}")
+    print(f"LAN IPv4:       {', '.join(ips) if ips else '未检测到'}")
+    print(f"Agent APK:      {apk if apk.is_file() else '未在本地构建（可从 Release 下载或在 Linux 运行 bash agent/build.sh）'}")
+    print(f"推荐部署方式:   {recommended_mode}")
+    print(f"建议启动命令:   {rec_cmd}")
+    for warn in warnings:
+        print(f"注意: {warn}")
+
+
+def cmd_status(as_json=False):
+    state = load_native_state()
+    if state:
+        core_ok = pid_alive(state.get("core_pid")) and check_http_health(
+            f"http://127.0.0.1:{state['core_api_port']}/health"
+        )
+        web_ok = (bool(state.get("web_enabled")) and pid_alive(state.get("web_pid"))
+                  and check_tcp_open("127.0.0.1", state["web_port"]))
+        counts = paired_devices_summary(state["data_dir"])
+        info = {
+            "mode": "native",
+            "running": core_ok,
+            "core_healthy": core_ok,
+            "web_healthy": web_ok if state.get("web_enabled") else None,
+            "public": state["public"],
+            "mcp_url": state["public"] + "/mcp",
+            "web_url": (state["public"] + "/ui/") if state.get("web_enabled") else None,
+            "harness": state.get("harness", "standard"),
+            **counts,
+        }
+        if as_json:
+            print(json.dumps(info, indent=2, ensure_ascii=False))
+        else:
+            print(f"模式:       native ({'运行中' if core_ok else '已停止/异常'})")
+            print(f"MCP:        {info['mcp_url']}")
+            if info["web_url"]:
+                print(f"Web:        {info['web_url']} ({'正常' if web_ok else '异常'})")
+            print(f"Harness:    {info['harness']}")
+            print(f"已配对设备: {counts['agent_devices']} | MCP 密钥: {counts['mcp_keys']}")
+        return
+    info = {"mode": "stopped", "running": False}
+    if as_json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+    else:
+        print("DroidBox 原生服务未运行（如使用 Docker Compose，请执行 docker compose ps 查看）。")
+
+
+def run_agent_cli(cli_args, mode="auto"):
+    state = load_native_state()
+    use_native = mode == "native" or (mode == "auto" and state is not None)
+    if use_native:
+        py = venv_python()
+        if not py.is_file():
+            raise SystemExit("未找到 backend/.venv，请先运行 up --mode native。")
+        values = read_dotenv()
+        data_dir = Path(state["data_dir"]) if state else Path(os.environ.get("DROIDBOX_DATA") or (ROOT / "data" / "core"))
+        env = {**os.environ, **values, "DROIDBOX_DATA": str(data_dir), "DROIDBOX_AGENT_MODE": "1"}
+        if state:
+            env["DROIDBOX_AGENT_BIND"] = state["bind"]
+            env["DROIDBOX_PORT"] = str(state["port"])
+        elif not env.get("DROIDBOX_AGENT_BIND") and not env.get("DROIDBOX_PUBLIC_URL"):
+            env["DROIDBOX_AGENT_BIND"] = choose_ip()
+        return subprocess.run([str(py), "-m", "droidbox.agent_cli", *cli_args],
+                              cwd=ROOT / "backend", env=env, check=True)
+    cmd = [*COMPOSE, "-f", "compose.yaml", "-f", "compose.agent.yaml", "exec", "-T",
+           "core", "python", "-m", "droidbox.agent_cli", *cli_args]
+    return subprocess.run(cmd, check=True)
+
+
 def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("up", "restart", "stop", "login"))
-    parser.add_argument("--ip")
+    parser = argparse.ArgumentParser(description="DroidBox 跨平台启动与管理工具（Windows / macOS / Linux）")
+    parser.add_argument("action", choices=(
+        "up", "restart", "stop", "login", "doctor", "status", "logs", "pair", "mcp-key",
+    ))
+    parser.add_argument("subargs", nargs="*", help="子命令参数（如 mcp-key create / list / revoke <id>）")
+    parser.add_argument("--mode", choices=("auto", "native", "docker"), default="auto")
+    parser.add_argument("--ip", help="绑定私有局域网 IPv4 地址")
+    parser.add_argument("--port", help="公开单端口（默认 8080）")
     parser.add_argument("--harness", choices=("standard", "agy", "compact", "hd"))
+    parser.add_argument("--no-web", action="store_true", help="原生模式仅启动 Core，不启动 Web 控制台")
+    parser.add_argument("--adb", action="store_true", help="同时启用本机 ADB 设备发现")
+    parser.add_argument("--name", help="MCP API Key 名称（配合 mcp-key create）")
+    parser.add_argument("--ttl", type=int, help="MCP API Key 有效期秒数（可选）")
+    parser.add_argument("--service", choices=("all", "core", "web"), default="all")
+    parser.add_argument("--lines", type=int, default=40)
+    parser.add_argument("--json", action="store_true", dest="as_json")
     parser.add_argument("--dry-run", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_intermixed_args()
     os.chdir(ROOT)
+
+    if args.action == "doctor":
+        cmd_doctor(as_json=args.as_json)
+        return
+    if args.action == "status":
+        cmd_status(as_json=args.as_json)
+        return
+    if args.action == "logs":
+        state = load_native_state()
+        if args.mode == "native" or (args.mode == "auto" and state):
+            if not state:
+                raise SystemExit("未找到原生运行日志。")
+            if args.service in ("all", "core"):
+                print("=== core.log ===")
+                print(tail_file(state["core_log"], args.lines))
+            if args.service in ("all", "web") and state.get("web_log"):
+                print("=== web.log ===")
+                print(tail_file(state["web_log"], args.lines))
+        else:
+            svcs = [] if args.service == "all" else [args.service]
+            subprocess.run([*COMPOSE, "-f", "compose.yaml", "--profile", "web",
+                            "logs", "--tail", str(args.lines), *svcs], check=True)
+        return
+    if args.action == "pair":
+        run_agent_cli(["pair"], mode=args.mode)
+        return
+    if args.action == "mcp-key":
+        sub = args.subargs[0] if args.subargs else "list"
+        if sub == "create":
+            name = args.name or (args.subargs[1] if len(args.subargs) > 1 else None)
+            if not name:
+                raise SystemExit("请指定密钥名称：mcp-key create --name <client>")
+            cli = ["mcp-key-create", "--name", name]
+            if args.ttl is not None:
+                cli += ["--ttl", str(args.ttl)]
+            if args.as_json:
+                cli.append("--json")
+            run_agent_cli(cli, mode=args.mode)
+        elif sub == "list":
+            cli = ["mcp-key-list"] + (["--json"] if args.as_json else [])
+            run_agent_cli(cli, mode=args.mode)
+        elif sub == "revoke":
+            if len(args.subargs) < 2:
+                raise SystemExit("请指定要撤销的密钥 ID：mcp-key revoke <mcp_...>")
+            run_agent_cli(["mcp-key-revoke", args.subargs[1]], mode=args.mode)
+        else:
+            raise SystemExit("mcp-key 支持：create / list / revoke")
+        return
+
     cmd = [*COMPOSE, "-f", "compose.yaml", "--profile", "web"]
     if args.action in ("stop", "login"):
         if args.dry_run:
             print("Dry run", args.action)
             return
+        state = load_native_state()
+        use_native = args.mode == "native" or (args.mode == "auto" and state is not None)
         if args.action == "stop":
-            subprocess.run(cmd + ["stop", "web", "core"], check=True)
+            if use_native:
+                if stop_native():
+                    print("已停止 DroidBox 原生服务。")
+                else:
+                    print("DroidBox 原生服务未运行。")
+            else:
+                subprocess.run(cmd + ["stop", "web", "core"], check=True)
         else:
             if not sys.stdout.isatty():
                 raise SystemExit("请在本机交互式终端查看密码。")
             print("用户名 operator")
-            subprocess.run(cmd + ["exec", "-T", "web", "cat", "/tmp/droidbox-web-password"], check=True)
+            if use_native:
+                pw_file = state and state.get("password_file")
+                if not pw_file or not Path(pw_file).is_file():
+                    raise SystemExit("当前未启用 Web 控制台或密码文件不存在。")
+                print(Path(pw_file).read_text(encoding="utf-8").strip())
+            else:
+                subprocess.run(cmd + ["exec", "-T", "web", "cat", "/tmp/droidbox-web-password"], check=True)
         return
+
+    # up / restart: pick native vs docker
+    if args.mode == "native":
+        native_up(args)
+        return
+    if args.mode == "auto":
+        state = load_native_state()
+        if state and pid_alive(state.get("core_pid")):
+            native_up(args)
+            return
+        if args.no_web or (not args.dry_run and not docker_compose_ready()):
+            native_up(args)
+            return
+
     override = next((f for f in ("compose.override.yaml", "compose.override.yml") if Path(f).is_file()), None)
-    env = {**os.environ, **options(settings(), args.ip, override, args.harness)}
+    env = {**os.environ, **options(settings(), args.ip, override, args.harness,
+                                   port_override=args.port, adb=args.adb)}
     cmd += ["-f", "compose.build.yaml"]
     if override:
         cmd += ["-f", override]

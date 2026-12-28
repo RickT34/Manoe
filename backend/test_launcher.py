@@ -101,3 +101,68 @@ def test_dry_run_does_not_start_services(launcher, monkeypatch, capsys):
     with pytest.raises(SystemExit):
         launcher["main"]()
     start.assert_not_called()
+
+
+def test_macos_and_windows_ip_parsing(launcher):
+    macos = """
+lo0: flags=8049<UP,LOOPBACK,RUNNING> mtu 16384
+\tinet 127.0.0.1 netmask 0xff000000
+en0: flags=8863<UP,BROADCAST,SMART,RUNNING> mtu 1500
+\tinet 192.168.50.12 netmask 0xffffff00 broadcast 192.168.50.255
+\tstatus: active
+en1: flags=8863<UP> mtu 1500
+\tinet 10.0.0.9 netmask 0xffffff00
+\tstatus: inactive
+utun3: flags=8051<UP,POINTOPOINT,RUNNING> mtu 1380
+\tinet 10.8.0.2 --> 10.8.0.1 netmask 0xffffffff
+\tstatus: active
+"""
+    assert launcher["macos_candidates"](macos) == ["192.168.50.12"]
+
+    win = """
+Windows IP Configuration
+
+Ethernet adapter vEthernet (WSL):
+   IPv4 Address. . . . . . . . . . . : 172.25.16.1
+
+Wireless LAN adapter Wi-Fi:
+   IPv4 Address. . . . . . . . . . . : 192.168.1.44
+   Subnet Mask . . . . . . . . . . . : 255.255.255.0
+
+Ethernet adapter VMware Network Adapter VMnet8:
+   IPv4 Address. . . . . . . . . . . : 192.168.99.1
+"""
+    assert launcher["windows_candidates"](win) == ["192.168.1.44"]
+
+
+def test_read_dotenv_and_env_precedence(launcher, tmp_path, monkeypatch):
+    env_file = tmp_path / ".env"
+    env_file.write_text('# comment\nDROIDBOX_PORT="18000"\nDROIDBOX_HARNESS=agy\n', encoding="utf-8")
+    monkeypatch.delenv("DROIDBOX_PORT", raising=False)
+    monkeypatch.setenv("DROIDBOX_HARNESS", "hd")
+    loaded = launcher["read_dotenv"](env_file)
+    assert loaded["DROIDBOX_PORT"] == "18000"
+    assert loaded["DROIDBOX_HARNESS"] == "hd"
+
+
+def test_native_dry_run_and_doctor_json(launcher, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["droidbox", "up", "--mode", "native", "--ip", "10.1.2.3",
+                                      "--port", "18099", "--harness", "agy", "--dry-run"])
+    launcher["main"]()
+    out = capsys.readouterr().out
+    assert "Dry run up native http://10.1.2.3:18099" in out
+    assert "MCP http://10.1.2.3:18099/mcp" in out
+
+    monkeypatch.setattr(sys, "argv", ["droidbox", "doctor", "--json"])
+    launcher["main"]()
+    report = json.loads(capsys.readouterr().out)
+    assert report["python"]["ok"] is True
+    assert "recommended_mode" in report and "recommended_command" in report
+    assert "lan_ips" in report and "apk" in report
+
+
+def test_options_port_override_and_adb_flag(launcher):
+    opts = launcher["options"]({}, "10.1.2.3", False, "agy", port_override="18088", adb=True)
+    assert opts["DROIDBOX_PORT"] == "18088"
+    assert opts["DROIDBOX_NO_ADB"] == "0"
+    assert opts["DROIDBOX_HARNESS"] == "agy"

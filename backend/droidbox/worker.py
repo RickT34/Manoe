@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 import re
 import socket
 import stat
@@ -371,5 +372,12 @@ def serve(channel, device):
 
 
 if __name__ == "__main__":
-    with socket.socket(fileno=int(sys.argv[2])) as sock:
-        serve(sock, connect(sys.argv[1]))
+    endpoint = sys.argv[2]
+    if endpoint.startswith("tcp:"):
+        token = os.environ.pop("DROIDBOX_WORKER_TOKEN", "")
+        with socket.create_connection(("127.0.0.1", int(endpoint[4:])), timeout=5) as sock:
+            sock.sendall((token + "\n").encode("ascii"))
+            serve(sock, connect(sys.argv[1]))
+    else:
+        with socket.socket(fileno=int(endpoint)) as sock:
+            serve(sock, connect(sys.argv[1]))

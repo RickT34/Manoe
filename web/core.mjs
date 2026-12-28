@@ -5,12 +5,12 @@ import { supports } from "./devices.mjs";
 export const fileLimit = 8 << 20;
 
 export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:9000",
-                           socketPath = process.env.CORE_API_SOCKET) {
+                           socketPath = process.env.CORE_API_SOCKET,
+                           token = process.env.CORE_API_TOKEN) {
   function request(path, method, body, timeout = 8000) {
-    const options = {
-      method, signal: AbortSignal.timeout(timeout),
-      headers: { "Content-Type": method === "PUT" ? "application/octet-stream" : "application/json" },
-    };
+    const headers = { "Content-Type": method === "PUT" ? "application/octet-stream" : "application/json" };
+    if (!socketPath && token) headers["X-DroidBox-Internal-Token"] = token;
+    const options = { method, signal: AbortSignal.timeout(timeout), headers };
     if (!socketPath) return fetch(new URL(path, base), { ...options, body, redirect: "error" });
     return new Promise((resolve, reject) => {
       const req = httpRequest({ ...options, socketPath, path }, reply => {
@@ -31,7 +31,7 @@ export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:
   }
 
   return {
-    privateSocket: Boolean(socketPath),
+    privateSocket: Boolean(socketPath || token),
     request,
     async resolve(id, control = false) {
       const devices = await json("/devices", "GET");
