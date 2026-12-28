@@ -31,6 +31,21 @@ DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.ag
 
 > `./droidbox` 仅支持私有局域网 IPv4（自动发现单网卡或通过 `--ip` 指定），无 `compose.override.yaml` 且未配置 `ADB_ADDRESSES` / `DROIDBOX_NO_ADB` 时自动启用 `DROIDBOX_NO_ADB=1` 与 `DROIDBOX_MCP_GATEWAY=auto`，并在校验端口与私有 Unix 套接字配置后才启动。支持 `up`、`restart`、`stop`、`login` 与 `--dry-run`。
 
+### 更换局域网 IP
+
+启动及生成配对链接前会校验证书有效期、私钥和 SAN。IP 地址必须匹配证书的 IP SAN，主机名必须匹配 DNS SAN。地址不匹配时不会覆盖原证书或签发新二维码。优先恢复原地址，或使用证书已覆盖的稳定主机名。若设置过 `DROIDBOX_AGENT_ORIGIN` 和 `DROIDBOX_AGENT_BIND`，请同步核对环境变量及 `.env`。
+
+如确定要更换自动生成的证书，在项目根目录执行以下操作。备份目录必须保密，若无法访问密钥请使用有权限的主机账户。请勿删除整个数据目录或 `devices.sqlite3`。
+
+```bash
+./droidbox stop
+backup=$(mktemp -d ./data/core/tls-backup.XXXXXXXX) &&
+  mv ./data/core/agent.crt ./data/core/agent.key "$backup/"
+./droidbox up --ip <新局域网IPv4>
+```
+
+自定义证书请另行备份并配置覆盖新地址的证书与私钥，随后重启 Core。更换证书会改变指纹。请在 Web 解除旧配对，再从手机扫描新二维码，核对地址和指纹。MCP 令牌和其他配置不需要重置。若需回滚，停止服务，另行备份新证书与私钥，恢复原文件及原地址后再启动。
+
 ## 1. 构建与安装 Agent APK
 
 在 Linux 主机仓库根目录运行（需 JDK 21、Bash、`curl`、`unzip`、`sha256sum`、`python3`；ARM64 另需原生 `aapt2` 位于 `/usr/lib/android-sdk/build-tools/debian/aapt2` 或通过 `AAPT2` 指定）：

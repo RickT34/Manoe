@@ -18,15 +18,17 @@ def production():
     origin = os.getenv("DROIDBOX_AGENT_ORIGIN")
     if os.getenv("DROIDBOX_NO_ADB", "0") not in ("0", "1"):
         raise ValueError("DROIDBOX_NO_ADB must be 0 or 1")
+    if origin:
+        from droidbox.agent_cli import certificates
+        cert, key = certificates(directory, origin)
     core = Core(directory / "devices.sqlite3", os.getenv("ADB_ADDRESSES", ""),
                 ime_targets=os.getenv("DROIDBOX_IME_TARGETS", ""),
                 adb_enabled=os.getenv("DROIDBOX_NO_ADB") != "1", agents=bool(origin))
     app = tools.build(core).streamable_http_app()
     tls = {}
     if origin:
-        from droidbox.agent_cli import certificates
         from droidbox.agent_http import gateway, secure
-        cert, key = certificates(directory, origin)
+        core.agents.store.record_identity(origin, cert, key)
         tls = dict(ssl_certfile=str(cert), ssl_keyfile=str(key), limit_concurrency=96)
         app.add_middleware(secure, hub=core.agents, allowed=gateway(os.getenv("DROIDBOX_MCP_GATEWAY")))
     return core, app, tls
@@ -52,7 +54,8 @@ async def main():
     if socket_path and not tls:
         raise ValueError("CORE_API_SOCKET requires Agent mode")
     management = {"uds": socket_path} if socket_path else {"host": private, "port": 9000}
-    pairing = (os.environ["DROIDBOX_AGENT_ORIGIN"], Path(tls["ssl_certfile"])) if socket_path else None
+    pairing = (os.environ["DROIDBOX_AGENT_ORIGIN"], Path(tls["ssl_certfile"]),
+               Path(tls["ssl_keyfile"])) if socket_path else None
     servers = [Server(uvicorn.Config(service, access_log=False,
                                      proxy_headers=False, timeout_graceful_shutdown=5, **options))
                for service, options in ((http.build(runtime, pairing=pairing), management),

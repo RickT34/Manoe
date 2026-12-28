@@ -33,6 +33,7 @@ def pairing_routes(core, pairing):
     hub = core.agents
     if not hub or not pairing:
         return []
+    from .agent_cli import TLSIdentityError
 
     def reply(data, status=200):
         return JSONResponse(data, status_code=status, headers={"Cache-Control": "no-store"})
@@ -45,7 +46,10 @@ def pairing_routes(core, pairing):
         if uid and not re.fullmatch("[0-9a-f]{32}", uid):
             return reply({}, 404)
         if request.method == "POST":
-            data = hub.store.web_pair(*pairing, previous=uid)
+            try:
+                data = hub.store.web_pair(*pairing, previous=uid)
+            except TLSIdentityError:
+                return reply({"error": "tls_identity_invalid"}, 503)
             if data:
                 return reply(data, 201)
         elif request.method == "DELETE" and hub.store.cancel(uid):

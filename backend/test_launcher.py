@@ -1,7 +1,9 @@
 """Exercise the source launcher without starting Compose or reading host interfaces."""
 
 from pathlib import Path
+import json
 import runpy
+import subprocess
 import sys
 from unittest.mock import Mock
 
@@ -37,6 +39,37 @@ def test_explicit_options_and_adb_preserved(launcher):
     for ip in ["0.0.0.0", "127.0.0.1", "1.1.1.1", "10.0.1.1:8000", "bad"]:
         with pytest.raises(SystemExit):
             options({}, ip, False)
+
+
+def test_iproute_requires_link_metadata(launcher, monkeypatch):
+    monkeypatch.setattr(Path, "exists", lambda _: True)
+    def output(cmd):
+        assert "-4" not in cmd
+        return json.dumps([{"ifname": "eth0", "operstate": "UP", "link_type": "ether",
+                            "addr_info": [{"family": "inet6", "scope": "global", "local": "fd00::1"},
+                                          {"family": "inet", "scope": "global", "local": "10.0.0.4"}]}])
+    monkeypatch.setattr(launcher["subprocess"], "check_output", output)
+    assert launcher["choose_ip"]() == "10.0.0.4"
+
+
+@pytest.mark.parametrize("code", [0, 78, 1])
+def test_preflight_before_up(launcher, monkeypatch, code):
+    run = Mock(side_effect=[None, subprocess.CompletedProcess(["check-tls"], code), None])
+    monkeypatch.setattr(launcher["subprocess"], "run", run)
+    if code == 78:
+        with pytest.raises(SystemExit, match="TLS.*SAN"):
+            launcher["launch"](["docker", "compose"], {}, False)
+    elif code:
+        with pytest.raises(subprocess.CalledProcessError):
+            launcher["launch"](["docker", "compose"], {}, False)
+    else:
+        launcher["launch"](["docker", "compose"], {}, False)
+    commands = [call.args[0] for call in run.call_args_list]
+    assert "build" in commands[0] and commands[1][-1] == "check-tls"
+    assert "--no-deps" in commands[1] and "--service-ports" not in commands[1]
+    assert len(commands) == (2 if code else 3)
+    if not code:
+        assert "up" in commands[-1] and "--wait" in commands[-1]
 
 
 def test_dry_run_does_not_start_services(launcher, monkeypatch, capsys):

@@ -5,6 +5,7 @@ import hashlib
 import ipaddress
 import os
 import secrets
+import ssl
 import sqlite3
 import time
 from datetime import datetime, timedelta, timezone
@@ -29,7 +30,52 @@ def origin_host(origin):
     return u.hostname
 
 
+class TLSIdentityError(ValueError):
+    """Only emit fixed diagnostics. Paths and key material must not enter logs."""
+
+
+def validate_identity(origin, cert, key):
+    try:
+        host = origin_host(origin)
+        leaf = x509.load_pem_x509_certificate(cert.read_bytes())
+        names = leaf.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            dns = host.encode("idna").decode("ascii").lower()
+            labels = dns.split(".")
+            if not all(labels) or "*" in dns:
+                raise TLSIdentityError("Invalid Agent hostname")
+            allowed = {dns}
+            if len(labels) >= 3:
+                allowed.add("*." + ".".join(labels[1:]))
+            matches = any(name.lower() in allowed for name in names.get_values_for_type(x509.DNSName))
+        else:
+            matches = address in names.get_values_for_type(x509.IPAddress)
+        if not matches:
+            raise TLSIdentityError("Agent TLS certificate SAN does not cover the configured origin")
+        now = datetime.now(timezone.utc)
+        if not leaf.not_valid_before_utc <= now or leaf.not_valid_after_utc <= now + timedelta(seconds=120):
+            raise TLSIdentityError("Agent TLS certificate outside pairing validity window")
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(cert, key, password=lambda: "")
+        return leaf.fingerprint(hashes.SHA256()).hex()
+    except TLSIdentityError:
+        raise
+    except (OSError, ValueError, x509.ExtensionNotFound, x509.DuplicateExtension):
+        raise TLSIdentityError("Invalid Agent TLS certificate, SAN or private key") from None
+
+
 def certificates(directory, origin):
+    try:
+        cert, key = _files(directory, origin)
+    except (OSError, ValueError):
+        raise TLSIdentityError("Invalid Agent origin or incomplete TLS configuration") from None
+    validate_identity(origin, cert, key)
+    return cert, key
+
+
+def _files(directory, origin):
     host = origin_host(origin)
     cert, key = os.getenv("DROIDBOX_TLS_CERT"), os.getenv("DROIDBOX_TLS_KEY")
     if bool(cert) != bool(key):
@@ -37,7 +83,7 @@ def certificates(directory, origin):
     if cert:
         return Path(cert), Path(key)
     cert, key = directory / "agent.crt", directory / "agent.key"
-    if cert.exists() or key.exists():
+    if cert.exists() or key.exists() or cert.is_symlink() or key.is_symlink():
         if not cert.is_file() or not key.is_file():
             raise ValueError("incomplete TLS configuration")
         return cert, key
@@ -57,7 +103,8 @@ def certificates(directory, origin):
     with os.fdopen(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
         f.write(private.private_bytes(serialization.Encoding.PEM, serialization.PrivateFormat.PKCS8,
                                       serialization.NoEncryption()))
-    cert.write_bytes(leaf.public_bytes(serialization.Encoding.PEM))
+    with os.fdopen(os.open(cert, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+        f.write(leaf.public_bytes(serialization.Encoding.PEM))
     return cert, key
 
 
@@ -74,19 +121,27 @@ class Credentials:
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, token BLOB NOT NULL UNIQUE,
                 enabled INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS mcp_secret (slot INTEGER PRIMARY KEY, hash BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS agent_tls (slot INTEGER PRIMARY KEY, pin TEXT NOT NULL);
         """)
 
-    def pair_link(self, origin, cert):
+    def record_identity(self, origin, cert, key):
+        pin = validate_identity(origin, cert, key)
         with self.db:
-            return self._issue(origin, cert)["link"]
+            self.db.execute("INSERT OR REPLACE INTO agent_tls VALUES(1, ?)", (pin,))
+
+    def pair_link(self, origin, cert, key=None):
+        with self.db:
+            return self._issue(origin, cert, key)["link"]
 
     def cleanup(self, now):
         self.db.execute("DELETE FROM pairing WHERE expires<=?", (now,))
         self.db.execute("DELETE FROM web_pairings WHERE expires<=?", (now - 3600,))
 
-    def _issue(self, origin, cert, web=False):
-        origin_host(origin)
-        pin = x509.load_pem_x509_certificate(cert.read_bytes()).fingerprint(hashes.SHA256()).hex()
+    def _issue(self, origin, cert, key, web=False):
+        pin = validate_identity(origin, cert, key or cert.with_suffix(".key"))
+        active = self.db.execute("SELECT pin FROM agent_tls WHERE slot=1").fetchone()
+        if active and active[0] != pin:
+            raise TLSIdentityError("Agent certificate changed on disk. Restart Core before pairing")
         code = secrets.token_urlsafe(32)
         now = time.time()
         self.cleanup(now)
@@ -99,13 +154,13 @@ class Credentials:
             result.update(id=uid, status="pending", expires_at=expires, server_time=now)
         return result
 
-    def web_pair(self, origin, cert, *, previous=None):
+    def web_pair(self, origin, cert, key=None, *, previous=None):
         # Serialize refresh with redeem even when a separate CLI connection is active.
         with self.db:
             self.db.execute("BEGIN IMMEDIATE")
             if previous and not self._cancel(previous):
                 return None
-            return self._issue(origin, cert, web=True)
+            return self._issue(origin, cert, key, web=True)
 
     def status(self, uid):
         row = self.db.execute("SELECT expires,device_id FROM web_pairings WHERE id=?", (uid,)).fetchone()
@@ -155,7 +210,7 @@ class Credentials:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["pair", "mcp-token", "revoke"])
+    parser.add_argument("action", choices=["pair", "mcp-token", "revoke", "check-tls"])
     parser.add_argument("device_id", nargs="?")
     args = parser.parse_args()
     origin = os.environ.get("DROIDBOX_AGENT_ORIGIN")
@@ -163,10 +218,13 @@ def main():
         parser.error("Agent mode disabled")
     os.umask(0o077)
     directory = Path(os.environ.get("DROIDBOX_DATA", "/data"))
+    if args.action == "check-tls":
+        certificates(directory, origin)
+        return
     store = Credentials(sqlite3.connect(directory / "devices.sqlite3"))
     if args.action == "pair":
-        cert, _ = certificates(directory, origin)
-        print(store.pair_link(origin, cert))
+        cert, key = certificates(directory, origin)
+        print(store.pair_link(origin, cert, key))
     elif args.action == "mcp-token":
         print(store.rotate())
     elif not store.revoke(args.device_id):
@@ -174,4 +232,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except TLSIdentityError as exc:
+        import sys
+        print(str(exc), file=sys.stderr)
+        sys.exit(78)

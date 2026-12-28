@@ -43,12 +43,15 @@ def candidates(interfaces):
 
 def choose_ip():
     try:
-        rows = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "up"]))
+        # Some iproute2 versions omit link_type with -4. Filter IPv4 in candidates().
+        rows = json.loads(subprocess.check_output(["ip", "-j", "addr", "show", "up"]))
         ips = candidates(rows)
     except (OSError, subprocess.CalledProcessError):
         ips = []
-    if len(ips) != 1:
-        raise SystemExit("无法唯一确定局域网地址，请使用 --ip 指定本机的局域网 IPv4 地址。")
+    if len(ips) > 1:
+        raise SystemExit("发现多个局域网地址，请使用 --ip 选择一个：" + "、".join(ips))
+    if not ips:
+        raise SystemExit("未找到可用网卡，请使用 --ip 指定本机的局域网 IPv4 地址。")
     return ips[0]
 
 
@@ -81,6 +84,21 @@ def options(values, ip, override):
     if not override and not values.get("ADB_ADDRESSES") and not values.get("DROIDBOX_NO_ADB"):
         result["DROIDBOX_NO_ADB"] = "1"
     return result
+
+
+def launch(cmd, env, restart):
+    subprocess.run(cmd + ["build", "core", "web"], env=env, check=True)
+    # Check the mounted data with the runtime's TLS library before replacing services.
+    probe = subprocess.run(cmd + ["run", "--rm", "--no-deps", "--pull", "never", "-T",
+                                  "--entrypoint", "python", "core", "-m",
+                                  "droidbox.agent_cli", "check-tls"], env=env)
+    if probe.returncode == 78:
+        raise SystemExit("TLS 证书校验失败，未启动服务。请核对地址、证书 SAN 和私钥。"
+                         "更换 IP 后的恢复步骤见 docs/agent-mode.md。")
+    probe.check_returncode()
+    flags = ["--force-recreate"] if restart else []
+    subprocess.run(cmd + ["up", "-d", "--no-build", "--wait", "--wait-timeout", "60", *flags],
+                   env=env, check=True)
 
 
 def main():
@@ -123,8 +141,7 @@ def main():
     if args.dry_run:
         print("Dry run", args.action, env["DROIDBOX_AGENT_ORIGIN"])
     else:
-        flags = ["--force-recreate"] if args.action == "restart" else []
-        subprocess.run(cmd + ["up", "-d", "--build", *flags], env=env, check=True)
+        launch(cmd, env, args.action == "restart")
     print(f"Web http://127.0.0.1:{web['ports'][0]['published']}")
     print("在本机终端运行 ./droidbox login 查看当前登录信息。")
 
