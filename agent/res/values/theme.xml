@@ -1,0 +1,12 @@
+<resources>
+    <string name="access_description">仅在您手动开始会话后，允许已配对的服务器查看屏幕和界面内容，模拟点击、滑动和按键，输入文字及打开应用。可随时从通知栏停止。</string>
+    <style name="AgentTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#F5F6F8</item>
+        <item name="android:colorAccent">#076954</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">#F5F6F8</item>
+        <item name="android:statusBarColor">#F5F6F8</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>
