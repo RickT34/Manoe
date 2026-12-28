@@ -41,7 +41,7 @@
 | `unknown or ambiguous target` / `choose exactly one complete click mode` / `strict_snapshot requires snapshot_id` / `include_ui requires observation` / `Unknown argument` | 对 `R*` 分区标签直接点击、混用定位参数、未传 `snapshot_id` 却设 `strict_snapshot=true`、`observe="none"` 却设 `include_ui=true`，或传入未声明参数 | `R*` 仅用于 `screenshot(region=...)` 放大；`click` 仅允许一种定位方式；严格按 `tools/list` 传参 |
 | `observation_error`（且 `action_completed: true`） | 动作已执行成功，但随后的 `observe` 截图超时或不可用 | **不要重试原动作**；单独调用 `screenshot` 确认当前界面 |
 | 找不到 `open_app` / `xpath_find` / `window_size` / `xpath_click` 工具 | 默认精简为 11 个核心工具（已合并至 `app`、`find`、`device_info`、`click`） | 优先迁移到新工具；如需过渡兼容，在 `.env` 设置 `DROIDBOX_LEGACY_TOOLS=1` 后重启 `core` |
-| Agent 模式报错（`explicit device_id required`、`protected_screen`、`display_changed`、`unsupported_agent_capability`、`agent_offline`、`Invalid or browser-blocked port`、MCP `404`/`401`） | 未显式传 `device_id`、处于锁屏/权限/密码等受保护页面、设备能力受限（如 Android 11–13 仅查看）、端口被浏览器禁用（如 `10080`）、反代未保留 `Host`/路径，或未携带 `mcp-token` | 参见 [Android Agent 模式 · 故障排查](agent-mode.md#6-故障排查) |
+| Agent 模式报错（`explicit device_id required`、`protected_screen`、`display_changed`、`unsupported_agent_capability`、`agent_offline`、`Invalid or browser-blocked port`、MCP `404`/`401`） | 未显式传 `device_id`、处于锁屏/权限/密码/Agent 首页等受保护页面（或 Android 11–13 命中黑屏保护层/纯色页面）、调用了 ADB 专属能力、端口被浏览器禁用（如 `10080`）、反代未保留 `Host`/路径，或未携带 `mcp-token` | 参见 [Android Agent 模式 · 故障排查](agent-mode.md#6-故障排查) |
 | Agent 无障碍已在系统设置开启却无法绑定 | 同一设备上仍有活跃的 UIAutomator2（`com.github.uiautomator2.Console`）抑制了无障碍绑定（可能由其他主机/容器的 ADB 拉起） | 停止 Agent 会话并从自动 ADB 任务断开/排除该设备，待 UI Automation 停止后通过系统设置 UI 重新开启；不要用 shell 授权或随意杀进程（详见 [Android Agent 模式](agent-mode.md#跨设备与-adb-并存及同设备切换限制)） |
 
 ## Web 控制台与投屏问题
