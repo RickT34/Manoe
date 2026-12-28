@@ -1,13 +1,13 @@
 # Android Agent 模式（HTTPS 仅应用接入）
 
-DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.agent`，最低 Android 11 / API 30，目标 API 35）。它通过**用户手动开启的无障碍服务**与 Core 建立出站 HTTPS 长轮询连接，**无需 ADB、无需设备端监听端口、不自动拉起、不开机自启**。可单独运行（`DROIDBOX_NO_ADB=1`），也可与 ADB/Redroid/USB 并存。
+DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.agent`，最低 Android 11 / API 30，目标 API 35）。它通过**用户手动开启的无障碍服务**与 Core 建立出站 HTTPS 长轮询连接，**无需 ADB、无需设备端监听端口、不自动拉起、不开机自启**。可单独运行（`DROIDBOX_NO_ADB=1`），也可跨设备与 ADB/Redroid/USB 并存。
 
 > [!WARNING]
 > **安全与范围说明**：
 > - 仅在**受信任局域网**启用 Agent 模式，切勿直接暴露到公网。
 > - 配对不会自动授权控制；每次共享都需在手机端手动点击**开始远程会话**，通知栏常驻**立即停止**。
 > - Agent 会将当前屏幕/界面内容发送到已配对 Core（Core 可能缓存或记录）；开启会话前请关闭隐私应用。
-> - Android Agent 与 Core 的真机联调仍需在受控实验环境中独立验证，当前测试构建使用测试签名，切勿用于生产分发。
+> - 在 Android 15 Redroid 实测中，经测试专用隧道验证了应用端 TLS 配对、会话、点按、停止与撤销流程，直接容器到宿主机桥接未通；实际局域网部署直接通过受信任局域网 HTTPS 通信，无需隧道。当前构建使用测试签名，切勿用于生产分发。
 
 ## 1. 构建与安装 Agent APK
 
@@ -30,6 +30,7 @@ Compose 模式需 Docker Compose **2.24.4 及以上**（支持 `compose.agent.ya
 在 `.env` 中配置：
 
 ```dotenv
+# 仅禁用当前 Core 实例的 ADB 守护与发现（不会停止其他主机或容器中仍在运行的 ADB 服务）
 DROIDBOX_NO_ADB=1
 DROIDBOX_AGENT_ORIGIN=https://<服务器局域网IP>:8000
 DROIDBOX_AGENT_BIND=<服务器局域网IP>
@@ -55,7 +56,12 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.agent.yaml up --
 docker compose -f compose.yaml -f compose.agent.yaml -f compose.override.yaml up -d
 ```
 
-- 并存模式下，ADB 设备 ID 为 32 位十六进制，Agent 设备 ID 为 `agent_<32位十六进制>`；**除 `device_list` 外，所有 MCP 调用必须显式传入 `device_id`**，且 Agent 不会自动回退到 ADB。
+- **跨设备并存与同设备切换限制**：ADB 与 Agent 模式可在**不同设备**间并存（ADB ID 为 32 位十六进制，Agent ID 为 `agent_<32位十六进制>`；**除 `device_list` 外，所有 MCP 调用必须显式传入 `device_id`**，且 Agent 不会自动回退到 ADB）。但在**同一台 Android 设备**上，活跃的 UIAutomator2 UI Automation（`com.github.uiautomator2.Console`）会抑制系统绑定 Agent 无障碍服务，即使系统设置中该开关仍显示已开启。
+- **同一设备从 ADB 切到 Agent 的步骤**：
+  1. 先停止该设备上待处理或进行中的 Agent 会话；
+  2. 将该设备从旧的自动 ADB 任务/Core 断开并排除（如移出 `ADB_ADDRESSES`、停用设备或停止外部 ADB 服务），避免自动发现或探测重新拉起 UIAutomator2；注意 `DROIDBOX_NO_ADB=1` 仅作用于当前 Core，无法阻止其他位置运行的 ADB；
+  3. 确保 UIAutomator2 的 UI Automation（`com.github.uiautomator2.Console`）已停止后再打开 DroidBox Agent（必要时正常重启设备）；
+  4. 仅通过正常系统设置界面手动核对或重新开启无障碍与通知权限，**不要使用 shell 强行授权或随意杀进程**。
 
 ### 可选 Web 控制台
 
@@ -149,4 +155,5 @@ docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbo
 | `protected_screen`（`403`） | 手机处于锁屏、系统设置、权限/安装弹窗、密码框、重叠窗口或 Agent 自身界面 | 退出敏感/受保护页面后重试（客户端与服务端双重拦截，不可绕过） |
 | `display_changed`（`409`） / `image_size_mismatch`（`422`） | 验证与派发间切换了前台应用、屏幕方向或分辨率 | 重新截屏或刷新状态后再执行动作 |
 | `unsupported_agent_capability`（`422`） | 设备为 Android 11–13（仅支持查看）、未授权对应能力，或调用了仅限 ADB 的功能（如 `drag`、非 5 键、`input_text(method="ime"/"clipboard")`、`stop`/`install`、Web 投屏/文件） | 检查 `device_list` 中的 `capabilities` 字段或改用 ADB 设备 |
+| 系统设置里无障碍已开启，但 Agent 仍提示「前往系统开启无障碍服务」或无法绑定 | 同一设备上仍有活跃的 UIAutomator2 UI Automation（`com.github.uiautomator2.Console`）抑制了无障碍服务绑定（即便当前 Core 设了 `DROIDBOX_NO_ADB=1`，其他主机/容器的 ADB 仍可能触发它） | 停止待处理 Agent 会话 -> 从所有自动 ADB 任务断开/排除该设备并确保 UI Automation 停止（必要时重启设备）-> 在系统设置 UI 中正常开启/切换无障碍服务；切勿使用 shell 授权或随意强杀进程 |
 | `agent_offline` / `agent_disconnected_outcome_unknown`（`503`） | 手机端停止会话、锁屏、断网或超时超过 20 秒空闲上限 | 在手机端重新手动点击**开始远程会话**；收到 `outcome_unknown` 时先重新查屏，**切勿自动重试** |
