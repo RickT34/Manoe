@@ -4,6 +4,7 @@ services:
     init: true
     restart: unless-stopped
     environment:
+      DROIDBOX_NO_ADB: "${DROIDBOX_NO_ADB:-0}"
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"
       DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
       DROIDBOX_LEGACY_TOOLS: "${DROIDBOX_LEGACY_TOOLS:-0}"

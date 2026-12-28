@@ -72,6 +72,8 @@ def compact(n):
 
 
 def foreground_and_keyboard(device):
+    if getattr(device, "remote", False) is True:
+        return current(device), None
     from uiautomator2 import _parse_foreground_app
 
     result = device.adb_device.shell2(

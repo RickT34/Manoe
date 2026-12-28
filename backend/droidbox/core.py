@@ -10,10 +10,15 @@ log = logging.getLogger("droidbox")
 
 
 class Core:
-    def __init__(self, path=":memory:", configured="", adb=None, factory=Worker, ime_targets=""):
-        self.registry = Registry(path, configured)
+    def __init__(self, path=":memory:", configured="", adb=None, factory=Worker, ime_targets="",
+                 *, adb_enabled=True, agents=False):
+        self.registry = Registry(path, configured if adb_enabled else "", adb_enabled=adb_enabled)
+        self.agents = None
+        if agents:
+            from .agent import Hub
+            self.agents = Hub(self.registry.db)
         self.sources = self.registry.aliases()
-        self.adb = adb or Adb()
+        self.adb = (adb or Adb()) if adb_enabled else None
         self.factory = factory
         self.ime_targets = {transport_key(target) for target in ime_targets.replace(",", " ").split()}
         self.lanes = {}
@@ -24,7 +29,7 @@ class Core:
         self.refresh()
 
     def refresh(self):
-        self.devices = self.registry.devices()
+        self.devices = self.registry.devices() if self.adb else {}
         self.owners = {s: key for key, row in self.devices.items() for s in row["aliases"]}
         for device_id in self.lanes.keys() - self.devices.keys():
             self.lanes[device_id].bind(None, False)
@@ -53,9 +58,14 @@ class Core:
             result.append(dict(row, heartbeat=lane.heartbeat, rpc=lane.rpc, busy=lane.active,
                                restore_pending=lane.pending_ime is not None or lane.pending_clip is not None,
                                takeover=lane.leased or lane.claiming))
-        return result
+        return result + (self.agents.listing() if self.agents else [])
 
     def resolve(self, device_id):
+        if self.agents:
+            if device_id is None:
+                raise Error("explicit device_id required")
+            if device_id.startswith("agent_"):
+                return self.agents.resolve(device_id)
         if device_id is None:
             enabled = [k for k, row in self.devices.items() if row["enabled"]]
             if len(enabled) != 1:
@@ -66,12 +76,16 @@ class Core:
         return self.lanes[device_id]
 
     def edit(self, device_id, **changes):
+        if self.agents and device_id.startswith("agent_"):
+            return self.agents.edit(device_id, **changes)
         self.resolve(device_id)
         self.registry.edit(device_id, **changes)
         self.refresh()
         return self.devices[device_id]
 
     def add(self, serial):
+        if not self.adb:
+            raise Error("ADB disabled", 403)
         serial = address(serial)
         device_id = self.registry.add(serial)
         if self.sources.get(serial) != "env":
@@ -80,6 +94,8 @@ class Core:
         return self.devices[device_id]
 
     async def remove(self, serial):
+        if not self.adb:
+            raise Error("ADB disabled", 403)
         serial = address(serial)
         self.registry.remove(serial)
         self.sources[serial] = "removed"
@@ -96,6 +112,8 @@ class Core:
 
     async def reconnect(self, device_id):
         lane = self.resolve(device_id)
+        if lane.remote:
+            raise Error("unsupported_agent_capability", 422)
         if lane.claiming or lane.leased or lane.active:
             raise Error("device busy")
         serial = lane.serial or self.devices[device_id]["aliases"][0]
@@ -150,6 +168,10 @@ class Core:
                 self.refresh()
 
     async def scan(self):
+        if self.agents:
+            self.agents.sweep()
+        if not self.adb:
+            return
         old = self.states
         try:
             self.states = await self.adb.devices()
@@ -202,6 +224,9 @@ class Core:
             await asyncio.sleep(2)
 
     async def close(self):
+        if self.agents:
+            for session in list(self.agents.sessions.values()):
+                session.stop()
         for job in self.jobs.values():
             job.cancel()
         await asyncio.gather(*self.jobs.values(), return_exceptions=True)

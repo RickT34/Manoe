@@ -1,0 +1,9 @@
+services:
+  core:
+    environment:
+      DROIDBOX_AGENT_ORIGIN: "${DROIDBOX_AGENT_ORIGIN:?set the HTTPS origin}"
+      DROIDBOX_AGENT_LISTEN: 0.0.0.0
+      DROIDBOX_TLS_CERT: "${DROIDBOX_TLS_CERT:-}"
+      DROIDBOX_TLS_KEY: "${DROIDBOX_TLS_KEY:-}"
+    ports: !override
+      - "${DROIDBOX_AGENT_BIND:?set the server LAN IP}:${MCP_PORT:-8000}:8000"

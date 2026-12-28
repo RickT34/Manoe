@@ -10,6 +10,7 @@ dependencies = [
     "adbutils>=2.9,<3",
     "pillow>=10",
     "lxml>=5",
+    "cryptography>=43",
 ]
 
 [dependency-groups]

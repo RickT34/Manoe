@@ -1,0 +1,231 @@
+"""In-process HTTP and MCP tests. No external sockets or Android services."""
+import asyncio
+import base64
+import io
+import json
+import ssl
+from contextlib import asynccontextmanager
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from PIL import Image
+
+from app import production
+from droidbox import agent
+from droidbox.execution import Error
+
+ORIGIN = "https://localhost:8000"
+ROOT = "/agent/v1/"
+META = dict(model="test", sdk=34, width=160, height=180, capabilities=sorted(agent.OPS))
+INFO = dict(width=160, height=180, model="test", sdk=34, package="test.app", activity=".Main",
+            rotation=0, screenOn=True)
+
+
+@pytest.fixture
+async def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROIDBOX_NO_ADB", "1")
+    monkeypatch.setenv("DROIDBOX_AGENT_ORIGIN", ORIGIN)
+    monkeypatch.setenv("DROIDBOX_DATA", str(tmp_path))
+    monkeypatch.setenv("ADB_ADDRESSES", "should-never:5555")
+    monkeypatch.delenv("DROIDBOX_TLS_CERT", raising=False)
+    monkeypatch.delenv("DROIDBOX_TLS_KEY", raising=False)
+    monkeypatch.delenv("DROIDBOX_LEGACY_TOOLS", raising=False)
+    monkeypatch.setenv("PATH", "")
+    core, app, tls = production()
+    assert core.adb is None
+    await core.scan()
+    assert not core.jobs and not core.listing()
+    ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER).load_cert_chain(tls["ssl_certfile"], tls["ssl_keyfile"])
+    store = core.agents.store
+    link = store.pair_link(ORIGIN, tmp_path / "agent.crt")
+    parts = parse_qs(urlsplit(link).query)
+    assert len(parts["pin"][0]) == 64 and parts["url"] == [ORIGIN]
+    code = parts["code"][0]
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=ORIGIN) as client:
+        body = dict(code=code, name="Example")
+        response = (await client.post(ROOT+"pair", json=body)).raise_for_status().json()
+        assert (await client.post(ROOT+"pair", json=body)).status_code == 401
+        client.headers["Authorization"] = "Bearer " + response["token"]
+        try:
+            yield core, app, client, response["device_id"], store.rotate()
+        finally:
+            await core.close()
+
+
+async def start(client, meta=META):
+    return (await client.post(ROOT+"session", json=meta)).raise_for_status().json()
+
+
+@asynccontextmanager
+async def sdk(app, token):
+    async with app.router.lifespan_context(app), httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), headers={"Authorization":"Bearer " + token},
+    ) as http:
+        async with streamable_http_client(ORIGIN+"/mcp", http_client=http) as (rx, tx, _):
+            async with ClientSession(rx, tx) as client:
+                await client.initialize()
+                yield client
+
+
+async def test_protocol(env):
+    core, app, phone, uid, secret = env
+    session = await start(phone)
+    assert (await phone.post(ROOT+"session", json=META)).status_code == 409
+    assert (await phone.post("/mcp", json={})).status_code == 401
+    assert (await phone.post("http://localhost/agent/v1/stop", json=session)).status_code == 403
+    assert (await phone.get("/devices")).status_code == 404
+    assert (await phone.post(ROOT+"shell", json=session)).status_code == 404
+    assert (await phone.post(ROOT+"stop", json={"session_id": "incorrect"})).status_code == 409
+    assert (await phone.post(ROOT+"stop", json=session)).status_code == 200
+    assert not core.listing()[0]["online"]
+    first = session
+    session = await start(phone)
+    assert first != session
+    core.edit(uid, enabled=False)
+    assert (await phone.post(ROOT+"session", json=META)).status_code == 403
+    assert (await phone.post(ROOT+"revoke", json={})).status_code == 200
+    assert (await phone.post(ROOT+"session", json=META)).status_code == 401
+    assert core.listing() == []
+
+
+async def fake_phone(client, session, actions):
+    png = io.BytesIO()
+    Image.new("RGB", (160, 180), "white").save(png, "PNG")
+    results = {
+        "info": INFO,
+        "screenshot": {"png": base64.b64encode(png.getvalue()).decode()},
+        "tree": {"xml": '<hierarchy><node text="Go" bounds="[10,10][40,40]" clickable="true"/>'
+                        '<node password="true" text="secret" bounds="[0,40][10,60]"/></hierarchy>'},
+        "apps": {"apps": [{"name": "Test", "package": "test.app"}]},
+    }
+    while True:
+        response = await client.post(ROOT+"poll", json=session)
+        if response.status_code == 409:
+            return
+        job = response.raise_for_status().json()
+        if not job:
+            continue
+        assert set(job) == {"id", "op", "args", "timeout_ms"}
+        assert 0 < job["timeout_ms"] <= 45000
+        if job["op"] not in results:
+            actions.append(job["op"])
+        result = results.get(job["op"], {"ok": True})
+        reply = dict(session, id=job["id"], result=result)
+        (await client.post(ROOT+"result", json=reply)).raise_for_status()
+        assert (await client.post(ROOT+"result", json=reply)).status_code == 409
+
+
+async def test_real_mcp_without_adb(env):
+    core, app, client, uid, secret = env
+    session = await start(client)
+    actions = []
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(fake_phone(client, session, actions))
+        async with sdk(app, secret) as m:
+            assert len((await m.list_tools()).tools) == 11
+            assert (await m.call_tool("device_info", {})).isError
+            devices = (await m.call_tool("device_list", {})).structuredContent["result"]
+            assert devices[0]["id"] == uid and "session_id" not in devices[0]
+
+            async def call(tool, **args):
+                reply = await m.call_tool(tool, dict(device_id=uid, **args))
+                assert not reply.isError, reply.content[0].type
+                return reply
+
+            info = await call("device_info")
+            assert (info.structuredContent or json.loads(info.content[0].text))["width"] == 160
+            assert "secret" not in str(await call("ui_tree", compact=True))
+            assert "secret" not in str(await call("find", xpath="//node"))
+            await call("wait_for", condition="visible", selector={"text": "Go"})
+            shot = await call("screenshot", annotate=True, include_ui=True)
+            assert shot.content[0].type == "image"
+            await call("click", snapshot_id=shot.structuredContent["snapshot_id"], target_id="T01")
+            await call("swipe", direction="up")
+            await call("input_text", text="hello", clear=True)
+            await call("key", key="home")
+            await call("app", action="list")
+            await call("app", action="open", name="Test")
+            for action in ("stop", "restart", "install"):
+                assert (await m.call_tool("app", dict(device_id=uid, action=action, package="test.app"))).isError
+        await client.post(ROOT+"stop", json=session)
+    assert actions == ["tap", "swipe", "input", "key", "open"]
+
+
+async def test_revoke_pending_and_queued(env):
+    core, _, client, uid, _ = env
+    session = await start(client)
+    lane = core.resolve(uid)
+    async with asyncio.timeout(3):
+        first = asyncio.create_task(lane.call("device_info", {}))
+        cmd = (await client.post(ROOT+"poll", json=session)).json()
+        queued = asyncio.create_task(lane.call("device_info", {}))
+        await asyncio.sleep(0)
+        assert (await client.post(ROOT+"poll", json=session)).status_code == 409
+        await client.post(ROOT+"revoke", json={})
+        for task in (first, queued):
+            with pytest.raises(Error):
+                await task
+        late = dict(session, id=cmd["id"], result=INFO)
+        assert (await client.post(ROOT+"result", json=late)).status_code == 401
+
+
+async def test_timeout_no_replay(env, monkeypatch):
+    core, _, client, uid, _ = env
+    from droidbox.execution import TIMEOUTS
+    monkeypatch.setitem(TIMEOUTS, "device_info", .1)
+    session = await start(client)
+    lane = core.resolve(uid)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(lane.call("device_info", {}))
+        cmd = (await client.post(ROOT+"poll", json=session)).json()
+        with pytest.raises(Error):
+            await task
+        late = dict(session, id=cmd["id"], result=INFO)
+        assert (await client.post(ROOT+"result", json=late)).status_code == 409
+        new = await start(client)
+        monkeypatch.setattr(agent, "POLL", .01)
+        assert (await client.post(ROOT+"poll", json=new)).json() == {}
+
+
+async def test_expiry_limits_and_peer_restrictions(env, tmp_path):
+    core, app, phone, uid, secret = env
+    store = core.agents.store
+    link = store.pair_link(ORIGIN, tmp_path / "agent.crt")
+    code = parse_qs(urlsplit(link).query)["code"][0]
+    store.db.execute("UPDATE pairing SET expires=0")
+    assert (await phone.post(ROOT+"pair", json={"name":"expired", "code":code})).status_code == 401
+    assert (await phone.post(ROOT+"session", json=dict(META, model="x"*5000))).status_code == 413
+    assert (await phone.post(ROOT+"session", json=dict(META, capabilities=["info", "shell"]))).status_code == 422
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app, client=("192.0.2.99", 9001)), base_url=ORIGIN,
+        headers={"Authorization":"Bearer " + secret},
+    ) as lan:
+        assert (await lan.post("/mcp", json={})).status_code == 404
+        assert (await lan.get("/health")).status_code == 404
+        assert (await lan.post(ROOT+"session", json=META)).status_code == 401
+    session = await start(phone, dict(META, capabilities=["info"]))
+    lane = core.resolve(uid)
+    for op, args in (("key", {"key":"home"}), ("screenshot", {}), ("files", {})):
+        with pytest.raises(Error, match="unsupported"):
+            await lane.call(op, args)
+    with pytest.raises(Error, match="unsupported"):
+        await lane.takeover()
+    lane.deadline = 0
+    core.agents.sweep()
+    assert (await phone.post(ROOT+"poll", json=session)).status_code == 409
+
+
+async def test_operator_revocation_and_no_fallback(env):
+    core, _, phone, uid, _ = env
+    await start(phone)
+    with pytest.raises(Error, match="explicit"):
+        core.resolve(None)
+    with pytest.raises(Error, match="ADB disabled"):
+        core.add("example:5555")
+    assert core.agents.store.revoke(uid) == 1
+    with pytest.raises(Error, match="offline"):
+        core.resolve(uid)
+    assert not core.listing()

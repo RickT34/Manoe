@@ -1,0 +1,189 @@
+"""Consent-scoped, non-replayable Agent command delivery."""
+
+import asyncio
+import secrets
+import time
+
+from .agent_cli import Credentials, digest
+from .execution import Error, Lane
+
+IDLE = 20
+POLL = 12
+OPS = {"info", "tree", "screenshot", "apps", "input", "tap", "swipe", "key", "open"}
+
+
+class AgentSession(Lane):
+    remote = True
+
+    def __init__(self, hub, device_id, metadata):
+        from .agent_driver import AgentDriver
+        super().__init__(device_id, lambda _: AgentDriver(self))
+        self.hub = hub
+        self.sid = secrets.token_urlsafe(32)
+        self.metadata = metadata
+        self.deadline = time.monotonic() + IDLE
+        self.notice = asyncio.Event()
+        self.pending = None
+        self.polling = False
+        self.delivered = False
+        self.closed = False
+
+    def check(self):
+        if (self.closed or time.monotonic() >= self.deadline or not self.hub.enabled(self.id)):
+            self.stop()
+            raise Error("agent_offline", 503)
+
+    def stop(self):
+        if self.closed:
+            return
+        self.closed = True
+        self.invalidate("agent_offline")
+        self.notice.set()
+        if self.pending:
+            self.pending[1].cancel()
+        if self.hub.sessions.get(self.id) is self:
+            self.hub.sessions.pop(self.id)
+
+    async def takeover(self):
+        raise Error("unsupported_agent_capability", 422)
+
+    async def recover_ime(self, transport):
+        raise Error("unsupported_agent_capability", 422)
+
+    async def command(self, op, args, deadline):
+        self.check()
+        if op not in OPS or op not in self.metadata["capabilities"]:
+            raise Error("unsupported_agent_capability", 422)
+        if self.pending or deadline <= time.monotonic():
+            raise Error("agent_unavailable", 503)
+        job = dict(id=secrets.token_hex(16), op=op, args=args)
+        future = asyncio.get_running_loop().create_future()
+        self.deadline = min(self.deadline, deadline)
+        self.pending = (job, future, deadline)
+        self.delivered = False
+        self.notice.set()
+        try:
+            async with asyncio.timeout(max(0, deadline-time.monotonic())):
+                return await future
+        except (TimeoutError, asyncio.CancelledError):
+            self.stop()
+            raise Error("agent_disconnected_outcome_unknown", 503) from None
+        finally:
+            self.pending = None
+            self.notice.clear()
+
+    async def poll(self, request):
+        self.check()
+        if self.polling or (self.delivered and self.pending):
+            raise Error("already_polling_or_inflight")
+        self.polling = True
+        self.deadline = time.monotonic() + IDLE
+        end = time.monotonic() + POLL
+        try:
+            while not self.notice.is_set():
+                if await request.is_disconnected():
+                    self.stop()
+                    raise Error("disconnected")
+                if time.monotonic() >= end:
+                    return {}
+                try:
+                    await asyncio.wait_for(self.notice.wait(), min(.25, end-time.monotonic()))
+                except TimeoutError:
+                    pass
+            if self.closed or not self.pending:
+                raise Error("stale_session")
+            self.check()
+            job, _, deadline = self.pending
+            remaining = int((deadline-time.monotonic())*1000)
+            if remaining <= 0:
+                self.stop()
+                raise Error("expired")
+            self.delivered = True
+            self.deadline = deadline
+            return dict(job, timeout_ms=remaining)
+        except asyncio.CancelledError:
+            self.stop()
+            raise
+        finally:
+            self.polling = False
+
+    def result(self, body):
+        self.check()
+        if not self.pending or not self.delivered or body["id"] != self.pending[0]["id"]:
+            raise Error("stale_command")
+        _, future, deadline = self.pending
+        if future.done() or time.monotonic() >= deadline:
+            raise Error("expired")
+        self.deadline = time.monotonic() + IDLE
+        self.notice.clear()
+        self.delivered = False
+        if "error" in body:
+            # Never relay arbitrary device-supplied text to MCP.
+            code = body["error"]
+            if code not in {"unsupported", "permission_denied", "protected_screen", "no_focus",
+                            "invalid_args", "not_ready", "timeout", "unknown"}:
+                code = "agent_operation_failed"
+            future.set_exception(Error(code, 422))
+        else:
+            future.set_result(body["result"])
+
+
+class Hub:
+    def __init__(self, db):
+        self.store = Credentials(db)
+        self.db = db
+        self.sessions = {}
+
+    def enabled(self, uid):
+        return bool(self.db.execute("SELECT 1 FROM agent_devices WHERE id=? AND enabled", (uid,)).fetchone())
+
+    def authenticate(self, token):
+        row = self.db.execute("SELECT id FROM agent_devices WHERE token=?", (digest(token),)).fetchone()
+        if not row:
+            raise Error("unauthorized", 401)
+        return row[0]
+
+    def start(self, uid, metadata):
+        self.sweep()
+        if not self.enabled(uid):
+            raise Error("disabled", 403)
+        if uid in self.sessions:
+            raise Error("session_active")
+        if len(self.sessions) >= 32:
+            raise Error("capacity", 429)
+        self.sessions[uid] = session = AgentSession(self, uid, metadata)
+        return session.sid
+
+    def sweep(self):
+        for session in list(self.sessions.values()):
+            if time.monotonic() >= session.deadline or not self.enabled(session.id):
+                session.stop()
+
+    def resolve(self, uid, sid=None):
+        session = self.sessions.get(uid)
+        if not session or (sid is not None and session.sid != sid):
+            raise Error("stale_session" if sid else "agent_offline", 409 if sid else 503)
+        session.check()
+        return session
+
+    def edit(self, uid, name=None, enabled=None):
+        with self.db:
+            updated = self.db.execute("""
+                UPDATE agent_devices SET name=coalesce(?,name),enabled=coalesce(?,enabled)
+                WHERE id=?""", (name, enabled, uid))
+            if not updated.rowcount:
+                raise Error("unknown device", 404)
+        if enabled is False and uid in self.sessions:
+            self.sessions[uid].stop()
+        return next(row for row in self.listing() if row["id"] == uid)
+
+    def listing(self):
+        self.sweep()
+        result = []
+        for uid, name, enabled in self.db.execute("SELECT id,name,enabled FROM agent_devices"):
+            session = self.sessions.get(uid)
+            result.append(dict(id=uid, name=name, enabled=bool(enabled), driver="agent",
+                               online=bool(session), serial=None, transport_id=None, aliases=[],
+                               removable=[], busy=bool(session and session.active), takeover=False,
+                               **(session.metadata if session else {})))
+        return result

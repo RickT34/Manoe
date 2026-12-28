@@ -46,8 +46,9 @@ def build(core):
     server = StrictFastMCP(
         "DroidBox", host="0.0.0.0", port=8000, streamable_http_path="/mcp",
         stateless_http=True, json_response=True,
-        instructions="Use device_list ids. Omit device_id only with one enabled device. "
-                     "Do not retry uncertain actions automatically.",
+        instructions=("Always specify device_id from device_list. " if core.agents else
+                      "Use device_list ids. Omit device_id only with one enabled device. ")
+                     + "Do not retry uncertain actions automatically.",
     )
 
     async def run(device_id, operation, **args):

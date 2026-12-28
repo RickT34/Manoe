@@ -8,7 +8,7 @@ from .execution import Error
 
 
 class Registry:
-    def __init__(self, path, configured):
+    def __init__(self, path, configured, *, adb_enabled=True):
         self.db = sqlite3.connect(path)
         self.db.row_factory = sqlite3.Row
         self.db.executescript("""
@@ -20,8 +20,11 @@ class Registry:
                 serial TEXT PRIMARY KEY, device TEXT REFERENCES devices(id),
                 source TEXT NOT NULL
             );
-            UPDATE aliases SET source='removed' WHERE source='env';
         """)
+        if not adb_enabled:
+            return
+        with self.db:
+            self.db.execute("UPDATE aliases SET source='removed' WHERE source='env'")
         self.normalize_aliases()
         for serial in configured.replace(",", " ").split():
             self.add(address(serial), "env")

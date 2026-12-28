@@ -58,6 +58,7 @@ class Worker:
 
 
 class Lane:
+    remote = False
     def __init__(self, device_id, factory=Worker, adb=None):
         self.id = device_id
         self.factory = factory
@@ -285,7 +286,7 @@ class Lane:
             if method in {"screenshot", "click", "swipe"}:
                 args = dict(args, _revision=revision)
             async with asyncio.timeout(TIMEOUTS.get(method, 30)):
-                if method == "input_text":
+                if method == "input_text" and not self.remote:
                     backend = args.get("method", "auto")
                     action = args.get("editor_action", "none")
                     if action != "none" and (not self.ime_allowed or backend == "clipboard" or not args["text"]):
@@ -306,7 +307,7 @@ class Lane:
                         args = {**args, "method": "clipboard"}
                 if not self.worker:
                     self.worker = self.factory(self.transport_id)
-                if method == "input_text" and args["method"] == "clipboard" and args["text"]:
+                if not self.remote and method == "input_text" and args["method"] == "clipboard" and args["text"]:
                     transport = self.transport_id
                     previous = await self.exchange("clipboard_snapshot", {})
                     self.check()

@@ -1,0 +1,158 @@
+"""Small synchronous adapter for the existing hierarchy and snapshot engine."""
+
+import asyncio
+import base64
+import io
+import time
+
+from PIL import Image
+
+from . import apps, ui, worker
+from .execution import Error, TIMEOUTS
+from .snapshots import Snapshots
+
+UNSUPPORTED = "unsupported_agent_capability"
+KEYS = {"home", "back", "recent", "notifications", "quick_settings"}
+BLOCKED = {"com.android.permissioncontroller", "com.google.android.permissioncontroller",
+           "com.android.packageinstaller", "com.google.android.packageinstaller"}
+
+
+class AgentDriver:
+    remote = True
+    def __init__(self, session):
+        self.session = session
+        self.loop = asyncio.get_running_loop()
+        self.views = Snapshots()
+        self.jsonrpc = self
+
+    async def close(self):
+        self.session.stop()
+
+    async def call(self, method, args):
+        self.deadline = time.monotonic() + TIMEOUTS.get(method, 30)
+        try:
+            return await asyncio.to_thread(self.execute, method, args)
+        except asyncio.CancelledError:
+            self.session.stop()
+            raise
+        except (worker.Rejected, apps.AppError, ui.UIError):
+            raise Error("agent_request_rejected", 422) from None
+
+    def rpc(self, op, **args):
+        if self.session.closed or time.monotonic() >= self.deadline:
+            raise Error("agent_offline", 503)
+        future = asyncio.run_coroutine_threadsafe(
+            self.session.command(op, args, self.deadline), self.loop)
+        return future.result(timeout=max(.01, self.deadline-time.monotonic()))
+
+    @property
+    def info(self):
+        data = self.rpc("info")
+        w, h = data["width"], data["height"]
+        if (not all(type(n) is int and 0 < n <= 16384 for n in (w, h, data["sdk"]))
+                or data["rotation"] not in range(4) or type(data["screenOn"]) is not bool
+                or not all(isinstance(data[k], str) and len(data[k]) <= 512
+                           for k in ("package", "model", "activity"))):
+            raise Error("bad_agent_info", 422)
+        return dict(width=w, height=h, displayRotation=data["rotation"],
+                    currentPackageName=data["package"], model=data["model"], sdkInt=data["sdk"],
+                    current_app={"package": data["package"], "activity": data["activity"]},
+                    screenOn=data["screenOn"])
+
+    def app_current(self):
+        return self.info["current_app"]
+
+    def window_size(self):
+        info = self.info
+        return info["width"], info["height"]
+
+    def dump_hierarchy(self):
+        xml = self.rpc("tree")["xml"]
+        if not isinstance(xml, str) or len(xml) > 2_000_000:
+            raise Error("bad_agent_tree", 422)
+        return xml
+
+    def screenshot(self):
+        data = base64.b64decode(self.rpc("screenshot")["png"], validate=True)
+        with Image.open(io.BytesIO(data), formats=["PNG"]) as img:
+            if img.width * img.height > 16_777_216:
+                raise Error("image_too_large", 413)
+            return img.convert("RGB")
+
+    def mutate(self, op, **args):
+        if op not in self.session.metadata["capabilities"]:
+            raise Error(UNSUPPORTED, 422)
+        state = self.info
+        foreground = state["current_app"]
+        if (not state["screenOn"] or not foreground["package"] or foreground["package"] in BLOCKED
+                or "permission" in foreground["activity"].lower()):
+            raise Error("protected_screen", 403)
+        self.views.views.clear()
+        if self.rpc(op, **args).get("ok") is not True:
+            raise Error("agent_rejected", 422)
+        return True
+
+    def click(self, x, y, duration=80):
+        return self.mutate("tap", x=x, y=y, duration_ms=duration)
+
+    def swipe(self, x1, y1, x2, y2, steps):
+        return self.mutate("swipe", x1=x1, y1=y1, x2=x2, y2=y2, duration_ms=steps*5)
+
+    def application(self, action, name=None, query=None, package=None):
+        if action == "current":
+            return self.app_current()
+        if action not in {"open", "list", "info"}:
+            raise Error(UNSUPPORTED, 422)
+        if name or action != "open":
+            rows = self.rpc("apps")["apps"]
+            if not isinstance(rows, list) or len(rows) > 2048:
+                raise Error("bad_catalog", 422)
+            catalog = []
+            for item in rows:
+                p, label = item["package"], item["name"]
+                if not apps.PACKAGE.fullmatch(p) or not isinstance(label, str) or len(label) > 256:
+                    raise Error("bad_catalog", 422)
+                catalog.append({"package": p, "labels": [label]})
+            if action == "list":
+                needle = (query or "").casefold()
+                matches = [r for r in catalog if any(needle in s.casefold() for s in
+                           [r["package"], *r["labels"]])]
+                return {"apps": matches[:200], "total": len(matches)}
+            matches = [r for r in catalog if (name in r["labels"] if name else r["package"] == package)]
+            if len(matches) != 1:
+                raise Error("ambiguous_or_missing_app", 422)
+            if action == "info":
+                return matches[0]
+            package = matches[0]["package"]
+        if not apps.PACKAGE.fullmatch(package) or package in BLOCKED:
+            raise Error("invalid_package", 422)
+        return {"ok": self.mutate("open", package=package), "package": package}
+
+    def execute(self, method, args):
+        required = {"screenshot": "screenshot", "click": "tap", "xpath_click": "tap",
+                    "swipe": "swipe", "key": "key", "input_text": "input", "open_app": "open",
+                    "find": "tree", "xpath_find": "tree", "ui_tree": "tree"}.get(method)
+        caps = self.session.metadata["capabilities"]
+        if required and required not in caps:
+            raise Error(UNSUPPORTED, 422)
+        if (args.get("include_ui") or args.get("annotate_view")) and "tree" not in caps:
+            raise Error(UNSUPPORTED, 422)
+        if method == "device_info":
+            return self.info
+        if method == "app":
+            return self.application(**args)
+        if method == "open_app":
+            return self.application("open", **args)
+        if method == "key":
+            if args["key"] not in KEYS:
+                raise Error(UNSUPPORTED, 422)
+            return {"ok": self.mutate("key", **args)}
+        if method == "input_text":
+            if args.get("method") != "auto" or args.get("editor_action") != "none":
+                raise Error(UNSUPPORTED, 422)
+            return {"ok": self.mutate("input", text=args["text"], clear=args["clear"]),
+                    "status": "accepted", "method": "agent"}
+        if (method not in {"window_size", "screenshot", "ui_tree", "find", "wait_for", "xpath_find",
+                           "click", "xpath_click", "swipe"} or args.get("drag")):
+            raise Error(UNSUPPORTED, 422)
+        return worker.request(self, self.views, method, args)

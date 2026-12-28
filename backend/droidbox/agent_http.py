@@ -1,0 +1,117 @@
+"""Exact, non-redirecting Agent v1 routes on the TLS MCP server."""
+
+import asyncio
+import ipaddress
+import json
+import re
+
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+
+from .agent import OPS
+from .agent_cli import digest
+from .execution import Error
+from .http import body
+
+PREFIX = "/agent/v1/"
+FIELDS = {"pair": {"code", "name"}, "session": {"model", "width", "height", "sdk", "capabilities"},
+          "poll": {"session_id"}, "stop": {"session_id"}, "revoke": set(),
+          "result": {"session_id", "id", "result"}}
+
+
+def require(ok):
+    if not ok:
+        raise Error("invalid_request", 422)
+
+
+def bearer(request):
+    values = request.headers.getlist("authorization")
+    if len(values) != 1 or not re.fullmatch("Bearer [A-Za-z0-9_-]{43}", values[0]):
+        raise Error("unauthorized", 401)
+    return values[0][7:]
+
+
+def valid_text(value):
+    return isinstance(value, str) and 0 < len(value.strip()) <= len(value) <= 80 and value.isprintable()
+
+
+def unique(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs))
+    return result
+
+
+async def handle(hub, request, op):
+    if request.method != "POST" or op not in FIELDS or request.scope["query_string"]:
+        raise Error("not_found", 404)
+    if request.headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
+        raise Error("expected_json", 415)
+    uid = None if op == "pair" else hub.authenticate(bearer(request))
+    try:
+        async with asyncio.timeout(8):
+            data = json.loads(await body(request, 12 << 20 if op == "result" else 4096),
+                              object_pairs_hook=unique)
+    except (ValueError, RecursionError, TimeoutError):
+        raise Error("invalid_request", 422) from None
+    require(isinstance(data, dict))
+    require(data.keys() == FIELDS[op] or op == "result" and data.keys() == {"session_id", "id", "error"})
+    if op == "pair":
+        require(valid_text(data["name"]) and valid_text(data["code"]))
+        result = hub.store.redeem(data["code"], data["name"].strip())
+        if not result:
+            raise Error("invalid_pairing", 401)
+        return result
+    if hub.authenticate(bearer(request)) != uid:
+        raise Error("unauthorized", 401)
+    if op == "revoke":
+        hub.store.revoke(uid)
+        hub.sweep()
+        return {}
+    if op == "session":
+        caps = data["capabilities"]
+        require(valid_text(data["model"]) and isinstance(caps, list)
+                and all(isinstance(cap, str) and cap in OPS for cap in caps)
+                and "info" in caps and len(caps) == len(set(caps)))
+        require(all(type(data[k]) is int and 1 <= data[k] <= 16384 for k in ("sdk", "width", "height")))
+        return {"session_id": hub.start(uid, data)}
+    require(valid_text(data["session_id"]))
+    session = hub.resolve(uid, data["session_id"])
+    if op == "stop":
+        session.stop()
+    elif op == "poll":
+        return await session.poll(request)
+    else:
+        require(isinstance(data.get("result"), dict) or
+                isinstance(data.get("error"), str) and re.fullmatch("[a-z_]{1,64}", data["error"]))
+        session.result(data)
+    return {}
+
+
+def secure(app, hub):
+    async def serve(scope, receive, send):
+        if scope["type"] != "http":
+            return await app(scope, receive, send)
+        req = Request(scope, receive)
+        path = scope["path"]
+        try:
+            if scope["scheme"] != "https":
+                raise Error("https_required", 403)
+            if path == "/mcp":
+                if not req.client or not ipaddress.ip_address(req.client.host).is_loopback:
+                    raise Error("not_found", 404)
+                token = bearer(req)
+                if not hub.db.execute("SELECT 1 FROM mcp_secret WHERE hash=?", (digest(token),)).fetchone():
+                    raise Error("unauthorized", 401)
+                if req.method == "POST":
+                    length = req.headers.get("content-length", "")
+                    if not re.fullmatch("[0-9]{1,8}", length) or int(length) > 1 << 20:
+                        raise Error("invalid_length", 413)
+                return await app(scope, receive, send)
+            if not path.startswith(PREFIX):
+                raise Error("not_found", 404)
+            data = await handle(hub, req, path[len(PREFIX):])
+            response = JSONResponse(data, headers={"Cache-Control": "no-store"})
+        except Error as exc:
+            response = JSONResponse({"error": str(exc)}, status_code=exc.status)
+        await response(scope, receive, send)
+    return serve

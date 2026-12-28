@@ -1,5 +1,8 @@
 #!/bin/bash
 set -eu
+if [[ "${DROIDBOX_NO_ADB:-0}" == 1 ]]; then
+    exec python app.py
+fi
 trap 'exit 0' TERM INT
 trap 'kill $(jobs -pr) 2>/dev/null || true; wait' EXIT
 
