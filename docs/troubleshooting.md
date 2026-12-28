@@ -27,7 +27,7 @@
 | `manual control`（HTTP `423`） | 设备正在 Web 控制台被人工接管 | 等待操作者关闭接管窗口或点击「释放控制」（异常断开后最多 30 秒自动释放） |
 | `queue full` / `queue timeout`（HTTP `429`） | 单设备并发请求过多（队列上限 32）或等待超过 5 秒 | 串行发送针对同一设备的请求，稍后重试 |
 | `device disabled` / `device offline`（`409` / `503`） | 设备被停用或已掉线 | 在 Web 启用设备、尝试「重新连接」或检查 ADB 链路 |
-| `worker timeout/failed, outcome unknown`（`504` / `502`） | 操作超时或 Worker 崩溃，实际效果未知 | **不要盲目重试**；先调用 `screenshot` 或 `ui_tree` 确认界面状态 |
+| `worker timeout/failed, outcome unknown`（`504` / `502`） | ADB 操作超时或 Worker 崩溃，实际效果未知 | **不要盲目重试**；先调用 `screenshot` 或 `ui_tree` 确认界面状态 |
 | `ime_disabled` | 调用 `input_text(method="ime")` 但目标不在 `DROIDBOX_IME_TARGETS` | 仅在一次性 Redroid 场景于 `.env` 配置精确目标（如 `DROIDBOX_IME_TARGETS=redroid:5555`），或改用 `method="clipboard"` |
 | `untrusted_apk` / `incompatible_version` | 设备上已有不同测试签名或非 `versionCode:2`（如旧版 `versionCode:1`）的 `io.droidbox.ime` | 卸载设备上旧的 `io.droidbox.ime`（`adb uninstall io.droidbox.ime`，或重置一次性 Redroid `./data/redroid`）后重试 |
 | `editor_action_requires_ime_and_text` / `unsupported`（带 `editor_action`） | 在剪贴板模式或空文本下请求 `editor_action`，或目标输入框为密码框/未声明该 `imeOptions` 动作 | 仅在已启用 IME 的目标上传入非空 `text` 与编辑器实际支持的动作，或改用 `editor_action="none"` 后单独按界面按钮/按键 |
@@ -41,7 +41,7 @@
 | `unknown or ambiguous target` / `choose exactly one complete click mode` / `strict_snapshot requires snapshot_id` / `include_ui requires observation` / `Unknown argument` | 对 `R*` 分区标签直接点击、混用定位参数、未传 `snapshot_id` 却设 `strict_snapshot=true`、`observe="none"` 却设 `include_ui=true`，或传入未声明参数 | `R*` 仅用于 `screenshot(region=...)` 放大；`click` 仅允许一种定位方式；严格按 `tools/list` 传参 |
 | `observation_error`（且 `action_completed: true`） | 动作已执行成功，但随后的 `observe` 截图超时或不可用 | **不要重试原动作**；单独调用 `screenshot` 确认当前界面 |
 | 找不到 `open_app` / `xpath_find` / `window_size` / `xpath_click` 工具 | 默认精简为 11 个核心工具（已合并至 `app`、`find`、`device_info`、`click`） | 优先迁移到新工具；如需过渡兼容，在 `.env` 设置 `DROIDBOX_LEGACY_TOOLS=1` 后重启 `core` |
-| Agent 模式报错（`explicit device_id required`、`protected_screen`、`display_changed`、`unsupported_agent_capability`、`agent_offline`、`Invalid or browser-blocked port`、MCP `404`/`401`） | 未显式传 `device_id`、处于锁屏/权限/密码/Agent 首页等受保护页面（或 Android 11–13 命中黑屏保护层/纯色页面）、调用了 ADB 专属能力、端口被浏览器禁用（如 `10080`）、反代未保留 `Host`/路径，或未携带 `mcp-token` | 参见 [Android Agent 模式 · 故障排查](agent-mode.md#6-故障排查) |
+| Agent 模式报错（`explicit device_id required`、`protected_screen`、`display_changed`、`unsupported_agent_capability`、`agent_timeout`、`agent_offline`、`agent_disconnected_outcome_unknown`、`Invalid or browser-blocked port`、MCP `404`/`401`） | 未显式传 `device_id`、处于受保护/纯色空白页面、调用了 ADB 专属能力、只读超时（`agent_timeout` 不会直接断线，已下发变更不确定才会断线）、端口被浏览器禁用（如 `10080`）、反代未保留 `Host`/路径，或未携带 `mcp-token` | 参见 [Android Agent 模式 · 故障排查](agent-mode.md#6-故障排查) |
 | Agent 无障碍已在系统设置开启却无法绑定 | 同一设备上仍有活跃的 UIAutomator2（`com.github.uiautomator2.Console`）抑制了无障碍绑定（可能由其他主机/容器的 ADB 拉起） | 停止 Agent 会话并从自动 ADB 任务断开/排除该设备，待 UI Automation 停止后通过系统设置 UI 重新开启；不要用 shell 授权或随意杀进程（详见 [Android Agent 模式](agent-mode.md#跨设备与-adb-并存及同设备切换限制)） |
 
 ## Web 控制台与投屏问题

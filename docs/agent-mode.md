@@ -1,6 +1,6 @@
 # Android Agent 模式与单端口反向代理
 
-DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.agent`，`0.4.0` / `versionCode=5`，最低 Android 11 / API 30，目标 API 35）。它通过**用户手动开启的无障碍服务**向 Core 发起出站长轮询，**无需 ADB、无需设备端监听端口、不自动拉起、不开机自启**。可独立运行（`DROIDBOX_NO_ADB=1`），也可跨设备与 ADB/Redroid/USB 并存。
+DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.agent`，`0.4.1` / `versionCode=6`，最低 Android 11 / API 30，目标 API 35）。它通过**用户手动开启的无障碍服务**向 Core 发起出站长轮询，**无需 ADB、无需设备端监听端口、不自动拉起、不开机自启**。可独立运行（`DROIDBOX_NO_ADB=1`），也可跨设备与 ADB/Redroid/USB 并存。
 
 单端口架构下，所有入口共用同一个对外地址与端口（默认 `8080`，优先级 `DROIDBOX_PORT` > `MCP_PORT` > `WEB_PORT` > `8080`）：
 
@@ -27,7 +27,7 @@ DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.ag
 ```
 
 1. **网页出码**：打开启动器输出的地址（如 `http://<局域网IP>:8080/ui/`）登录，点击 **添加设备** 展示 **120 秒单次有效二维码**（可点击 **刷新二维码** 或 **复制链接**，关闭弹窗/离开页面自动作废；并存 ADB 时另显示 **添加 ADB**）。
-2. **手机一次性配对**：安装并打开 **DroidBox Agent 0.4.0**（构建见第 4 节），任选以下入口：
+2. **手机一次性配对**：安装并打开 **DroidBox Agent 0.4.1**（构建见第 4 节），任选以下入口：
    - **扫码配对**：设备本地离线解码（Camera2 + ZXing Core 3.5.4，无需网络/Google 服务）；无相机或拒权时回退手动粘贴；
    - **粘贴配对链接** 或在可信环境中打开 `droidbox://pair?url=...&code=...` 深链。
 3. **核对并确认**：
@@ -137,11 +137,11 @@ server {
 - 若旧 `.env` 同时有 `MCP_PORT=18000` 与 `WEB_PORT=10080` 且未设 `DROIDBOX_PORT`，系统取 **`18000`** 作为唯一对外端口，`WEB_PORT=10080` 被忽略；若仅剩 `WEB_PORT=10080`，启动会被拒绝，因为 **`10080` 是浏览器禁用端口**。
 - 迁移做法：改设 `DROIDBOX_PORT=18000`（或 `8080` 等允许端口），删除 `MCP_PORT` 与 `WEB_PORT`，把浏览器与 MCP 地址分别更新为 `<origin>/ui/` 与 `<origin>/mcp`。
 
-### Android Agent 0.4.0（`versionCode=5`）、SDK 30–33 限制与配对影响
+### Android Agent 0.4.1（`versionCode=6`）、SDK 30–33 限制与配对影响
 
 - **明文与信任限制**：`0.3.0+` 的清单允许明文仅用于运行时选择的局域网地址；应用代码将 HTTP 严格限制为非 VPN Wi-Fi/以太网上的字面 RFC 1918 私有 IPv4（以及数字回环 `127.0.0.1`，代表手机自身），不走 DNS/代理、禁止重定向与协议降级。
-- **Android 11–13（SDK 30–33）功能与限制**：`0.4.0` 已在 Android 11–13 开放与 Android 14+ 相同的全部 9 项受控能力（`info`、`tree`、`screenshot`、`apps`、`tap`、`swipe`、`input`、`key`、`open`），不再仅限只读。由于 SDK 30–33 缺少按窗口安全截屏与 `isAccessibilityDataSensitive` 标记，Agent 改用全屏保护截屏配合单窗口/浮层校验、应用内区像素变化检查（拦截黑屏保护层或纯色空白界面）及完整敏感词/密码树扫描；会话期间请勿打开敏感页面。上述 SDK 30–33 守卫逻辑目前经 JVM 与后端单元测试覆盖，仍待真机端到端验证。
-- **版本兼容性**：旧版 `0.1.0`/`0.2.0` Agent 拒绝 `http://` 与无 `pin` 的 `https://` 链接；`0.3.0`/`0.3.1` 在 Android 11–13 上仅广播只读能力；建议升级至 `0.4.0`。已有加密保存的固定证书凭据会继续按固定模式运行。
+- **Android 11–13（SDK 30–33）功能与限制**：自 `0.4.0` 起在 Android 11–13 开放与 Android 14+ 相同的全部 9 项受控能力（`info`、`tree`、`screenshot`、`apps`、`tap`、`swipe`、`input`、`key`、`open`），不再仅限只读。Android 14+ 使用按窗口安全截屏，Android 11–13 缺少按窗口安全截屏与 `isAccessibilityDataSensitive` 标记而改用全屏保护截屏；两条路径均会校验应用内区像素细节（纯色或空白界面可能被拦截），并配合单窗口/浮层校验与完整敏感词/密码树扫描；会话期间请勿打开敏感页面。上述 SDK 30–33 守卫逻辑目前经 JVM 与后端单元测试覆盖，仍待真机端到端验证。
+- **版本兼容性**：旧版 `0.1.0`/`0.2.0` Agent 拒绝 `http://` 与无 `pin` 的 `https://` 链接；`0.3.0`/`0.3.1` 在 Android 11–13 上仅广播只读能力；`0.4.0` 首次在 Android 11–13 开放全部 9 项受控能力；建议升级至当前 `0.4.1`（`versionCode=6`，完整响应后允许复用非终止 HTTP 连接并隔离单次请求取消）。已有加密保存的固定证书凭据会继续按固定模式运行。
 - **切换 Origin 或信任模式**：必须先在网页或手机端解除配对，再使用新链接重新配对。测试签名密钥不同（本地构建 vs CI）时须先卸载旧 `io.droidbox.agent` 再安装。
 
 ### 旧版内置固定证书模式（`DROIDBOX_AGENT_ORIGIN`）
@@ -161,7 +161,7 @@ server {
 bash agent/build.sh
 ```
 
-- 校验 `ime/toolchain.lock` 与 `agent/zxing.lock` 并运行 JVM 单测，产出 `agent/build/droidbox-agent-test.apk`（`0.4.0`，`versionCode=5`；CI `android-agent` 任务上传同名产物）。手动安装到手机即可。
+- 校验 `ime/toolchain.lock` 与 `agent/zxing.lock` 并运行 JVM 单测，产出 `agent/build/droidbox-agent-test.apk`（`0.4.1`，`versionCode=6`；CI `android-agent` 任务上传同名产物）。手动安装到手机即可。
 
 ### 签发 MCP Bearer 令牌与手动 CLI
 
@@ -206,10 +206,10 @@ docker compose -f compose.yaml -f compose.agent.yaml --profile web exec web cat 
 
 ### Agent 模式（Android 11–15 / API 30+） vs 可选 ADB 模式
 
-| 能力 | Agent（Android 11–15，`0.4.0`） | 可选 ADB 模式 |
+| 能力 | Agent（Android 11–15，`0.4.1`） | 可选 ADB 模式 |
 | --- | --- | --- |
 | 安全元数据（设备信息 / 屏幕尺寸 / 非受保护可启动应用） | 支持（`info`/`apps`；受保护前台自动脱敏 `package`/`activity`） | 支持 |
-| 截屏 PNG（原生分辨率） | 支持（遵守安全窗口；Android 11–13 通过内区像素检查拦截黑屏保护层，纯色页可能被拒） | 支持 |
+| 截屏 PNG（原生分辨率） | 支持（遵守安全窗口；单次截图预算 `25s`，`observe` 为 `25s + wait_ms`；两条截屏路径均检查应用内区像素细节，纯色/黑屏页可能被拒） | 支持（单次 `10s`，`observe` 为 `10s + wait_ms`） |
 | 打开与管理应用 | `list`/`info`/`current`/`open`（Agent 首页可直接 `open` 普通应用） | 全部 `app` 动作（含 `running`/`stop`/`restart`/`install` 及中文化目录） |
 | UI 树、`find`、`wait_for`、`include_ui`、`annotate` | 支持（密码/敏感页整体拒传；SDK 30–33 无法核验系统窗口保护标记） | 支持 |
 | 点击、滑动（无拖拽）、系统键（5 键） | `tap`/`swipe`（强绑定前台与几何）；`key` 仅 `home`/`back`/`recent`/`notifications`/`quick_settings` | 全部手势（含 `drag`）、任意键名/键码 |
@@ -225,7 +225,8 @@ docker compose -f compose.yaml -f compose.agent.yaml --profile web exec web cat 
 | `Remove stale WEB_ORIGIN` / `Choose DROIDBOX_PUBLIC_URL or legacy DROIDBOX_AGENT_ORIGIN` / `Existing pinned devices` | 混用了 `DROIDBOX_PUBLIC_URL` 与旧 `DROIDBOX_AGENT_ORIGIN`/`TLS` 变量、残留不一致的 `WEB_ORIGIN`，或未撤销旧固定设备就切换模式 | 按目标模式清理冲突变量；迁出旧版固定 TLS 前先撤销全部旧设备 |
 | 反向代理后 `/ui/`、`/mcp` 或 `/agent/v1/` 返回 `404` / `403` / 投屏断开 | 代理剥离了 `/ui` 或 `/agent/v1/` 前缀、未透传与 `DROIDBOX_PUBLIC_URL` 一致的 `Host`/`Origin`/`Authorization`，或未给 `/ui/stream/` 转发 WebSocket Upgrade | 对照第 2 节 Nginx 示例保留完整路径与请求头，`/mcp` 关闭 `proxy_buffering` |
 | 局域网 HTTP 打开 ADB 投屏失败 | 浏览器在非回环 HTTP 页面禁用 WebCodecs H.264 | 改在本机 `127.0.0.1` 访问，或通过反代 HTTPS（`DROIDBOX_PUBLIC_URL`）访问 |
-| 手机扫码提示「无效的配对码」或拒绝连接 | 旧版 Agent（`0.1.0`/`0.2.0`）不识别新链接、链接超 120 秒/已消费、或非私有局域网 IPv4/开启了 VPN | 升级 Agent 至 `0.4.0`，刷新二维码；局域网 HTTP 须在同一非 VPN 私有局域网 |
-| `explicit device_id required` / `protected_screen`（`403`） / `display_changed`（`409`） / `unsupported_agent_capability`（`422`） | 未显式传 `device_id`、处于锁屏/设置/权限/密码/Agent 界面（或 Android 11–13 命中黑屏保护层/纯色界面）、验证与派发间切换应用或方向，或调用了 ADB 专属能力 | 显式传 `device_id`；退出受保护界面（停留在 Agent 首页可直接调用 `app(action="open")` 打开普通应用）；重截屏后再操作；核对 `capabilities` |
+| 手机扫码提示「无效的配对码」或拒绝连接 | 旧版 Agent（`0.1.0`/`0.2.0`）不识别新链接、链接超 120 秒/已消费、或非私有局域网 IPv4/开启了 VPN | 升级 Agent 至 `0.4.1`，刷新二维码；局域网 HTTP 须在同一非 VPN 私有局域网 |
+| `explicit device_id required` / `protected_screen`（`403`） / `display_changed`（`409`） / `unsupported_agent_capability`（`422`） | 未显式传 `device_id`、处于锁屏/设置/权限/密码/Agent 界面（或命中安全保护/纯色空白页面）、验证与派发间切换应用或方向，或调用了 ADB 专属能力 | 显式传 `device_id`；退出受保护界面（停留在 Agent 首页可直接调用 `app(action="open")` 打开普通应用）；重截屏后再操作；核对 `capabilities` |
 | 系统设置里无障碍已开启，但 Agent 仍提示未连接 | 同一设备上活跃的 UIAutomator2（`com.github.uiautomator2.Console`）抑制了无障碍绑定（可能由其他主机/容器的 ADB 拉起） | 按第 4 节同设备切换步骤停止 Agent、断开自动 ADB、待 UI Automation 停止后用系统设置 UI 重新开启；勿用 shell 授权或杀进程 |
-| `agent_offline` / `agent_disconnected_outcome_unknown`（`503`） | 手机端停止会话、锁屏、断网或超时超过 20 秒空闲上限 | 在手机端重新手动点击 **开始远程会话**；收到 `outcome_unknown` 先查屏，**切勿自动重试** |
+| `agent_timeout`（`504`） | 只读请求（`info`/`tree`/`screenshot`/`apps`；截图预算 `25s`，`observe` 为 `25s + wait_ms`）超出调用方超时 | **只读超时不会直接断开当前会话**（Core 在同会话内一次确认 `200 {}` 并丢弃迟到结果，继续后续轮询）；可稍后重查或检查手机状态与网络，无需立即重开会话 |
+| `agent_offline` / `agent_disconnected_outcome_unknown`（`503`） | 手机端停止会话、锁屏、断网、会话空闲超 20 秒，或**已下发变更操作**（`tap`/`swipe`/`input`/`key`/`open`）结果不确定时超时/断连（Core 主动关闭会话且不重放） | 在手机端重新手动点击 **开始远程会话**；收到 `outcome_unknown` 须先查屏，**切勿自动重试原变更** |

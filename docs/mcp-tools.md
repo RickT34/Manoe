@@ -5,7 +5,7 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
 ## 调用约定
 
 - **设备选择（`device_id`）**：优先调用 `device_list` 获取稳定 `id`（ADB 为 32 位十六进制，Agent 为 `agent_<32位十六进制>`）。未启用 Agent 模式且恰好只有 1 台已启用 ADB 设备时可省略 `device_id`；**启用 Agent 模式后，除 `device_list` 外所有工具均必须显式传入 `device_id`**。
-- **Agent 能力边界**：Agent（`0.4.0`，Android 11–15 / API 30+）开放受控 9 项能力，不支持 ADB 专属功能（如 `app` 的 `running`/`stop`/`restart`/`install`、`swipe(drag=true)`、非 5 键按键、`input_text` 的 `ime`/`clipboard`/`editor_action`）；受保护前台自动脱敏 `device_info` 前台字段并拦截操作（Agent 首页仅允许 `app(action="open")`）；Android 11–13 缺少系统窗口保护标记且会拒绝纯色/黑屏保护层，详见 [Android Agent 模式](agent-mode.md)。
+- **Agent 能力边界**：Agent（`0.4.1`，Android 11–15 / API 30+）开放受控 9 项能力，不支持 ADB 专属功能（如 `app` 的 `running`/`stop`/`restart`/`install`、`swipe(drag=true)`、非 5 键按键、`input_text` 的 `ime`/`clipboard`/`editor_action`）；受保护前台自动脱敏 `device_info` 前台字段并拦截操作（Agent 首页仅允许 `app(action="open")`）；Android 11–13 缺少系统窗口保护标记，两条截屏路径均会拒绝纯色或无有效像素细节页面；单次 Agent 截图超时为 `25s`（只读超时不会直接断开会话），详见 [Android Agent 模式](agent-mode.md)。
 - **严格参数校验**：MCP 服务端拒绝未声明的多余参数（`additionalProperties: false`），必须使用 `tools/list` 中的精确参数名；布尔控制项（如 `compact`、`include_ui`、`strict_snapshot`、`drag`）与像素/毫秒整数均采用严格类型校验。
 - **不自动重试不确定操作**：遇到超时、Worker 异常（`outcome unknown`）或 `observation_error`（此时 `action_completed: true`、`retry: false`）时，**不要自动重试原动作**，应先重新 `screenshot` 或 `ui_tree` 确认界面状态。
 - **人工接管互斥**：设备在 Web 控制台处于人工接管状态时，所有针对该设备的 MCP 操作会被拒绝（`manual control`）。
@@ -91,7 +91,7 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
   - 坐标模式与方向模式互斥；方向模式（`direction` 必填，不可传 `snapshot_id`）默认滑动屏幕轴长的 `3/5`，可指定原生像素 `distance`（须小于对应屏幕宽/高）。
   - `drag=true` 调用拖拽手势（不可与 `scroll_to` 同用）。
   - `scroll_to`（搭配 `direction`，`max_swipes` `1..8` 默认 `4`）每次滑动前先检查目标是否可见，找到即停（**不自动点击**）并返回 `{"ok": true, "found": true, "swipes": N, "target": {...}}`；界面结构不再变化或达上限返回 `found: false`；滚动期间应用或方向变化返回 `screen changed during scroll`。
-- **`observe` / `wait_ms`**：动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000`，默认 `500`）做**单次固定等待**并采集 **1 帧**（超时 `10s + wait_ms`，最长 `12s`；不做自动稳态轮询，无 `settled` 字段）。观察失败返回 `action_completed: true`、`observation_error: "timeout" | "unavailable"`、`retry: false`（原动作已完成，切勿重试）。
+- **`observe` / `wait_ms`**：动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000`，默认 `500`）做**单次固定等待**并采集 **1 帧**（ADB 超时 `10s + wait_ms`，最长 `12s`；Agent 超时 `25s + wait_ms`，最长 `27s`；不做自动稳态轮询，无 `settled` 字段）。观察失败返回 `action_completed: true`、`observation_error: "timeout" | "unavailable"`、`retry: false`（原动作已完成，切勿重试）。
 
 ## `input_text`、显式编辑器动作与 IME v0.2.0 限制
 

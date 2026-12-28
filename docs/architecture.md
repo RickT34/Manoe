@@ -30,8 +30,8 @@ Phone Agent ──/agent/v1/──────────►│  Core (SQLite +
   - **脱敏 UI 树与选择器（`ui.py`）**：使用 `lxml`（禁用 DTD 与网络实体解析）解析 UI 树，自动清除所有 `password="true"` 节点及子节点文本/描述/提示；支撑 `ui_tree(compact=true)`、`find`、`wait_for`、`scroll_to`、`click(selector/xpath)` 与 `include_ui`（同时用纯黑矩形遮挡图像中的密码框，边界异常则拒绝返回）。
   - **应用目录与本地 APK 审批安装（`apps.py`）**：每个 Worker 维护按 Android 用户隔离、TTL `30s` 的应用目录缓存，通过临时推送 `/app/droidbox-ime.apk` 并调用 `app_process ... io.droidbox.ime.AppCatalog` 读取默认与简体中文标签（无需安装 IME）；`app(action="install")` 仅接受 `DROIDBOX_INSTALL_APKS` 中声明精确 SHA-256 且位于 `/opt/droidbox/apks/<package>.apk` 的常规文件（`O_NOFOLLOW`、≤ 256 MiB、`aapt dump badging` 校验包名、`pm install -R` 拒绝覆盖）。
   - **快照缓存（`snapshots.py`、`vision.py`）**：每个 Worker 维护独立的内存快照缓存 `Snapshots`（最多 4 张、总像素 ≤ 32M、单帧 ≤ 16MP、TTL `120s`，绝不跨设备或跨传输共享）：`screenshot` 支持 `low/standard/high/original` 画质、`T/V/R` 目标标注、父快照 `region` 裁剪与 `include_ui`；基于 `snapshot_id` 的 `click`/`swipe` 执行前按目标类型校验（默认必查包名/方向/分辨率/过期，`T*` 查控件签名与边界，`V*` 查局部像素，原始坐标允许像素变化；显式传 `strict_snapshot=true` 追加全屏与触点/路径像素校验）；任一变更操作入执行（含 `app` 的 `open`/`stop`/`restart`/`install`）或 `_revision` 变化/Worker 退出即清空缓存。
-  - **动作后延迟观察**：`observe`（`"screenshot"` / `"annotated"`，可选 `include_ui=true`）在原动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000ms`）单次固定等待后采集 1 帧截图（总预算 `10s + wait_ms`，不做自动稳态轮询，无 `settled` 字段）；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
-  - 任意超时、取消或非预期异常会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
+  - **动作后延迟观察**：`observe`（`"screenshot"` / `"annotated"`，可选 `include_ui=true`）在原动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000ms`）单次固定等待后采集 1 帧截图（总预算：ADB 为 `10s + wait_ms`，Agent 为 `25s + wait_ms`；不做自动稳态轮询，无 `settled` 字段）；观察失败仅返回 `action_completed: true` 与 `observation_error`，绝不回滚或重试动作。
+  - ADB 设备出现任意超时、取消或非预期异常时会立即 `kill` 并回收 Worker，向调用方返回 `504`/`502`（`outcome unknown`）。
 - **可选 DroidBox IME v0.2.0 生命周期与打包（`ime/`、`backend/droidbox/ime.py`、`backend/Dockerfile`）**：
   - **构建与打包**：`compose.build.yaml` 与 `.github/workflows/ci.yaml` 以仓库根目录为上下文构建 `backend/Dockerfile`（由 `backend/Dockerfile.dockerignore` 过滤，运行阶段安装 `adb` 与 `aapt`）；`keyboard` 构建阶段运行 `ime/build.sh`（校验 `ime/toolchain.lock`、执行 JVM 单测 `ime/test/Tests.kt`、编译 DEX、4 字节对齐），在 `tmpfs` 中生成一次性 RSA-2048 测试密钥签名（不写入镜像），产出 `/app/droidbox-ime.apk`（包名 `io.droidbox.ime`，组件 `.DroidBoxIme`，`versionCode=2`，无键盘 UI，同时内含 `AppCatalog` 辅助类；Provider 仅允许具备 `DUMP` 权限的 shell/root 调用）。
   - **受控切换、编辑器动作与恢复**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:2`，临时切换为 DroidBox IME 并执行单次 `content call`（支持在写入验证通过后附带显式 `editor_action`），最后在 `finally`（及 `Core.close()`）通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。若传输已更换，需在设备上手动恢复原输入法后由管理员调用内部管理口 `POST /devices/{id}/recover-ime`（传当前 `transport_id`）只读核验解阻。测试签名仅限测试环境。
@@ -39,7 +39,7 @@ Phone Agent ──/agent/v1/──────────►│  Core (SQLite +
 - **可选 Android Agent 传输（`agent/`、`backend/droidbox/agent*.py`、`droidbox`）**：
   - 启用 `DROIDBOX_AGENT_MODE=1`（`compose.agent.yaml` / `./droidbox up`）后，同一端口支持三种信任模式：可信局域网直连 HTTP（默认）、自有反向代理终结 TLS（`DROIDBOX_PUBLIC_URL=https://...`，`./droidbox up` 默认绑定 `127.0.0.1` 私有上游），以及旧版内置固定证书 HTTPS（`DROIDBOX_AGENT_ORIGIN=https://...`，并发上限 `96`）。Core 校验 `Host` 与公开 Origin 一致，同时提供 `/agent/v1/{pair,session,poll,result,stop,revoke}` 与需 `Authorization: Bearer <mcp-token>` 的 `/mcp`。
   - 一次性配对链接（有效期 `120s`、单次消费，新格式 `droidbox://pair?url=...&code=...`，仅旧版固定 TLS 带 `pin`）可通过受私有管理口保护的 Web 二维码接口（`/pairing*`、支持刷新与取消）或本地 CLI（`python -m droidbox.agent_cli`）签发，MCP 令牌仅通过 CLI 签发；数据库仅存 SHA-256 摘要，并记录 `agent_tls` 迁移守卫与 `agent_history`（最近在线时间与上次会话能力）。
-  - 每个在线 Agent 会话（单设备单会话，全局最多 `32` 个并发会话）对应一个 `AgentSession`/`AgentDriver`，复用既有 UI 树/快照引擎；对 `tap`/`swipe`/`input` 强绑定 `expected={package,width,height,rotation}` 并在 Android 端与 Core 端双重拦截受保护页面，无自动回退至 ADB。详细接入与 Nginx 代理示例见 [Android Agent 模式](agent-mode.md)。
+  - 每个在线 Agent 会话（单设备单会话，全局最多 `32` 个并发会话）对应一个 `AgentSession`/`AgentDriver`，复用既有 UI 树/快照引擎；对 `tap`/`swipe`/`input` 强绑定 `expected={package,width,height,rotation}` 并在 Android 端与 Core 端双重拦截受保护页面，无自动回退至 ADB。Agent 截图预算为 `25s`（`observe` 为 `25s + wait_ms`）；只读请求（`info`/`tree`/`screenshot`/`apps`）超时时返回 `agent_timeout`（`504`）而不中断会话，设备端含最多 `+5s` 上报宽限（总上限 `45s`，不延长调用方超时），同会话内迟到结果一次确认 `200 {}` 并丢弃负载；已下发变更结果不确定时则关闭会话且不重放（`agent_disconnected_outcome_unknown`，`503`）。Agent `0.4.1`（`versionCode=6`）在完整响应后允许复用非终止 HTTP 连接并隔离单次请求取消。详细接入与 Nginx 代理示例见 [Android Agent 模式](agent-mode.md)。
 
 ### Web（`web/`，可选）
 
@@ -58,8 +58,8 @@ Phone Agent ──/agent/v1/──────────►│  Core (SQLite +
 | 设备发现扫描周期 | `2s` | `backend/droidbox/core.py` |
 | TCP 目标断线重连退避 | `2s` 起步，指数退避至 `60s` | `backend/droidbox/core.py` |
 | 设备排队与旧 Worker 回收预算 | `5s`，队列上限 `32` | `backend/droidbox/execution.py` |
-| `screenshot` / `ui_tree` / `probe` 超时 | `10s` | `backend/droidbox/execution.py` |
-| 动作后观察（`observe`）超时与等待 | `10s + wait_ms`（最长 `12s`）；`wait_ms` 为 `0..2000ms`（默认 `500ms`）单次固定等待后采 1 帧，无自动稳态轮询 | `backend/droidbox/execution.py`, `snapshots.py`, `mcp.py` |
+| `screenshot` / `ui_tree` / `probe` 超时 | ADB `screenshot`、`ui_tree`、`probe` 与 Agent `ui_tree` 为 `10s`；Agent `screenshot` 为 `25s` | `backend/droidbox/execution.py` |
+| 动作后观察（`observe`）超时与等待 | ADB 为 `10s + wait_ms`（最长 `12s`），Agent 为 `25s + wait_ms`（最长 `27s`）；`wait_ms` 为 `0..2000ms`（默认 `500ms`）单次固定等待后采 1 帧，无自动稳态轮询 | `backend/droidbox/execution.py`, `snapshots.py`, `mcp.py` |
 | Worker 快照缓存限额 | TTL `120s`，上限 `4` 张，总像素 ≤ `32,000,000`，单帧 ≤ `16,777,216`（16MP），标注上限 `24` | `backend/droidbox/snapshots.py`, `vision.py` |
 | `find` / `xpath_find` / `xpath_click` 超时 | `15s` | `backend/droidbox/execution.py` |
 | `wait_for` 超时与轮询间隔 | Worker 上限 `35s`；参数 `timeout` `0..30s`（默认 `5s`），每 `0.25s` 轮询 | `backend/droidbox/execution.py`, `mcp.py`, `ui.py` |
@@ -72,4 +72,4 @@ Phone Agent ──/agent/v1/──────────►│  Core (SQLite +
 | 投屏首帧启动超时 | 服务端 `20s`，浏览器 `25s` | `web/session.mjs`, `web/src/screen.jsx` |
 | 投屏心跳与租约续期间隔 | `10s`（WS 单帧上限 `512 B`，输入队列 `32`，积压 `4 MiB` 断开） | `web/server.mjs`, `web/session.mjs` |
 | 文件收发与消息限额 | 单文件 `8 MiB`，JSON 请求体 `4096 B`，Worker 响应上限 `32 MiB` | `backend/droidbox/worker.py`, `http.py`, `execution.py`, `web/core.mjs` |
-| Agent 长轮询 / 空闲 / 配对 / 报文限额 | 轮询 `12s`，会话空闲 `20s`，配对链接 `120s`，并发会话上限 `32`，HTTP 读体 `8s`；控制体 `4 KiB`，结果体 `12 MiB`，MCP POST `1 MiB` | `backend/droidbox/agent.py`, `agent_cli.py`, `agent_http.py` |
+| Agent 长轮询 / 空闲 / 只读宽限 / 配对 / 报文限额 | 轮询 `12s`，会话空闲 `20s`，只读上报宽限 `+5s`（设备端总预算上限 `45s`，不延长调用方超时；只读超时不断线，已下发变更不确定则断线），配对链接 `120s`，并发会话上限 `32`，HTTP 读体 `8s`；控制体 `4 KiB`，结果体 `12 MiB`，MCP POST `1 MiB` | `backend/droidbox/agent.py`, `agent_cli.py`, `agent_http.py`, `execution.py` |

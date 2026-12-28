@@ -26,7 +26,7 @@ DroidBox 是面向自托管环境的 Android 设备自动化网关，通过 Dock
 ```
 
 1. 打开启动器输出的控制台地址（如 `http://<局域网IP>:8080/ui/`）登录，点击 **添加设备** 显示 **120 秒单次有效二维码**（可刷新或 **复制链接**，关闭弹窗自动作废）。
-2. 在手机安装并打开 **DroidBox Agent 0.4.0**（构建见 `bash agent/build.sh`）-> 点击 **扫码配对**（或 **粘贴配对链接** / `droidbox://pair?...` 深链）-> 核对地址并勾选明文风险后点击 **允许 HTTP 配对**（反向代理 HTTPS 下核对域名后点击 **确认配对**）。
+2. 在手机安装并打开 **DroidBox Agent 0.4.1**（构建见 `bash agent/build.sh`）-> 点击 **扫码配对**（或 **粘贴配对链接** / `droidbox://pair?...` 深链）-> 核对地址并勾选明文风险后点击 **允许 HTTP 配对**（反向代理 HTTPS 下核对域名后点击 **确认配对**）。
 3. 首次完成一次性配对与系统权限开启（无障碍服务 + 会话通知）后不会自动共享；日常使用时在手机点击 **开始远程会话** 即可接入自动化（停留在 Agent 首页时 Core 也可直接调用 `app(action="open")` 打开普通应用；通知栏常驻 **立即停止**，网页或手机端均可随时 **解除配对**）。
 
 常用启停：`./droidbox restart`、`./droidbox stop`、`./droidbox up --dry-run`。反向代理 HTTPS（Nginx 示例）、双端口迁移与能力对比见 [Android Agent 模式](docs/agent-mode.md)。
@@ -149,7 +149,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 - **运行时状态与限制**：
   - 人工接管租约保存在 Core 内存中（TTL 30 秒，Web 持续续期），接管期间 MCP 工具与文件传输返回 `423`；
   - 文件传输仅限设备 `/storage/emulated/0/Download` 目录，单文件上限 `8 MiB`，不支持覆盖已有文件；
-  - 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**，由调用方先确认画面或 UI 状态；
+  - ADB 执行超时或 Worker 异常时会立即终止 Worker 且**不自动重试**（Agent 模式下只读请求超时返回 `agent_timeout` 而不中断会话，已下发变更结果不确定时则断开会话且不重放），由调用方先确认画面或 UI 状态；
   - `input_text` 默认使用剪贴板。插入时按选区比对完整文本，焦点或选区不明确时可能拒绝或返回未知结果，请勿自动重试。Core 在内存中保留原文本，工作进程退出后仍会检查剪贴板，仅在内容仍匹配本次写入时尝试恢复。剪贴板不可读时拒绝写入。按目标启用的 DroidBox IME 已在 Android 15 Redroid 多行测试框中验证，测试签名仅限测试环境。
   - 若更换传输连接后仍显示 `restore_pending`，请先在设备上恢复之前的键盘和启用列表。管理员可在内部管理接口向 `POST /devices/{id}/recover-ime` 提交当前连接的 `{"transport_id":"数字编号"}`。Core 只读核对 Android 用户、Android ID 和原键盘配置，验证成功后解除阻塞，不会在新连接上自动改写设置。
 
