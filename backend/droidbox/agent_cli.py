@@ -123,6 +123,8 @@ class Credentials:
                 id TEXT PRIMARY KEY, name TEXT NOT NULL, token BLOB NOT NULL UNIQUE,
                 enabled INTEGER NOT NULL DEFAULT 1);
             CREATE TABLE IF NOT EXISTS mcp_secret (slot INTEGER PRIMARY KEY, hash BLOB NOT NULL);
+            CREATE TABLE IF NOT EXISTS mcp_test_secret (
+                slot INTEGER PRIMARY KEY CHECK(slot=1), hash BLOB NOT NULL, expires REAL NOT NULL);
             CREATE TABLE IF NOT EXISTS agent_tls (slot INTEGER PRIMARY KEY, pin TEXT NOT NULL);
         """)
 
@@ -211,7 +213,23 @@ class Credentials:
         token = secrets.token_urlsafe(32)
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO mcp_secret VALUES (1,?)", (digest(token),))
+            self.db.execute("DELETE FROM mcp_test_secret")
         return token
+
+    def issue_test_token(self):
+        token = secrets.token_urlsafe(32)
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO mcp_test_secret VALUES (1,?,?)",
+                            (digest(token), time.time() + 600))
+        return token
+
+    def allows_mcp(self, token):
+        hashed = digest(token)
+        return self.db.execute("""
+            SELECT 1 FROM mcp_secret WHERE slot=1 AND hash=?
+            UNION ALL
+            SELECT 1 FROM mcp_test_secret WHERE hash=? AND expires>?
+        """, (hashed, hashed, time.time())).fetchone() is not None
 
     def revoke(self, device_id):
         with self.db:
@@ -222,7 +240,7 @@ class Credentials:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=["pair", "mcp-token", "revoke", "check-tls"])
+    parser.add_argument("action", choices=["pair", "mcp-token", "mcp-test-token", "revoke", "check-tls"])
     parser.add_argument("device_id", nargs="?")
     args = parser.parse_args()
     origin = configured_origin(os.environ)
@@ -242,6 +260,8 @@ def main():
         print(store.pair_link(origin, cert, key))
     elif args.action == "mcp-token":
         print(store.rotate())
+    elif args.action == "mcp-test-token":
+        print(store.issue_test_token())
     elif not store.revoke(args.device_id):
         parser.error("unknown agent")
 

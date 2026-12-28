@@ -272,6 +272,51 @@ async def test_operator_revocation_and_no_fallback(env):
     assert not core.listing()
 
 
+async def test_temporary_mcp_cli(env, monkeypatch):
+    from droidbox import agent_cli as cli
+    core, app, phone, _, primary = env
+    store = core.agents.store
+    clock = SimpleNamespace(time=lambda: 1000)
+    monkeypatch.setattr(cli, "time", clock)
+    monkeypatch.setattr(cli.os, "umask", lambda _: None)
+    printed = []
+    monkeypatch.setattr(cli, "print", printed.append, raising=False)
+
+    def issue(letter, action="mcp-test-token"):
+        monkeypatch.setattr(cli, "secrets", SimpleNamespace(token_urlsafe=lambda _: letter * 43))
+        monkeypatch.setattr("sys.argv", ["agent_cli", action])
+        cli.main()
+        assert printed == [letter * 43]
+        return printed.pop()
+
+    async def denied(token):
+        auth = {"Authorization": "Bearer " + token}
+        assert (await phone.post("/mcp", headers=auth, json={})).status_code == 401
+
+    assert not store.db.execute("SELECT 1 FROM mcp_test_secret").fetchone()
+    first = issue("a")
+    second = issue("b")
+    await denied(first)
+    rows = store.db.execute("SELECT hash,expires FROM mcp_test_secret").fetchall()
+    assert [tuple(row) for row in rows] == [(cli.digest(second), 1600)]
+    assert store.allows_mcp(primary)
+    assert (await phone.post("/mcp", json={})).status_code == 401
+    headers = {"Authorization": "Bearer " + second}
+    assert (await phone.post(ROOT+"revoke", headers=headers, json={})).status_code == 401
+    clock.time = lambda: 1599
+    async with sdk(app, second) as client:
+        assert len((await client.list_tools()).tools) == 11
+    clock.time = lambda: 1600
+    await denied(second)
+    assert store.allows_mcp(primary)
+    third = issue("c")
+    assert store.allows_mcp(third)
+    replacement = issue("d", "mcp-token")
+    await denied(primary)
+    await denied(third)
+    assert store.allows_mcp(replacement)
+
+
 async def test_gateway_operator_access(env):
     _, app, phone, _, secret = env
     async with sdk(app, secret, "192.0.2.1") as client:

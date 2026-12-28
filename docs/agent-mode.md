@@ -166,7 +166,10 @@ bash agent/build.sh
 ### 签发 MCP Bearer 令牌与手动 CLI
 
 ```bash
-# 签发/轮换独立 MCP Bearer 令牌（Agent 模式必需）
+# 临时测试 MCP（10 分钟，仅一个名额，重新签发只替换上一个测试令牌）
+docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli mcp-test-token
+
+# 签发/轮换 MCP 主令牌，同时撤销测试令牌
 docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli mcp-token
 
 # 无 Web 时手动生成一次性 120 秒配对链接 / 撤销设备
@@ -174,6 +177,7 @@ docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbo
 docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli revoke "$AGENT_DEVICE_ID"
 ```
 
+- 两种令牌均有完整 MCP 操作权限，仅在私密终端签发，避免写入日志。测试令牌到期后新请求返回 `401`。
 - MCP 客户端访问 `<公开Origin>/mcp`（例如 `http://<局域网IP>:8080/mcp` 或 `https://desk.example.org/mcp`），携带 `Authorization: Bearer <mcp-token>` 且保持 `Host` 与公开 Origin 一致，POST 体上限 `1 MiB`；无需再配置旧版 `DROIDBOX_MCP_GATEWAY`。
 
 ### 跨设备与 ADB 并存及同设备切换限制

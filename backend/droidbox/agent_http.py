@@ -11,7 +11,6 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from .agent import OPS
-from .agent_cli import digest
 from .execution import Error
 from .http import body
 
@@ -138,7 +137,7 @@ def secure(app, hub, allowed=None, public=None, pinned=True):
                 if not public and not operator_peer(req, allowed):
                     raise Error("not_found", 404)
                 token = bearer(req)
-                if not hub.db.execute("SELECT 1 FROM mcp_secret WHERE hash=?", (digest(token),)).fetchone():
+                if not hub.store.allows_mcp(token):
                     raise Error("unauthorized", 401)
                 if req.method == "POST":
                     length = req.headers.get("content-length", "")
