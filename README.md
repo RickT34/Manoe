@@ -2,11 +2,11 @@
 
 DroidBox 是面向自托管环境的 Android 设备自动化网关，通过 Docker Compose 运行：
 
-- **Core（必选）**：管理共享 ADB、设备注册与隔离 Worker，对外提供 **MCP Streamable HTTP** 接口（`/mcp`），供支持 MCP 的 Agent 直接操作 Android 设备。
-- **Web（可选，`--profile web`）**：提供简洁中文设备控制台，支持状态查看、只读投屏、带租约的人工接管（自动暂停 Agent 操作）以及 `Download` 目录文件收发。
+- **Core（必选）**：管理共享 ADB、设备注册与隔离 Worker，对外提供 **MCP Streamable HTTP** 接口（`/mcp`），供支持 MCP 的 Agent 直接操作 Android 设备；另支持可选的 **HTTPS Android Agent 模式**（无需 ADB，手机安装独立 Agent 应用并手动开启会话，可独立运行或与 ADB 并存）。
+- **Web（可选，`--profile web`）**：提供简洁中文设备控制台，支持状态查看、ADB 设备只读投屏与带租约人工接管、ADB `Download` 目录文件收发，以及 Agent 设备状态/能力查看与配对撤销指引。
 
 > [!WARNING]
-> **安全与信任边界**：Core 与 Web 均**不提供用户认证与鉴权**。默认仅绑定本机回环地址（`127.0.0.1:8000`、`127.0.0.1:8080`），管理接口（`9000`）与 ADB 服务（`5037`）仅在 Compose 内部网络暴露。请勿将任何端口直接暴露到不可信网络；如需远程访问 Web，请放在带认证的 HTTPS 反向代理之后并配置 `WEB_ORIGIN`。
+> **安全与信任边界**：默认 ADB 模式下，Core 与 Web 均**不提供用户认证与鉴权**，仅绑定本机回环地址（`127.0.0.1:8000`、`127.0.0.1:8080`），管理接口（`9000`）与 ADB 服务（`5037`）仅在 Compose 内部网络暴露。启用可选 **Agent 模式**（`compose.agent.yaml`）后，8000 端口切换为 **HTTPS**（Agent 使用证书固定 + 独立设备令牌，本地 MCP 使用独立 Bearer 令牌 + 回环/网关校验），管理口 `9000` 收缩至本机回环；请仍将其限制在受信任局域网内。如需远程访问 Web，请放在带认证的 HTTPS 反向代理之后并配置 `WEB_ORIGIN`。
 
 ## 快速开始
 
@@ -22,6 +22,7 @@ cp .env.example .env
 - 多台 Redroid：`cp examples/compose.multi-redroid.yaml compose.override.yaml`
 - Linux USB 直通：`cp examples/compose.usb.yaml compose.override.yaml`
 - 已有网络 ADB 设备：无需覆盖文件，在 `.env` 中设置 `ADB_ADDRESSES=192.0.2.10:5555`（或在启动 Web 后动态添加）
+- 可选 Android Agent 模式（无需 ADB，或与 ADB 并存）：配合 `compose.agent.yaml`、HTTPS 局域网地址与手机端 Agent APK 使用，详见 [Android Agent 模式](docs/agent-mode.md)
 
 ### 2. 启动服务
 
@@ -79,6 +80,11 @@ docker compose up -d
 | `DROIDBOX_IME_TARGETS` | 空 | 可选，逗号或空格分隔的精确 ADB 目标列表，用于**显式启用** DroidBox IME（默认关闭；仅建议在一次性单台 Redroid 中设为 `redroid:5555`） |
 | `DROIDBOX_LEGACY_TOOLS` | `0` | 设为 `1` 时恢复 4 个旧版兼容工具名（`open_app`、`xpath_find`、`window_size`、`xpath_click`，总计 15 个）；默认仅暴露 11 个默认工具 |
 | `DROIDBOX_INSTALL_APKS` | 空 | 可选，逗号分隔的 `package=<64位小写sha256>` 白名单；仅允许通过 `app(action="install")` 安装 `./data/apks/<package>.apk`（只读挂载至 `/opt/droidbox/apks:ro`） |
+| `DROIDBOX_NO_ADB` | `0` | 设为 `1` 时禁用 ADB 守护进程与设备发现（用于纯 Agent 模式） |
+| `DROIDBOX_AGENT_ORIGIN` | 空 | 可选，启用 HTTPS Agent 模式的外部可访问 Origin（如 `https://192.0.2.10:8000`，无路径）；留空关闭 Agent 模式 |
+| `DROIDBOX_AGENT_BIND` | 空 | 配合 `compose.agent.yaml` 必填：Core 监听 Agent 流量的服务器局域网 IP（同时保留 `127.0.0.1` 本地 MCP 映射） |
+| `DROIDBOX_MCP_GATEWAY` | 空 | 可选，Docker 宿主机访问 Agent 模式 HTTPS MCP 时设置精确网关 IP 或 `auto`（单 IPv4 默认路由） |
+| `DROIDBOX_TLS_CERT` / `DROIDBOX_TLS_KEY` | 空 | 可选，Agent 模式自定义 PEM 证书与私钥路径（容器内须可读，如 `/data/...`）；未设时自动生成 `./data/core/agent.crt` 与 `agent.key` |
 | `WEB_ORIGIN` | 未设置 | 可选，经 `compose.yaml` 透传给 `web`：置于 HTTPS 认证反向代理后时填写精确公开 Origin（无末尾 `/`），代理需透传 `Host` 与 WebSocket 升级 |
 
 ### 升级步骤
@@ -103,7 +109,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
   - Redroid 示例需要 Linux 内核支持 Binder，并使用 `privileged: true` 运行 Android 容器。
   - USB 示例仅适用于 Linux 宿主机，需挂载 `/dev/bus/usb` 并配置 `device_cgroup_rules: ["c 189:* rwm"]`。
 - **持久化状态**：
-  - `./data/core/devices.sqlite3` 保存设备稳定 ID、自定义名称、启停状态及别名；
+  - `./data/core/devices.sqlite3` 保存设备稳定 ID、自定义名称、启停状态、别名以及 Agent 哈希凭据/MCP 令牌哈希；启用 Agent 模式时默认 TLS 证书 `agent.crt`/`agent.key`（`0600`）也保存在 `./data/core/`；
   - `./data/adb` 挂载为 `/root/.android`，保存 ADB 密钥对（删除会导致物理机/TCP 设备要求重新授权）；
   - `./data/apks` 以只读方式挂载为 `/opt/droidbox/apks:ro`，仅用于存放经 `DROIDBOX_INSTALL_APKS` 声明 SHA-256 的本地待装 APK（拒绝软链接，校验包名与 256 MiB 上限，禁止覆盖已安装应用）；
   - `./data/redroid*` 保存 Redroid Android 用户数据。
@@ -117,6 +123,7 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 ## 进阶文档
 
 - [MCP 工具参考](docs/mcp-tools.md)：默认 11 个工具（含 `DROIDBOX_LEGACY_TOOLS` 兼容开关）、应用管理与白名单安装、选择器/等待、`include_ui` 联合观察、手势与 IME 编辑器动作
+- [Android Agent 模式](docs/agent-mode.md)：独立/并存快速开始、APK 构建安装、TLS 证书与配对、权限/停止/撤销、能力对比与局域网排障
 - [内部架构与超时](docs/architecture.md)：Core/Web/ADB/Worker 隔离、快照校验失效机制与完整超时/限额表
 - [设备与存储示例](docs/examples.md)：单/多 Redroid、USB、TCP 接入与数据目录管理
 - [性能与持续压测](docs/performance-testing.md)：离线并发回归与隔离 Redroid 只读 MCP 压测说明
@@ -126,6 +133,6 @@ docker compose -f compose.yaml -f compose.build.yaml -f compose.override.yaml --
 
 DroidBox 仓库**尚未选定项目自身的开源许可证**（当前不包含项目 `LICENSE` 文件）。项目运行与构建依赖以下上游组件，均遵循各自原许可证：
 
-- **后端与 IME 构建（`backend/`、`ime/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
+- **后端与 Android 构建（`backend/`、`ime/`、`agent/`）**：`mcp`（MIT）、`uiautomator2`（MIT）、`adbutils`（MIT）、`starlette`（BSD-3-Clause）、`uvicorn`（BSD-3-Clause）、`lxml`（BSD-3-Clause）、`pillow`（MIT-CMU）、`cryptography`（Apache-2.0 / BSD-3-Clause）、Android Platform Tools `adb` 与 `aapt`（Apache-2.0）、`uv`（Apache-2.0 / MIT）；IME 与 Agent APK 构建阶段依赖 Eclipse Temurin JDK 21、Kotlin 2.1.21（Apache-2.0）与 Android SDK Platform 34 / Build-Tools r36（以 `ime/toolchain.lock` 校验）。
 - **Web 控制台（`web/`）**：Tango ADB 套件 `@yume-chan/adb`、`@yume-chan/adb-scrcpy`、`@yume-chan/adb-server-node-tcp`、`@yume-chan/scrcpy`、`@yume-chan/scrcpy-decoder-webcodecs`（MIT）；`ws`、`react`、`react-dom`、`esbuild`（MIT）；`lucide-react`（ISC）；`Genymobile/scrcpy` `scrcpy-server` v3.3.3（Apache-2.0）。
 - **可选 Android 容器示例（`examples/`）**：`redroid/redroid`（Apache-2.0，基于 AOSP）。

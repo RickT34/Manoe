@@ -4,7 +4,8 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 
 ## 调用约定
 
-- **设备选择（`device_id`）**：优先调用 `device_list` 获取 32 位十六进制稳定 `id`。**仅当当前恰好只有 1 台已启用设备时**可省略 `device_id`；否则必须显式传入 `device_id`。
+- **设备选择（`device_id`）**：优先调用 `device_list` 获取稳定 `id`（ADB 为 32 位十六进制，Agent 为 `agent_<32位十六进制>`）。未启用 Agent 模式且恰好只有 1 台已启用 ADB 设备时可省略 `device_id`；**启用 Agent 模式后，除 `device_list` 外所有工具均必须显式传入 `device_id`**。
+- **Agent 能力边界**：Agent 设备不支持 ADB 专属功能（如 `app` 的 `running`/`stop`/`restart`/`install`、`swipe(drag=true)`、非 5 键按键、`input_text` 的 `ime`/`clipboard`/`editor_action`），Android 11–13 仅支持只读 `info`/`apps`/`screenshot`；详见 [Android Agent 模式](agent-mode.md)。
 - **严格参数校验**：MCP 服务端拒绝未声明的多余参数（`additionalProperties: false`），必须使用 `tools/list` 中的精确参数名；布尔控制项（如 `compact`、`include_ui`、`strict_snapshot`、`drag`）与像素/毫秒整数均采用严格类型校验。
 - **不自动重试不确定操作**：遇到超时、Worker 异常（`outcome unknown`）或 `observation_error`（此时 `action_completed: true`、`retry: false`）时，**不要自动重试原动作**，应先重新 `screenshot` 或 `ui_tree` 确认界面状态。
 - **人工接管互斥**：设备在 Web 控制台处于人工接管状态时，所有针对该设备的 MCP 操作会被拒绝（`manual control`）。
@@ -131,4 +132,6 @@ DroidBox Core 在 `http://127.0.0.1:${MCP_PORT:-8000}/mcp` 提供标准 **MCP St
 
 ## `device_list` 返回字段
 
-- `id`、`name`、`enabled`、`online`、`adb`、`serial`、`transport_id`（已验证的实时 ADB 数字传输 ID，离线时为 `null`）、`aliases`、`removable`、`rpc`、`heartbeat`、`busy`、`takeover`。
+- 通用字段：`id`、`name`、`enabled`、`online`、`serial`、`transport_id`、`aliases`、`removable`、`busy`、`takeover`。
+- ADB 设备附加：`adb`、`rpc`、`heartbeat`、`restore_pending`。
+- Agent 设备附加：`driver: "agent"`，在线时包含 `model`、`sdk`、`width`、`height`、`capabilities`（仅声明当前已授权能力）。

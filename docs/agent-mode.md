@@ -1,0 +1,140 @@
+# Android Agent 模式（HTTPS 仅应用接入）
+
+DroidBox Agent 是独立于离线 IME 的可选 Android 应用（`io.droidbox.agent`，最低 Android 11 / API 30，目标 API 35）。它通过**用户手动开启的无障碍服务**与 Core 建立出站 HTTPS 长轮询连接，**无需 ADB、无需设备端监听端口、不自动拉起、不开机自启**。可单独运行（`DROIDBOX_NO_ADB=1`），也可与 ADB/Redroid/USB 并存。
+
+> [!WARNING]
+> **安全与范围说明**：
+> - 仅在**受信任局域网**启用 Agent 模式，切勿直接暴露到公网。
+> - 配对不会自动授权控制；每次共享都需在手机端手动点击**开始远程会话**，通知栏常驻**立即停止**。
+> - Agent 会将当前屏幕/界面内容发送到已配对 Core（Core 可能缓存或记录）；开启会话前请关闭隐私应用。
+> - Android Agent 与 Core 的真机联调仍需在受控实验环境中独立验证，当前测试构建使用测试签名，切勿用于生产分发。
+
+## 1. 构建与安装 Agent APK
+
+在 Linux 主机仓库根目录运行（需 JDK 21、Bash、`curl`、`unzip`、`sha256sum`、`python3`；ARM64 另需原生 `aapt2` 位于 `/usr/lib/android-sdk/build-tools/debian/aapt2` 或通过 `AAPT2` 指定）：
+
+```bash
+bash agent/build.sh
+```
+
+- 构建脚本使用 `ime/toolchain.lock` 校验工具链并运行 JVM 单测，产物为 `agent/build/droidbox-agent-test.apk`（CI 的 `android-agent` 任务也会上传同名产物 `droidbox-agent-test`）。
+- 本地测试密钥生成在 `${XDG_CACHE_HOME:-$HOME/.cache}/droidbox-ime/agent-test.p12`（公开测试口令），CI 使用临时密钥签名。不同签名密钥无法覆盖升级，换包前请先卸载手机上旧版 `io.droidbox.agent`。
+- 将 APK 手动安装到目标 Android 手机（DroidBox 不会自动安装或自动授权）。
+
+## 2. 服务端快速开始
+
+Compose 模式需 Docker Compose **2.24.4 及以上**（支持 `compose.agent.yaml` 的 `ports: !override`）。
+
+### 方式 A：纯 Agent 独立模式（不启动 ADB）
+
+在 `.env` 中配置：
+
+```dotenv
+DROIDBOX_NO_ADB=1
+DROIDBOX_AGENT_ORIGIN=https://<服务器局域网IP>:8000
+DROIDBOX_AGENT_BIND=<服务器局域网IP>
+# 宿主机访问 Docker 内 Core 的 HTTPS MCP 时设置 auto（单 IPv4 默认路由）或容器内观测到的网关 IP
+DROIDBOX_MCP_GATEWAY=auto
+```
+
+启动 Core：
+
+```bash
+# 预构建镜像
+docker compose -f compose.yaml -f compose.agent.yaml up -d
+
+# 本地源码构建
+docker compose -f compose.yaml -f compose.build.yaml -f compose.agent.yaml up --build -d
+```
+
+### 方式 B：与 ADB 并存
+
+保持 `DROIDBOX_NO_ADB=0`（默认），将 `compose.agent.yaml` 与设备覆盖文件一起加载（显式 `-f` 需追加 `-f compose.override.yaml`）：
+
+```bash
+docker compose -f compose.yaml -f compose.agent.yaml -f compose.override.yaml up -d
+```
+
+- 并存模式下，ADB 设备 ID 为 32 位十六进制，Agent 设备 ID 为 `agent_<32位十六进制>`；**除 `device_list` 外，所有 MCP 调用必须显式传入 `device_id`**，且 Agent 不会自动回退到 ADB。
+- **管理口与 Web 说明**：启用 Agent/TLS 后，Core 将内部管理端口 `9000` 收缩为仅监听 `127.0.0.1`（不向局域网或桥接网络开放）。如需在 Agent 模式下使用 Web 控制台，请让 Web 与 Core 处于同一网络命名空间（或在原生模式本机回环运行）。
+
+### 原生运行（不经 Docker）
+
+```bash
+DROIDBOX_DATA=/path/to/data \
+DROIDBOX_NO_ADB=1 \
+DROIDBOX_AGENT_ORIGIN=https://<服务器局域网IP>:8000 \
+DROIDBOX_AGENT_LISTEN=<服务器局域网IP> \
+uv run --directory backend --locked python app.py
+```
+
+## 3. TLS 证书、配对与 MCP 令牌
+
+### TLS 证书
+
+- **默认自签证书**：首次启动或执行 `pair` 时，Core 在数据目录生成 365 天有效期的 EC P-256 证书 `./data/core/agent.crt` 与私钥 `./data/core/agent.key`（权限 `0600`），SAN 同时包含 `DROIDBOX_AGENT_ORIGIN` 的主机名/IP、`127.0.0.1` 与 `localhost`。
+- **自定义证书**：将匹配的 PEM 证书与私钥放入 Core 数据目录（容器内路径 `/data/...`），并在 `.env` 中同时设置 `DROIDBOX_TLS_CERT` 与 `DROIDBOX_TLS_KEY`。更换证书会改变叶证书指纹，已配对手机需重新配对。
+
+### 生成一次性配对链接并配对
+
+```bash
+# Docker 模式（原生模式在 backend/ 下用相同 DROIDBOX_DATA 与 DROIDBOX_AGENT_ORIGIN 运行）
+docker compose exec core python -m droidbox.agent_cli pair
+```
+
+1. 命令输出一条 **2 分钟内有效、单次使用**的 `droidbox://pair?url=...&pin=...&code=...` 链接。**切勿转发、截图或写入日志**。
+2. 在手机打开 **DroidBox Agent**，填写**设备名称**并粘贴链接到**配对链接**，点击**核对服务器和证书**。
+3. 通过可信渠道逐字核对 `https://...` 地址与完整 64 位叶证书 DER SHA-256 指纹后，点击**确认配对**。配对后设备仍处于**已配对 · 未共享**（离线）状态。
+
+### 签发 MCP Bearer 令牌并接入本地 MCP
+
+启用 Agent 模式后，MCP 端点升级为 **HTTPS + Bearer 认证**，且与设备令牌完全隔离（不可互换）：
+
+```bash
+docker compose exec core python -m droidbox.agent_cli mcp-token
+```
+
+本机 MCP 客户端连接 `https://127.0.0.1:${MCP_PORT:-8000}/mcp` 时需同时满足：
+- 信任 Core 的叶证书（`./data/core/agent.crt` 或自定义 CA）；
+- 请求头携带 `Authorization: Bearer <mcp-token>`；
+- `Host` 为回环地址（`127.0.0.1`/`localhost`/`[::1]`），来源地址为本机回环或已配置的 `DROIDBOX_MCP_GATEWAY`（忽略代理转发头）；POST 请求体上限 `1 MiB`。
+
+## 4. 权限、启动、停止与撤销
+
+1. **手动授权**：在手机 Agent 首页点击**前往系统开启无障碍服务**与**开启会话通知**完成系统授权（按系统限制手动允许，应用绝不自动提权）。
+2. **显式开始**：点击**开始远程会话** -> 核对共享范围弹窗 -> 点击**开始并返回上一屏**。状态栏会显示常驻通知并附带**立即停止**按钮。
+3. **随时停止**：点击通知栏或应用内的**立即停止**可立即中断会话（离线同样生效）；锁屏、关闭无障碍或通知、断网或进程重启也会终止会话，**不会静默重连**，下次需再次手动开始。
+4. **撤销配对**：
+   - 手机端：停止会话后点击**解除配对**（删除本机凭据并通知 Core）。
+   - 主机端（手机离线或远程撤销失败时）：
+     ```bash
+     docker compose exec core python -m droidbox.agent_cli revoke <agent_device_id>
+     ```
+
+## 5. 功能对比：Agent 模式 vs 可选 ADB 模式
+
+| 能力 | Agent（Android 14+） | Agent（Android 11–13） | 可选 ADB 模式 |
+| --- | --- | --- | --- |
+| 设备信息 / 屏幕尺寸 / 当前应用 | 支持（`info`） | 支持（`info`） | 支持 |
+| 截屏 PNG（原生分辨率） | 支持（遵守安全窗口） | 支持（遵守安全窗口） | 支持 |
+| 可启动应用列表与打开 | `list`/`info`/`current`/`open` | `list`/`info`/`current` | 全部 `app` 动作（含 `running`/`stop`/`restart`/`install` 及中文化目录） |
+| UI 树、`find`、`wait_for`、`include_ui`、`annotate` | 支持（密码/敏感页整体拒传） | 不支持 | 支持 |
+| 点击、滑动（无拖拽）、系统键（5 键） | `tap`/`swipe`（强绑定前台与几何）；`key` 仅 `home`/`back`/`recent`/`notifications`/`quick_settings` | 不支持 | 全部手势（含 `drag`）、任意键名/键码 |
+| 文本输入（`input_text`） | `ACTION_SET_TEXT`（仅 `method="auto"`、`editor_action="none"`，返回 `accepted`） | 不支持 | 校验剪贴板粘贴 + 可选 DroidBox IME（含 `editor_action` 与回读验证） |
+| 浏览器实时投屏 / 人工接管 / `Download` 文件传输 | 不支持 | 不支持 | 支持（Web scrcpy 投屏、租约接管、8 MiB 文件收发） |
+| USB 真机 / Redroid 容器 / Web TCP 管理 | 不适用 | 不适用 | 支持 |
+
+**为什么保留可选 ADB**：如果你需要浏览器实时投屏与接管、文件收发、拖拽、任意按键、强制停止/重启/白名单安装 APK、经回读验证的剪贴板/IME 输入或 Redroid 容器自动化，请使用 ADB 模式（或与 Agent 并存）。
+
+## 6. 局域网安全部署与故障排查
+
+| 现象 / 错误 | 常见原因 | 处理方式 |
+| --- | --- | --- |
+| `docker compose` 报错或拒绝 `ports: !override` | Docker Compose 版本低于 `2.24.4`，或未设置 `DROIDBOX_AGENT_ORIGIN` / `DROIDBOX_AGENT_BIND` | 升级 Compose ≥ `2.24.4`，并在 `.env` 中设置具体局域网 IP（勿填通配地址） |
+| 手机配对提示链接无效、证书不匹配或拒绝连接 | 使用了 `http://`、链接超过 2 分钟或已被消费、证书 SAN 与 `DROIDBOX_AGENT_ORIGIN` 不一致、或更换证书后未重新配对 | 重新运行 `agent_cli pair` 生成新链接；确认手机与服务器在同一局域网且无重定向/代理改写 |
+| 宿主机访问 `https://127.0.0.1:8000/mcp` 返回 `404` 或 `401` | Docker 桥接源 IP 未放行（未设 `DROIDBOX_MCP_GATEWAY`）、`Host` 非回环、或未携带最新 `mcp-token` | 在 `.env` 设置 `DROIDBOX_MCP_GATEWAY=auto`（或容器内实际观测到的网关 IP），用 `agent_cli mcp-token` 生成令牌并以 `Authorization: Bearer <token>` 请求 |
+| `explicit device_id required` | Agent 模式下未传 `device_id` | 先调用 `device_list`，再对所有其他工具显式传入 `device_id` |
+| `protected_screen`（`403`） | 手机处于锁屏、系统设置、权限/安装弹窗、密码框、重叠窗口或 Agent 自身界面 | 退出敏感/受保护页面后重试（客户端与服务端双重拦截，不可绕过） |
+| `display_changed`（`409`） / `image_size_mismatch`（`422`） | 验证与派发间切换了前台应用、屏幕方向或分辨率 | 重新截屏或刷新状态后再执行动作 |
+| `unsupported_agent_capability`（`422`） | 设备为 Android 11–13（仅支持查看）、未授权对应能力，或调用了仅限 ADB 的功能（如 `drag`、非 5 键、`input_text(method="ime"/"clipboard")`、`stop`/`install`、Web 投屏/文件） | 检查 `device_list` 中的 `capabilities` 字段或改用 ADB 设备 |
+| `agent_offline` / `agent_disconnected_outcome_unknown`（`503`） | 手机端停止会话、锁屏、断网或超时超过 20 秒空闲上限 | 在手机端重新手动点击**开始远程会话**；收到 `outcome_unknown` 时先重新查屏，**切勿自动重试** |

@@ -16,9 +16,11 @@ const capabilities = {
 
 function AgentGuide({ id, close }) {
   return <>
-    <p>{id ? "在 Core 主机执行以下命令，撤销后需重新配对。" : "在已启用 Agent 的 Core 主机生成一次性配对链接。"}</p>
+    <p>{id
+      ? "可先在手机 Agent 点击「解除配对」；若手机离线，在 Core 主机执行以下命令撤销（撤销后需重新配对）："
+      : "先使用 compose.agent.yaml 启用 Agent 模式，再在 Core 主机生成一次性配对链接："}</p>
     <code className="command">docker compose exec core python -m droidbox.agent_cli {id ? "revoke " + id : "pair"}</code>
-    {!id && <p>两分钟内在手机的 DroidBox Agent 中粘贴链接，核对地址和证书指纹后确认配对。请勿分享链接或截图。</p>}
+    {!id && <p>两分钟内在手机的 DroidBox Agent 中粘贴链接，核对地址与证书指纹后确认配对；配对后需在手机手动开启无障碍服务与会话通知并点击「开始远程会话」。请勿分享链接或截图。</p>}
     <footer><button onClick={close}>关闭</button></footer>
   </>;
 }
@@ -27,6 +29,9 @@ const errors = {
   422: "请检查输入内容", 423: "设备已被接管，请先释放控制权", 429: "设备繁忙，请稍后重试",
   502: "设备操作异常，结果未知，请刷新确认", 503: "设备离线或 ADB 不可用",
   504: "操作超时，结果未知，请刷新确认",
+  "ADB disabled": "当前 Core 已禁用 ADB（DROIDBOX_NO_ADB=1）",
+  "unsupported_agent_capability": "当前设备不支持此操作",
+  "agent_offline": "Agent 会话未开启或已断开",
   "device busy": "设备正在执行操作，请稍后再试",
   "target is not Web-managed": "该地址来自环境变量，无法在网页中移除",
   "invalid name": "设备名称需为 1–80 个可打印字符",
