@@ -143,3 +143,47 @@ def annotate(image, region, proposals, *, full_frame=False):
         draw.rectangle(tag, fill=palette[label[0]])
         draw.text((tag[0]+3, tag[1]+1), label, font=font, fill="#071823")
     return labels
+
+
+def draw_grid(image, region, full_size, *, subtle=False):
+    """Draw a lightweight 0-1000 normalized coordinate grid (~2-5ms, no UI tree)."""
+    x0, y0, x1, y1 = region
+    fw, fh = full_size
+    w, h = image.size
+    if w < 32 or h < 32 or x1 <= x0 or y1 <= y0 or fw <= 0 or fh <= 0:
+        return
+    overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(overlay)
+    font = ImageFont.load_default(size=max(9, min(18, max(w, h) // (95 if subtle else 85))))
+    line_color = (0, 200, 170, 72) if subtle else (0, 229, 189, 130)
+    bg_color = (7, 24, 35, 160) if subtle else (7, 24, 35, 195)
+    fg_color = (0, 229, 189, 230) if subtle else (0, 229, 189, 255)
+    for step in range(100, 1000, 100):
+        nx = round(step * (fw - 1) / 1000)
+        if x0 < nx < x1:
+            px = (nx - x0) * w // (x1 - x0)
+            if subtle:
+                for py0 in range(0, h, 16):
+                    draw.line([(px, py0), (px, min(h - 1, py0 + 6))], fill=line_color, width=1)
+            else:
+                draw.line([(px, 0), (px, h - 1)], fill=line_color, width=1)
+            label = str(step)
+            _, _, tw, th = draw.textbbox((0, 0), label, font=font)
+            lx = max(0, min(w - tw - 4, px - tw // 2 - 2))
+            draw.rectangle((lx, 2, lx + tw + 4, th + 5), fill=bg_color)
+            draw.text((lx + 2, 2), label, font=font, fill=fg_color)
+        ny = round(step * (fh - 1) / 1000)
+        if y0 < ny < y1:
+            py = (ny - y0) * h // (y1 - y0)
+            if subtle:
+                for px0 in range(0, w, 16):
+                    draw.line([(px0, py), (min(w - 1, px0 + 6), py)], fill=line_color, width=1)
+            else:
+                draw.line([(0, py), (w - 1, py)], fill=line_color, width=1)
+            label = str(step)
+            _, _, tw, th = draw.textbbox((0, 0), label, font=font)
+            ly = max(0, min(h - th - 4, py - th // 2 - 2))
+            draw.rectangle((2, ly, tw + 6, ly + th + 4), fill=bg_color)
+            draw.text((4, ly + 1), label, font=font, fill=fg_color)
+    composited = Image.alpha_composite(image.convert("RGBA"), overlay).convert("RGB")
+    image.paste(composited)

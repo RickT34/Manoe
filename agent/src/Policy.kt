@@ -25,9 +25,163 @@ internal data class TargetScreen(val pkg: String, val width: Int, val height: In
     fun fits(w: Int, h: Int) = w == width && h == height && w.toLong() * h <= 16_777_216
 }
 
+internal enum class SecurityPolicy(val wire: String) {
+    STRICT("strict"),
+    BALANCED("balanced"),
+    LAB("lab");
+
+    companion object {
+        fun fromWire(value: String?): SecurityPolicy =
+            entries.firstOrNull { it.wire == value } ?: STRICT
+    }
+}
+
+internal const val WIN_APPLICATION = 1
+internal const val WIN_INPUT_METHOD = 2
+internal const val WIN_SYSTEM = 3
+internal const val WIN_ACCESSIBILITY_OVERLAY = 4
+internal const val WIN_SPLIT_SCREEN_DIVIDER = 5
+internal const val WIN_MAGNIFICATION_OVERLAY = 6
+
+internal fun windowTypeName(type: Int): String = when (type) {
+    WIN_APPLICATION -> "application"
+    WIN_INPUT_METHOD -> "input_method"
+    WIN_SYSTEM -> "system"
+    WIN_ACCESSIBILITY_OVERLAY -> "accessibility_overlay"
+    WIN_SPLIT_SCREEN_DIVIDER -> "split_screen_divider"
+    WIN_MAGNIFICATION_OVERLAY -> "magnification_overlay"
+    else -> "type_$type"
+}
+
 // Only redundant foreground metadata reads can share a check. Never authorize content
 // or an action from an earlier capture, even if the app has kept the same window.
-internal data class Frame(val left: Int, val top: Int, val right: Int, val bottom: Int)
+internal data class Frame(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+    val width get() = right - left
+    val height get() = bottom - top
+    val isEmpty get() = left >= right || top >= bottom
+    val area get() = if (isEmpty) 0L else width.toLong() * height.toLong()
+
+    fun intersect(other: Frame): Frame? {
+        val l = maxOf(left, other.left)
+        val t = maxOf(top, other.top)
+        val r = minOf(right, other.right)
+        val b = minOf(bottom, other.bottom)
+        return if (l < r && t < b) Frame(l, t, r, b) else null
+    }
+
+    fun union(other: Frame) = Frame(
+        minOf(left, other.left), minOf(top, other.top),
+        maxOf(right, other.right), maxOf(bottom, other.bottom)
+    )
+}
+
+internal data class WindowInfoData(
+    val id: Int,
+    val type: Int,
+    val layer: Int,
+    val active: Boolean,
+    val focused: Boolean,
+    val displayId: Int,
+    val pip: Boolean,
+    val frame: Frame
+)
+
+internal data class OverlapResult(
+    val bounds: Frame,
+    val ime: Frame?,
+    val rejectedDetail: String? = null
+)
+
+internal fun selectFocusedWindow(
+    windows: List<WindowInfoData>,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Pair<WindowInfoData?, String?> {
+    val focusedApp = windows.singleOrNull { it.active && it.focused && it.type == WIN_APPLICATION }
+    if (focusedApp != null) return focusedApp to null
+    if (policy == SecurityPolicy.BALANCED) {
+        windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }?.let { return it to null }
+        windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }?.let { return it to null }
+    } else if (policy == SecurityPolicy.LAB) {
+        val fallback = windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }
+            ?: windows.singleOrNull { it.active && it.type == WIN_APPLICATION }
+            ?: windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }
+        if (fallback != null) return fallback to null
+    }
+    val active = windows.firstOrNull { it.active && it.focused } ?: windows.firstOrNull { it.active }
+    val detail = if (active != null) "active_type=${windowTypeName(active.type)}" else "windows=${windows.size}"
+    return null to detail
+}
+
+internal fun evaluateOverlaps(
+    window: WindowInfoData,
+    others: List<WindowInfoData>,
+    initialBounds: Frame,
+    screen: TargetScreen,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): OverlapResult {
+    var left = initialBounds.left
+    var top = initialBounds.top
+    var right = initialBounds.right
+    var bottom = initialBounds.bottom
+    var ime: Frame? = null
+
+    fun currentBounds() = Frame(left, top, right, bottom)
+
+    for (other in others) {
+        if (other.id == window.id) continue
+        val rect = other.frame
+        if (other.type == WIN_INPUT_METHOD) {
+            if (policy == SecurityPolicy.STRICT) {
+                if (ime != null || rect.isEmpty) {
+                    return OverlapResult(currentBounds(), ime, "type=input_method")
+                }
+                ime = rect
+            } else if (!rect.isEmpty) {
+                ime = ime?.union(rect) ?: rect
+            }
+            continue
+        }
+        if (other.type == WIN_SYSTEM && !rect.isEmpty) {
+            when {
+                rect.top == 0 && rect.height < screen.height / 10 ->
+                    top = maxOf(top, rect.bottom)
+                rect.bottom == screen.height && rect.height < screen.height / 10 ->
+                    bottom = minOf(bottom, rect.top)
+                rect.left == 0 && rect.width < screen.width / 10 ->
+                    left = maxOf(left, rect.right)
+                rect.right == screen.width && rect.width < screen.width / 10 ->
+                    right = minOf(right, rect.left)
+                else -> {
+                    if (policy == SecurityPolicy.LAB) continue
+                    val cur = currentBounds()
+                    val hit = rect.intersect(cur) ?: continue
+                    if (policy == SecurityPolicy.STRICT) {
+                        return OverlapResult(cur, ime, "type=system")
+                    }
+                    if (other.layer >= window.layer && hit.area * 100 >= cur.area * 35) {
+                        return OverlapResult(cur, ime, "type=system")
+                    }
+                }
+            }
+            continue
+        }
+        if (policy == SecurityPolicy.LAB) continue
+        val cur = currentBounds()
+        val hit = rect.intersect(cur)
+        if (policy == SecurityPolicy.STRICT) {
+            if (hit != null || other.layer >= window.layer) {
+                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
+            }
+        } else {
+            if (rect.isEmpty || other.layer < window.layer || hit == null) continue
+            if (hit.area * 100 >= cur.area * 35) {
+                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
+            }
+        }
+    }
+    return OverlapResult(currentBounds(), ime, null)
+}
+
 internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
                               val bounds: Frame, val ime: Frame?, val window: Frame = bounds)
 
@@ -37,9 +191,69 @@ internal class ForegroundCheck(val window: WindowKey, val time: Long) {
         op == "info" && fresh(current, now) && now - time <= 600L
 }
 
-internal fun acceptsWindow(pkg: String, op: String, dashboardFocused: Boolean) =
-    if (pkg == "io.droidbox.agent") dashboardFocused && (op == "open" || op == "info")
-    else !protectedPackage(pkg)
+internal fun isSystemUiPackage(pkg: String): Boolean {
+    val p = pkg.lowercase()
+    return p == "com.android.systemui" || p.endsWith(".systemui")
+}
+
+internal fun isEscapeKey(key: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean = when (key) {
+    "home" -> true
+    "back" -> policy == SecurityPolicy.BALANCED || policy == SecurityPolicy.LAB
+    else -> false
+}
+
+internal fun acceptsWindow(
+    pkg: String,
+    op: String,
+    dashboardFocused: Boolean,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean = when {
+    pkg == "io.droidbox.agent" -> dashboardFocused && (op == "open" || op == "info")
+    policy == SecurityPolicy.LAB -> true
+    policy == SecurityPolicy.BALANCED && isSystemUiPackage(pkg) ->
+        op in setOf("info", "tree", "screenshot", "key", "open")
+    else -> !protectedPackage(pkg, policy)
+}
+
+internal fun acceptsNodePackage(
+    nodePkg: String?,
+    rootPkg: String,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean {
+    if (nodePkg == null || nodePkg == rootPkg) return true
+    return when (policy) {
+        SecurityPolicy.STRICT -> false
+        SecurityPolicy.BALANCED -> !protectedPackage(nodePkg, policy)
+        SecurityPolicy.LAB -> nodePkg.lowercase() != "io.droidbox.agent"
+    }
+}
+
+internal fun acceptsNodeWindow(
+    nodeWindowId: Int,
+    rootWindowId: Int,
+    policy: SecurityPolicy = SecurityPolicy.STRICT
+): Boolean = when (policy) {
+    SecurityPolicy.STRICT -> nodeWindowId == rootWindowId
+    SecurityPolicy.BALANCED, SecurityPolicy.LAB ->
+        nodeWindowId == rootWindowId || nodeWindowId < 0
+}
+
+internal data class SessionSettings(
+    val autoReconnect: Boolean = true,
+    val autoStart: Boolean = true,
+    val keepOnLock: Boolean = true
+)
+
+internal fun reconnectDelayMs(attempt: Int, serverDisabled: Boolean = false): Long {
+    if (serverDisabled) return 30_000L
+    return when {
+        attempt <= 0 -> 2_000L
+        attempt == 1 -> 4_000L
+        attempt == 2 -> 8_000L
+        attempt == 3 -> 15_000L
+        else -> 30_000L
+    }
+}
 
 internal fun captureWait(last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
     val wait = maxOf(0L, last + (if (retry) 600 else 400) - now)
@@ -213,18 +427,35 @@ internal class PendingGesture {
 internal fun replacement(old: String, start: Int, end: Int, text: String, clear: Boolean): String? {
     if (text.length > 16384) return null
     if (clear) return text
+    // On Android 11+, empty/hint-only EditTexts frequently report selection (-1, -1).
+    if (old.isEmpty() && ((start == -1 && end == -1) || (start == 0 && end == 0))) return text
     fun boundary(i: Int) = i in 0..old.length && !(i > 0 && i < old.length &&
         Character.isSurrogatePair(old[i - 1], old[i]))
     if (!boundary(start) || !boundary(end) || old.length > 65536) return null
     return old.replaceRange(minOf(start, end), maxOf(start, end), text)
 }
 
-internal fun protectedPackage(pkg: String): Boolean {
+internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean {
     val p = pkg.lowercase()
-    return p == "android" || p == "io.droidbox.agent" || "settings" in p.split('.') ||
+    if (p == "io.droidbox.agent") return true
+    if (policy == SecurityPolicy.LAB) return false
+    if (policy == SecurityPolicy.BALANCED && isSystemUiPackage(p)) return false
+    return p == "android" || "settings" in p.split('.') ||
         listOf("permissioncontroller", "packageinstaller", "systemui", "keyguard", "credential",
             "authenticator", "password", "securitycenter", "biometric", "keychain", "wallet",
             "com.google.android.gms", "com.android.vending").any { it in p }
+}
+
+internal fun safeDiagnosticPackage(pkg: String): String {
+    val p = pkg.lowercase()
+    if (!packagePattern.matches(pkg)) return "redacted"
+    val nonSensitivePrefixes = listOf(
+        "android", "com.android.", "com.google.android.", "com.miui.", "com.xiaomi.",
+        "com.lbe.", "io.droidbox."
+    )
+    val privateHints = listOf("password", "wallet", "authenticator", "keychain", "credential", "bank")
+    return if (nonSensitivePrefixes.any { p == it || p.startsWith(it) } &&
+        privateHints.none { it in p }) pkg else "redacted"
 }
 
 internal fun sensitive(label: String): Boolean = listOf(
@@ -232,3 +463,60 @@ internal fun sensitive(label: String): Boolean = listOf(
     "biometric", "keyguard", "confirmdevice", "twofactor", "verification code", "one-time code",
     "otp", "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
 ).any { label.contains(it, ignoreCase = true) }
+
+internal fun explicitSensitiveDialog(label: String): Boolean = listOf(
+    "grantpermissions", "confirmdevice", "biometric", "keyguard",
+    "授权请求", "允许访问", "权限请求", "指纹验证", "安全验证"
+).any { label.contains(it, ignoreCase = true) }
+
+internal data class PermissionStatus(
+    val accessibility: Boolean,
+    val notifications: Boolean,
+    val camera: Boolean,
+    val hasCamera: Boolean,
+    val batteryUnrestricted: Boolean
+) {
+    val coreReady get() = accessibility && notifications
+    val missingCore: List<String> get() = buildList {
+        if (!accessibility) add("无障碍服务")
+        if (!notifications) add("会话通知")
+    }
+}
+
+internal data class ToolAvailability(
+    val name: String,
+    val summary: String,
+    val available: Boolean,
+    val requirement: String
+)
+
+internal fun evaluateTools(
+    perms: PermissionStatus,
+    policy: SecurityPolicy,
+    sdk: Int
+): List<ToolAvailability> {
+    val caps = if (sdk >= 30) sessionCapabilities(sdk).toSet() else emptySet()
+    val ready = perms.coreReady
+    val requirement = when {
+        !perms.accessibility && !perms.notifications -> "需开启无障碍服务和会话通知"
+        !perms.accessibility -> "需开启无障碍服务"
+        !perms.notifications -> "需开启会话通知"
+        else -> "已就绪"
+    }
+    val keySummary = when (policy) {
+        SecurityPolicy.STRICT -> "系统按键（home/back/recent/通知栏；受保护页仅放行 home）"
+        SecurityPolicy.BALANCED -> "系统按键（home/back/recent/通知栏；支持 home/back 脱困）"
+        SecurityPolicy.LAB -> "系统按键（home/back/recent/通知栏；测试机模式全面放行）"
+    }
+    val appHint = if (perms.batteryUnrestricted) "应用列表、前台查询与打开应用"
+    else "应用列表、前台查询与打开应用（建议关闭电池优化并允许后台弹出界面）"
+    return listOf(
+        ToolAvailability("device_info", "设备信息、分辨率与前台状态", ready && "info" in caps, requirement),
+        ToolAvailability("screenshot", "屏幕截图与视觉标注快照", ready && "screenshot" in caps, requirement),
+        ToolAvailability("ui_tree / find / wait_for", "界面树读取、元素查找与条件等待", ready && "tree" in caps, requirement),
+        ToolAvailability("click / swipe", "点击、长按、双击与滑动手势", ready && "tap" in caps && "swipe" in caps, requirement),
+        ToolAvailability("input_text", "焦点输入框文字输入（密码框受保护）", ready && "input" in caps, requirement),
+        ToolAvailability("key", keySummary, ready && "key" in caps, requirement),
+        ToolAvailability("app (list/current/info/open)", appHint, ready && "apps" in caps && "open" in caps, requirement),
+    )
+}

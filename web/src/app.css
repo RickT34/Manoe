@@ -1,6 +1,6 @@
 * { box-sizing: border-box }
 body { margin: 0; font: 14px/1.5 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; color: #192a34; background: #f5f7f9 }
-button, input { font: inherit; color: inherit; background: white; border: 1px solid #d6dfe5; border-radius: 7px; padding: 6px 11px; transition: background .12s, border-color .12s }
+button, input, select { font: inherit; color: inherit; background: white; border: 1px solid #d6dfe5; border-radius: 7px; padding: 6px 11px; transition: background .12s, border-color .12s }
 button { display: inline-flex; align-items: center; justify-content: center; gap: 5px; cursor: pointer; white-space: nowrap }
 button:disabled { opacity: .45; cursor: default }
 button:enabled:hover { background: #edf2f5; border-color: #9eb1bd }
@@ -61,6 +61,26 @@ input { width: 100%; margin-top: 8px }
 .file { padding: 10px 0; border-bottom: 1px solid #e6ebf0 }
 .file:last-child { border-bottom: 0 }
 .file small { flex: none }
+.keys-panel { display: grid; gap: 10px }
+.keys-hint { margin: 0; font-size: 13px }
+.keys-panel code { background: #edf1f4; padding: 1px 5px; border-radius: 4px; font-size: 12px }
+.key-form { display: grid; gap: 8px }
+.key-form input { margin-top: 0 }
+.key-form-row { display: flex; gap: 8px }
+.key-form-row select { flex: 1 }
+.secret-box { display: grid; gap: 8px; background: #ddf0ea; border: 1px solid #b5ddd0; border-radius: 8px; padding: 10px 12px; color: #055244 }
+.secret-box strong { display: flex; align-items: center; gap: 6px; font-size: 13px }
+.secret-row { display: flex; gap: 6px; align-items: center }
+.secret-row input { margin-top: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; background: white }
+.keys-head { margin-top: 4px; font-weight: 600 }
+.key-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-bottom: 1px solid #e6ebf0 }
+.key-row:last-child { border-bottom: 0 }
+.key-meta { flex: 1; min-width: 0; display: grid; gap: 2px }
+.key-title { display: flex; align-items: center; gap: 6px; flex-wrap: wrap }
+.key-title b { display: inline-flex; padding: 1px 7px; border-radius: 999px; font-size: 11px; font-weight: 600 }
+.key-title b[data-state=有效] { color: #066655; background: #ddf0ea }
+.key-title b[data-state=已过期] { color: #a83d23; background: #fdf3f0 }
+.key-actions { display: flex; gap: 6px; flex: none }
 footer { justify-content: flex-end; margin-top: 16px; flex-wrap: wrap }
 canvas:not([hidden]) { display: block; margin: auto; max-width: 100%; max-height: 68dvh; border-radius: 6px; background: #0f1720 }
 canvas.interactive { touch-action: none; cursor: pointer; user-select: none }

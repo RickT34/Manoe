@@ -66,12 +66,33 @@ def pairing_routes(core, pairing):
             hub.sessions[uid].stop()
         return reply({"ok": True})
 
+    async def mcp_keys(request):
+        if request.method == "GET":
+            return reply({"keys": hub.store.list_mcp_keys()})
+        data = await fields(request)
+        if data.keys() - {"name", "ttl_seconds"} or "name" not in data:
+            raise Error("invalid_key_request", 422)
+        try:
+            created = hub.store.create_mcp_key(data["name"], data.get("ttl_seconds"))
+        except ValueError as exc:
+            msg = str(exc)
+            raise Error(msg, 429 if msg == "too many keys" else 422) from None
+        return reply(created, 201)
+
+    async def revoke_mcp_key(request):
+        uid = request.path_params["uid"]
+        if not re.fullmatch("mcp_[0-9a-f]{32}", uid) or not hub.store.revoke_mcp_key(uid):
+            return reply({}, 404)
+        return reply({"ok": True})
+
     return [
         Route("/pairing/options", options),
         Route("/pairing", manage, methods=["POST"]),
         Route("/pairing/{uid}", manage, methods=["GET", "DELETE"]),
         Route("/pairing/{uid}/refresh", manage, methods=["POST"]),
         Route("/pairing/devices/{uid}", revoke, methods=["DELETE"]),
+        Route("/mcp-keys", mcp_keys, methods=["GET", "POST"]),
+        Route("/mcp-keys/{uid}", revoke_mcp_key, methods=["DELETE"]),
     ]
 
 

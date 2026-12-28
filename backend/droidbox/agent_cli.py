@@ -125,6 +125,15 @@ class Credentials:
             CREATE TABLE IF NOT EXISTS mcp_secret (slot INTEGER PRIMARY KEY, hash BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS mcp_test_secret (
                 slot INTEGER PRIMARY KEY CHECK(slot=1), hash BLOB NOT NULL, expires REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS mcp_keys (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                prefix TEXT NOT NULL,
+                hash BLOB NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                last_used INTEGER,
+                expires_at INTEGER
+            );
             CREATE TABLE IF NOT EXISTS agent_tls (slot INTEGER PRIMARY KEY, pin TEXT NOT NULL);
         """)
 
@@ -223,13 +232,65 @@ class Credentials:
                             (digest(token), time.time() + 600))
         return token
 
+    def list_mcp_keys(self):
+        now = int(time.time())
+        rows = self.db.execute("""
+            SELECT id, name, prefix, created_at, last_used, expires_at
+            FROM mcp_keys ORDER BY created_at DESC, id DESC
+        """).fetchall()
+        return [
+            dict(id=uid, name=name, prefix=prefix, created_at=created_at,
+                 last_used=last_used, expires_at=expires_at,
+                 expired=bool(expires_at is not None and expires_at <= now))
+            for uid, name, prefix, created_at, last_used, expires_at in rows
+        ]
+
+    def create_mcp_key(self, name, ttl_seconds=None):
+        if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80 or not name.isprintable():
+            raise ValueError("invalid key name")
+        if ttl_seconds is not None and (type(ttl_seconds) is not int or not 60 <= ttl_seconds <= 31536000):
+            raise ValueError("invalid key ttl")
+        label = name.strip()
+        now = int(time.time())
+        expires_at = None if ttl_seconds is None else now + ttl_seconds
+        uid = "mcp_" + secrets.token_hex(16)
+        token = secrets.token_urlsafe(32)
+        with self.db:
+            count = self.db.execute("SELECT COUNT(*) FROM mcp_keys").fetchone()[0]
+            if count >= 64:
+                raise ValueError("too many keys")
+            self.db.execute(
+                "INSERT INTO mcp_keys(id,name,prefix,hash,created_at,last_used,expires_at) VALUES (?,?,?,?,?,NULL,?)",
+                (uid, label, token[:8], digest(token), now, expires_at),
+            )
+        return dict(id=uid, name=label, prefix=token[:8], token=token,
+                    created_at=now, last_used=None, expires_at=expires_at, expired=False)
+
+    def revoke_mcp_key(self, key_id):
+        with self.db:
+            return self.db.execute("DELETE FROM mcp_keys WHERE id=?", (key_id,)).rowcount
+
     def allows_mcp(self, token):
         hashed = digest(token)
-        return self.db.execute("""
+        now = time.time()
+        if self.db.execute("""
             SELECT 1 FROM mcp_secret WHERE slot=1 AND hash=?
             UNION ALL
             SELECT 1 FROM mcp_test_secret WHERE hash=? AND expires>?
-        """, (hashed, hashed, time.time())).fetchone() is not None
+        """, (hashed, hashed, now)).fetchone() is not None:
+            return True
+        row = self.db.execute("""
+            SELECT id, last_used FROM mcp_keys
+            WHERE hash=? AND (expires_at IS NULL OR expires_at>?)
+        """, (hashed, int(now))).fetchone()
+        if row is None:
+            return False
+        key_id, last_used = row
+        now_i = int(now)
+        if last_used is None or now_i - last_used >= 60:
+            with self.db:
+                self.db.execute("UPDATE mcp_keys SET last_used=? WHERE id=?", (now_i, key_id))
+        return True
 
     def revoke(self, device_id):
         with self.db:

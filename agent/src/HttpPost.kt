@@ -5,6 +5,8 @@ import java.net.HttpURLConnection
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
+internal class HttpStatusError(val code: Int) : IllegalStateException("HTTP $code")
+
 internal class HttpPost {
     private companion object {
         val watchdog = ScheduledThreadPoolExecutor(1) { task ->
@@ -31,6 +33,7 @@ internal class HttpPost {
     fun <T> send(conn: HttpURLConnection, route: String, bytes: ByteArray, token: String?,
                  decode: (String) -> T): T {
         val poll = route == "poll"
+        val resultRoute = route == "result"
         val closing = route == "stop" || route == "revoke"
         var reusable = false
         try {
@@ -38,12 +41,24 @@ internal class HttpPost {
                 check(!cancelled && active == null)
                 active = conn
             }
-            val timer = watchdog.schedule({ abort(conn) }, if (poll) 19L else 14L, TimeUnit.SECONDS)
+            val timer = watchdog.schedule(
+                { abort(conn) },
+                when {
+                    resultRoute -> 22L
+                    poll -> 19L
+                    else -> 14L
+                },
+                TimeUnit.SECONDS
+            )
             try {
                 conn.instanceFollowRedirects = false
                 conn.useCaches = false
                 conn.connectTimeout = 4500
-                conn.readTimeout = if (poll) 16500 else 8000
+                conn.readTimeout = when {
+                    poll -> 16500
+                    resultRoute -> 15000
+                    else -> 8000
+                }
                 conn.requestMethod = "POST"
                 conn.doOutput = true
                 // Streaming prevents a buffered POST being replayed on a stale connection.
@@ -53,7 +68,9 @@ internal class HttpPost {
                 if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token)
                 check(!cancelled)
                 conn.outputStream.use { check(!cancelled); it.write(bytes) }
-                check(!cancelled && conn.responseCode == 200)
+                check(!cancelled)
+                val status = conn.responseCode
+                if (status != 200) throw HttpStatusError(status)
                 val limit = if (poll) 131072 else 4096
                 val length = conn.getHeaderField("Content-Length")?.let {
                     it.toInt().also { n -> check(n in 0..limit) }

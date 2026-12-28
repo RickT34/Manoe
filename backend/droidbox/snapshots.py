@@ -2,6 +2,7 @@
 
 import base64
 import io
+import os
 import secrets
 import time
 from collections import OrderedDict
@@ -11,11 +12,59 @@ from PIL import Image, ImageChops, ImageDraw
 
 from . import apps, ui
 
-from .vision import annotate, center, controls, intersect, propose
+from .vision import annotate, center, controls, draw_grid, intersect, propose
 
-PROFILES = {"low": (768, 70), "standard": (1280, 80), "high": (1920, 90), "original": (None, None)}
+PROFILES = {"tiny": (512, 50), "low": (768, 70), "standard": (1280, 80), "high": (1920, 90), "original": (None, None)}
+HARNESS_PRESETS = {
+    "standard": {"name": "standard", "default_quality": "standard", "max_bytes": None, "subtle_grid": False},
+    "compact": {"name": "compact", "default_quality": "low", "max_bytes": None, "subtle_grid": False},
+    "hd": {"name": "hd", "default_quality": "high", "max_bytes": None, "subtle_grid": False},
+    "agy": {"name": "agy", "default_quality": "tiny", "max_bytes": 9500, "subtle_grid": True},
+}
 TTL = 120
 CAPACITY = 4
+ANNOTATE_TREE_TIMEOUT = 1.5
+REMOTE_STABLE_MAX_MS = 3000
+
+
+def harness_preset(env=None):
+    source = os.environ if env is None else env
+    name = (source.get("DROIDBOX_HARNESS") or "standard").strip().lower()
+    preset = dict(HARNESS_PRESETS.get(name, HARNESS_PRESETS["standard"]))
+    raw_limit = (source.get("DROIDBOX_MAX_IMAGE_BYTES") or "").strip()
+    if raw_limit.isdigit() and 2048 <= int(raw_limit) <= 1_000_000:
+        preset["max_bytes"] = int(raw_limit)
+    return preset
+
+
+def _encode_jpeg_budget(image, level, max_bytes=None):
+    """Encode JPEG, adaptively stepping down quality (and size if needed) to fit max_bytes."""
+    def encode(img, q):
+        buf = io.BytesIO()
+        img.save(buf, "JPEG", quality=q, optimize=True)
+        return buf.getvalue()
+
+    data = encode(image, level)
+    if not max_bytes or len(data) <= max_bytes:
+        return image, data
+
+    cur = image
+    for q in (q for q in (42, 34, 26, 20) if q < level):
+        data = encode(cur, q)
+        if len(data) <= max_bytes:
+            return cur, data
+
+    for scale in (0.8, 0.65, 0.5):
+        resized = image.resize(
+            (max(64, round(image.width * scale)), max(64, round(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        for q in (32, 24, 18):
+            data = encode(resized, q)
+            if len(data) <= max_bytes:
+                return resized, data
+        cur = resized
+    return cur, data
 
 
 class InvalidView(Exception):
@@ -102,14 +151,45 @@ class Snapshots:
         return view
 
     def screenshot(self, device, quality="standard", annotate_view=False, region=None,
-                   snapshot_id=None, wait_ms=None, include_ui=False):
+                   snapshot_id=None, wait_ms=None, include_ui=False, grid=False, wait_stable=False):
+        stable = None
+        waited_ms = None
         if snapshot_id is not None:
             parent = self.get(snapshot_id)
             frame, state, expires, boxes = parent.frame, parent.state, parent.expires, parent.boxes
         else:
-            if wait_ms is not None:
-                time.sleep(wait_ms / 1000)
-            frame, state = capture(device)
+            if wait_stable:
+                remote = getattr(device, "remote", False) is True
+                budget_ms = 1500 if wait_ms is None else wait_ms
+                if remote:
+                    budget_ms = min(budget_ms, REMOTE_STABLE_MAX_MS)
+                start = time.monotonic()
+                deadline = start + budget_ms / 1000
+                initial = min(budget_ms, 250)
+                if initial > 0:
+                    time.sleep(initial / 1000)
+                frame, state = capture(device)
+                stable = False
+                max_probes = 2 if remote else 3
+                min_remaining = 0.6 if remote else 0.05
+                for _ in range(max_probes):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= min_remaining:
+                        break
+                    time.sleep(min(0.3, remaining - min_remaining if remote else remaining))
+                    if time.monotonic() >= deadline:
+                        break
+                    next_frame, next_state = capture(device)
+                    same = next_state == state and not changed(frame, next_frame, local=False)
+                    frame, state = next_frame, next_state
+                    if same:
+                        stable = True
+                        break
+                waited_ms = int((time.monotonic() - start) * 1000)
+            else:
+                if wait_ms is not None:
+                    time.sleep(wait_ms / 1000)
+                frame, state = capture(device)
             expires, boxes = time.monotonic()+TTL, None
             parent = View(frame, state, expires, (0, 0, *frame.size), frame.size, (), None)
         box = parent.region if region is None else parent.crop(region)
@@ -150,17 +230,28 @@ class Snapshots:
                 if snapshot_id is not None and not include_ui:
                     self.validate(device, parent, [])
                 try:
-                    boxes = controls(tree if include_ui else device.dump_hierarchy(), frame.size)
+                    if include_ui:
+                        source = tree
+                    elif getattr(device, "remote", False) is True:
+                        source = device.dump_hierarchy(timeout=ANNOTATE_TREE_TIMEOUT)
+                    else:
+                        source = device.dump_hierarchy()
+                    boxes = controls(source, frame.size)
                 except Exception:
                     boxes = ()
             proposals = propose(safe, box, (bounds for bounds, _ in boxes))
             labels = tuple(annotate(output, box, proposals,
                                     full_frame=box == (0, 0, *frame.size)))
-        buffer = io.BytesIO()
+        preset = harness_preset()
+        if grid:
+            draw_grid(output, box, frame.size, subtle=preset["subtle_grid"])
         if level:
-            output.save(buffer, "JPEG", quality=level)
+            byte_cap = preset["max_bytes"] if quality == "tiny" or os.getenv("DROIDBOX_MAX_IMAGE_BYTES") else None
+            output, raw_bytes = _encode_jpeg_budget(output, level, byte_cap)
         else:
+            buffer = io.BytesIO()
             output.save(buffer, "PNG")
+            raw_bytes = buffer.getvalue()
         if expires <= time.monotonic():
             raise InvalidView("snapshot expired")
         sid = secrets.token_hex(12)
@@ -173,8 +264,14 @@ class Snapshots:
             meta["ui"] = details
         if labels:
             meta["labels"] = {label: pixels for label, _, pixels in labels}
+        if grid:
+            meta["coord_grid"] = "norm1000"
+            meta["native_size"] = frame.size
+        if stable is not None:
+            meta["stable"] = stable
+            meta["waited_ms"] = waited_ms
         return {"meta": meta, "mime": "image/jpeg" if level else "image/png",
-                "data": base64.b64encode(buffer.getvalue()).decode()}
+                "data": base64.b64encode(raw_bytes).decode()}
 
     def validate(self, device, view, points, target=None, *, strict=True, kind=None):
         current, state = capture(device)

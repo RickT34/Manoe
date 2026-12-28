@@ -95,7 +95,7 @@ async def test_sdk_strict_arguments_before_dispatch(rig, monkeypatch, legacy):
         api = mcp.build(core)
     async with sdk(api) as client:
         tools = (await client.list_tools()).tools
-        assert len(tools) == (15 if legacy else 11)
+        assert len(tools) == (16 if legacy else 12)
         for tool in tools:
             assert tool.inputSchema["additionalProperties"] is False
             rejected = await client.call_tool(tool.name, {"deviceId": "wrong"})
@@ -136,7 +136,7 @@ async def test_sdk_identity_race_with_identical_pixels(rig, monkeypatch, stage, 
 async def test_surface_and_compatibility(rig, monkeypatch):
     core, local, api = rig
     tools = {t.name: t.inputSchema for t in await api.list_tools()}
-    assert len(tools) == 11
+    assert len(tools) == 12
     assert tools["screenshot"]["properties"]["quality"]["default"] == "standard"
     assert tools["click"]["properties"]["wait_ms"]["default"] == 500
     for name in ("click", "swipe"):
@@ -234,7 +234,7 @@ async def test_app_contract_and_invalidation(rig):
     {}, {"x": 1}, {"x": 1, "y": 0, "xpath": "//*"}, {"viewport": "test"},
     {"target_id": "T01"}, {"xpath": "//*", "snapshot_id": "fake"},
     {"x": 600, "y": 0}, {"x": .5, "y": .2}, {"x": 0, "y": -1},
-    {"x": True, "y": 1}, {"x": 0, "y": 0, "wait_ms": 3000},
+    {"x": True, "y": 1}, {"x": 0, "y": 0, "wait_ms": 5001},
 ])
 async def test_invalid_click_never_dispatches(rig, args):
     _, local, api = rig
@@ -440,7 +440,7 @@ async def test_snapshot_target_strictly_scoped(rig):
 
 @pytest.mark.parametrize("observe,delay,expected", [
     ("none", 2000, []), ("annotated", None, [.5]), ("screenshot", 0, [0]),
-    ("screenshot", 2000, [2]), ("annotated", 125, [.125]),
+    ("screenshot", 5000, [5]), ("annotated", 125, [.125]),
 ])
 async def test_single_observation(rig, monkeypatch, observe, delay, expected):
     _, local, api = rig
@@ -505,3 +505,196 @@ def test_visual_target_local_change_only():
     draw.rectangle((60, 70, 170, 120), fill="black")
     with pytest.raises(InvalidView):
         cache.resolve(d, [], sid, "V01")
+
+
+async def test_label_selector_center_and_ui_tree_dedup(rig):
+    import json
+    _, local, api = rig
+    d = local.device
+    d.dump_hierarchy = lambda: """<hierarchy>
+        <node content-desc="安装" clickable="true" bounds="[100,200][300,280]"/>
+        <node text="打开应用" clickable="true" bounds="[100,300][300,380]"/>
+        <node text="" content-desc="" hint="搜索笔记" clickable="true" bounds="[48,400][1032,500]"/>
+        <node password="true" text="secret" hint="搜索密码" bounds="[48,520][1032,600]"/>
+        </hierarchy>"""
+    d.adb_device = Mock()
+    d.adb_device.shell2.return_value.output = "mInputShown=false"
+    async with sdk(api) as c:
+        # label & label_contains match content-desc, text, and hint (but never redacted password hints)
+        by_desc = await c.call_tool("find", {"selector": {"label": "安装"}})
+        assert len(by_desc.structuredContent["result"]) == 1
+        node = by_desc.structuredContent["result"][0]
+        assert node["description"] == "安装" and node["center"] == [200, 240]
+        by_text = await c.call_tool("find", {"selector": {"label_contains": "打开"}})
+        assert len(by_text.structuredContent["result"]) == 1
+        assert by_text.structuredContent["result"][0]["center"] == [200, 340]
+        by_hint = await c.call_tool("find", {"selector": {"label_contains": "搜索"}})
+        assert len(by_hint.structuredContent["result"]) == 1
+        assert by_hint.structuredContent["result"][0]["hint"] == "搜索笔记"
+        assert by_hint.structuredContent["result"][0]["center"] == [540, 450]
+        by_hint_exact = await c.call_tool("find", {"selector": {"label": "搜索笔记"}})
+        assert len(by_hint_exact.structuredContent["result"]) == 1
+        by_desc_sub = await c.call_tool("find", {"selector": {"description_contains": "装"}})
+        assert len(by_desc_sub.structuredContent["result"]) == 1
+
+        # ui_tree(compact=True) returns the full target array in both content[0].text and structuredContent
+        compact = await c.call_tool("ui_tree", {"compact": True})
+        assert len(compact.structuredContent["targets"]) == 4
+        assert compact.structuredContent["targets"][0]["center"] == [200, 240]
+        assert compact.structuredContent["targets"][2]["hint"] == "搜索笔记"
+        assert "搜索密码" not in str(compact)
+        parsed_text = json.loads(compact.content[0].text)
+        assert isinstance(parsed_text["targets"], list) and len(parsed_text["targets"]) == 4
+        assert parsed_text["targets"][0]["center"] == [200, 240]
+        assert "搜索笔记" in compact.content[0].text  # ensure_ascii=False saves Chinese tokens
+
+        # ui_tree(compact=False) omits duplicated structuredContent
+        raw = await c.call_tool("ui_tree", {"compact": False})
+        assert "<hierarchy>" in raw.content[0].text
+        assert raw.structuredContent is None
+
+        # screenshot(include_ui=True) returns image + JSON text block so content-only MCP clients see ui tree
+        shot_ui = await c.call_tool("screenshot", {"include_ui": True, "quality": "tiny"})
+        assert len(shot_ui.content) == 2
+        assert shot_ui.content[0].type == "image" and shot_ui.content[1].type == "text"
+        assert "搜索笔记" in shot_ui.content[1].text
+
+
+async def test_grid_norm1000_batch_and_wait_stable(rig, monkeypatch):
+    _, local, api = rig
+    d = local.device
+    # Grid overlay + tiny quality
+    grid_shot = await api.call_tool("screenshot", {"grid": True, "quality": "tiny"})
+    assert not grid_shot.isError
+    assert grid_shot.structuredContent["coord_grid"] == "norm1000"
+    assert list(grid_shot.structuredContent["native_size"]) == [600, 800]
+    assert len(grid_shot.content) == 2 and grid_shot.content[0].type == "image"
+    img = Image.open(io.BytesIO(base64.b64decode(grid_shot.content[0].data)))
+    assert max(img.size) == 512
+
+    # norm1000 click maps (500, 500) -> center of 600x800
+    await api.call_tool("click", {"x": 500, "y": 500, "coord_space": "norm1000"})
+    d.jsonrpc.click.assert_called_once_with(300, 400)
+
+    # norm1000 swipe maps accurately
+    await api.call_tool("swipe", {"x1": 250, "y1": 500, "x2": 750, "y2": 500, "coord_space": "norm1000"})
+    d.jsonrpc.swipe.assert_called_once_with(150, 400, 449, 400, 100)
+
+    # batch executes tap + sleep + norm1000 tap + observe="grid" with wait_stable=True
+    waits = []
+    clock = SimpleNamespace(sleep=waits.append, monotonic=lambda: 1.0)
+    monkeypatch.setattr(snapshots, "time", clock)
+    res = await api.call_tool("batch", {
+        "steps": [
+            {"action": "tap", "x": 100, "y": 200},
+            {"action": "sleep", "ms": 10},
+            {"action": "tap", "x": 1000, "y": 1000, "coord_space": "norm1000"},
+        ],
+        "observe": "grid", "quality": "tiny", "wait_ms": 1000, "wait_stable": True,
+    })
+    assert not res.isError
+    assert res.structuredContent["ok"] is True and res.structuredContent["completed"] == 3
+    assert res.structuredContent["stable"] is True
+    assert d.jsonrpc.click.call_args_list[-2].args == (100, 200)
+    assert d.jsonrpc.click.call_args_list[-1].args == (599, 799)
+
+    # batch stops on first failed step without replaying earlier steps
+    d.jsonrpc.click.reset_mock()
+    d.jsonrpc.click.side_effect = [True, False]
+    partial = await api.call_tool("batch", {
+        "steps": [
+            {"action": "tap", "x": 10, "y": 10},
+            {"action": "tap", "x": 20, "y": 20},
+            {"action": "tap", "x": 30, "y": 30},
+        ],
+    })
+    assert partial.structuredContent["ok"] is False
+    assert partial.structuredContent["completed"] == 1
+    assert partial.structuredContent["failed_step"] == 1
+    assert partial.structuredContent["retry"] is False
+    assert d.jsonrpc.click.call_count == 2
+
+    # Failed batch with wait_stable=True skips stability polling and captures one quick diagnostic frame
+    d.jsonrpc.click.reset_mock()
+    d.jsonrpc.click.side_effect = [True, False]
+    shot_calls = 0
+    orig_shot = d.screenshot
+    def counted_shot():
+        nonlocal shot_calls
+        shot_calls += 1
+        return orig_shot()
+    d.screenshot = counted_shot
+    waits.clear()
+    partial_obs = await api.call_tool("batch", {
+        "steps": [
+            {"action": "tap", "x": 10, "y": 10},
+            {"action": "tap", "x": 20, "y": 20},
+        ],
+        "observe": "screenshot", "quality": "tiny", "wait_ms": 4000, "wait_stable": True,
+    })
+    assert partial_obs.structuredContent["ok"] is False
+    assert shot_calls == 1 and waits == [0.3] and "stable" not in partial_obs.structuredContent
+
+
+async def test_harness_presets_and_agy_inline_budget(rig, monkeypatch):
+    import random
+    core, local, _ = rig
+    # 1) agy preset defaults quality to tiny and caps noisy grid screenshots <= 9500 B
+    monkeypatch.setenv("DROIDBOX_HARNESS", "agy")
+    agy_api = mcp.build(core)
+    tools = {t.name: t.inputSchema for t in await agy_api.list_tools()}
+    assert tools["screenshot"]["properties"]["quality"]["default"] == "tiny"
+    assert tools["batch"]["properties"]["quality"]["default"] == "tiny"
+
+    # Create a complex noisy 1080x2400 frame simulating a colorful game screen + grid overlay
+    rng = random.Random(42)
+    noisy = Image.new("RGB", (1080, 2400))
+    draw = ImageDraw.Draw(noisy)
+    for y in range(0, 2400, 24):
+        for x in range(0, 1080, 24):
+            draw.rectangle((x, y, x + 22, y + 22), fill=(rng.randrange(256), rng.randrange(256), rng.randrange(256)))
+    local.device.frame = noisy
+
+    shot = await agy_api.call_tool("screenshot", {"grid": True})
+    assert not shot.isError
+    raw_bytes = base64.b64decode(shot.content[0].data)
+    assert len(raw_bytes) <= 9500
+    # Snapshot coordinate mapping stays accurate even after adaptive downscaling
+    sid = shot.structuredContent["snapshot_id"]
+    w, h = shot.structuredContent["size"]
+    await agy_api.call_tool("click", {"snapshot_id": sid, "x": w // 2, "y": h // 2})
+    cx, cy = local.device.jsonrpc.click.call_args.args
+    assert abs(cx - 540) <= 6 and abs(cy - 1200) <= 10
+
+    # Explicit quality="high" still overrides the harness default and skips the tiny cap
+    hi = await agy_api.call_tool("screenshot", {"quality": "high"})
+    assert max(hi.structuredContent["size"]) == 1920
+
+    # 2) compact and hd presets switch default quality accordingly
+    monkeypatch.setenv("DROIDBOX_HARNESS", "compact")
+    assert {t.name: t.inputSchema for t in await mcp.build(core).list_tools()}["screenshot"]["properties"]["quality"]["default"] == "low"
+    monkeypatch.setenv("DROIDBOX_HARNESS", "hd")
+    assert {t.name: t.inputSchema for t in await mcp.build(core).list_tools()}["screenshot"]["properties"]["quality"]["default"] == "high"
+
+
+async def test_observation_transient_retry_never_replays_action(rig, monkeypatch):
+    _, local, api = rig
+    monkeypatch.setattr(execution, "OBSERVATION_RETRY_DELAY", 0.01)
+    attempts = 0
+    original = local.device.screenshot
+
+    def flaky_screenshot():
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise InvalidView("screen changed during capture")
+        return original()
+
+    monkeypatch.setattr(local.device, "screenshot", flaky_screenshot)
+    r = await api.call_tool("click", dict(x=3, y=5, observe="screenshot", wait_ms=0))
+    assert not r.isError
+    assert r.structuredContent["action_completed"] is True
+    assert "observation_error" not in r.structuredContent
+    assert r.structuredContent["snapshot_id"]
+    assert attempts == 2
+    local.device.jsonrpc.click.assert_called_once_with(3, 5)

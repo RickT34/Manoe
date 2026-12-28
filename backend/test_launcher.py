@@ -41,6 +41,8 @@ def test_explicit_options_and_adb_preserved(launcher):
     assert "DROIDBOX_NO_ADB" not in options({"ADB_ADDRESSES": "test:5555"}, "10.1.1.1", False)
     assert "DROIDBOX_NO_ADB" not in options({}, "10.1.1.1", True)
     assert options({}, "10.1.1.1", False)["DROIDBOX_NO_ADB"] == "1"
+    assert options({}, "10.1.1.1", False, "agy")["DROIDBOX_HARNESS"] == "agy"
+    assert options({"DROIDBOX_HARNESS": "hd"}, "10.1.1.1", False)["DROIDBOX_HARNESS"] == "hd"
     for ip in ["0.0.0.0", "127.0.0.1", "1.1.1.1", "10.0.1.1:8000", "bad"]:
         with pytest.raises(SystemExit):
             options({}, ip, False)

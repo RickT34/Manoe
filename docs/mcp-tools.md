@@ -5,28 +5,29 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
 ## 调用约定
 
 - **设备选择（`device_id`）**：优先调用 `device_list` 获取稳定 `id`（ADB 为 32 位十六进制，Agent 为 `agent_<32位十六进制>`）。未启用 Agent 模式且恰好只有 1 台已启用 ADB 设备时可省略 `device_id`；**启用 Agent 模式后，除 `device_list` 外所有工具均必须显式传入 `device_id`**。
-- **Agent 能力边界**：Agent（`0.4.1`，Android 11–15 / API 30+）开放受控 9 项能力，不支持 ADB 专属功能（如 `app` 的 `running`/`stop`/`restart`/`install`、`swipe(drag=true)`、非 5 键按键、`input_text` 的 `ime`/`clipboard`/`editor_action`）；受保护前台自动脱敏 `device_info` 前台字段并拦截操作（Agent 首页仅允许 `app(action="open")`）；Android 11–13 缺少系统窗口保护标记，两条截屏路径均会拒绝纯色或无有效像素细节页面；单次 Agent 截图超时为 `25s`（只读超时不会直接断开会话），详见 [Android Agent 模式](agent-mode.md)。
+- **Agent 能力边界**：Agent（`0.5.0`，Android 11–15 / API 30+）开放受控 9 项能力（并在 `device_list.tool_capabilities` 细化声明），支持手机端本地 3 档安全策略（`strict`/`balanced`/`lab`）与脱困按键，不支持 ADB 专属功能（如 `app` 的 `running`/`stop`/`restart`/`install`、`swipe(drag=true)`、非 5 键按键、`input_text` 的 `ime`/`clipboard`/`editor_action`）；受保护前台自动脱敏 `device_info` 前台字段并返回 `protectedReason`/`protectedDetail`（Agent 首页仅允许 `app(action="open")`）；单次 Agent 截图超时为 `25s`（只读超时不会直接断开会话），详见 [Android Agent 模式](agent-mode.md)。
 - **严格参数校验**：MCP 服务端拒绝未声明的多余参数（`additionalProperties: false`），必须使用 `tools/list` 中的精确参数名；布尔控制项（如 `compact`、`include_ui`、`strict_snapshot`、`drag`）与像素/毫秒整数均采用严格类型校验。
 - **不自动重试不确定操作**：遇到超时、Worker 异常（`outcome unknown`）或 `observation_error`（此时 `action_completed: true`、`retry: false`）时，**不要自动重试原动作**，应先重新 `screenshot` 或 `ui_tree` 确认界面状态。
 - **人工接管互斥**：设备在 Web 控制台处于人工接管状态时，所有针对该设备的 MCP 操作会被拒绝（`manual control`）。
 
-## 默认工具列表（共 11 个）
+## 默认工具列表（共 12 个）
 
-默认暴露 11 个核心工具；在 `.env` 设置 `DROIDBOX_LEGACY_TOOLS=1` 时额外恢复 4 个旧版兼容工具名（总计 15 个）。
+默认暴露 12 个核心工具；在 `.env` 设置 `DROIDBOX_LEGACY_TOOLS=1` 时额外恢复 4 个旧版兼容工具名（总计 16 个）。
 
 | 工具名 | 参数与校验 | 返回值 | 说明 |
 | --- | --- | --- | --- |
-| `device_list` | 无 | `list[dict]` | 列出所有已注册设备及状态（见下方字段说明） |
+| `device_list` | 无 | `list[dict]` | 列出所有已注册设备及状态，Agent 设备附带细粒度 `tool_capabilities` |
 | `device_info` | `device_id?` | `dict` | 返回 `current_app`（`package`/`activity`）、原生像素 `width`/`height` 与 Android 设备信息 |
-| `ui_tree` | `device_id?`, `compact`（默认 `false`） | `CallToolResult` | 默认返回已脱敏密码节点的 XML；`compact=true` 返回应用、键盘、弹窗、焦点与最多 80 个原生像素目标摘要 |
-| `screenshot` | `device_id?`, `quality`（默认 `"standard"`）, `annotate`（默认 `false`）, `region?`, `snapshot_id?`, `include_ui`（默认 `false`） | `CallToolResult`（图片 + 元数据） | 截屏或基于父快照局部放大，可选视觉/控件标注与同步脱敏 UI 摘要 |
-| `find` | **二选一**：`selector` \| `xpath`；`device_id?` | `list[dict]` | 返回最多 100 个**可见**匹配节点的紧凑摘要（`bounds` 为原生像素，密码内容已脱敏） |
+| `ui_tree` | `device_id?`, `compact`（默认 `false`） | `CallToolResult` | 默认在 `content[0].text` 返回已脱敏 XML（不再重复写入 `structuredContent`）；`compact=true` 在 `content[0].text`（非 ASCII 转义）与 `structuredContent` 完整返回应用、键盘、弹窗、焦点与最多 80 个含 `bounds`/`center`/`hint` 的目标数组 |
+| `screenshot` | `device_id?`, `quality`（`"tiny"` \| `"low"` \| `"standard"` \| `"high"` \| `"original"`）, `annotate`, `grid`, `region?`, `snapshot_id?`, `include_ui` | `CallToolResult`（图片 + 元数据） | 截屏或基于父快照局部放大，可选 `grid=true`（纯图像 0–1000 坐标标尺）、控件标注（UI 树 1.5s 超时降级）与 `include_ui=true`（同步附带 `TextContent`） |
+| `find` | **二选一**：`selector` \| `xpath`；`device_id?` | `list[dict]` | 返回最多 100 个**可见**匹配节点的紧凑摘要（`bounds`/`center` 为原生像素，密码内容已脱敏） |
 | `wait_for` | `condition`（`"visible"` \| `"gone"` \| `"focused"` \| `"foreground"` \| `"leave"`）, `selector?`, `xpath?`, `package?`, `timeout`（`0..30` 秒，默认 `5`）, `device_id?` | `{"ok": true, "condition"}` | 只读轮询等待（每 `0.25s`）；`foreground`/`leave` 仅传 `package`，其余仅传 `selector` 或 `xpath` |
-| `app` | `action`（`"list"` \| `"current"` \| `"running"` \| `"info"` \| `"open"` \| `"stop"` \| `"restart"` \| `"install"`）, `query?`, `name?`, `package?`, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui` | `CallToolResult` | 应用查询、本地化名称定位、启停重启与白名单本地 APK 安装 |
-| `click` | **四选一**：`selector` \| `xpath` \| (`snapshot_id` + `target_id`) \| (`x`, `y`, 可选 `snapshot_id`)；另有 `gesture`（`"tap"` \| `"long"` \| `"double"`）, `hold_ms`（`500..5000`，默认 `800`）, `strict_snapshot`, `observe`, `quality`, `wait_ms`, `include_ui`, `device_id?` | `CallToolResult` | 单击/长按/双击；`selector`/`xpath` 要求唯一可见且启用控件 |
-| `swipe` | 4 坐标（`x1,y1,x2,y2` + 可选 `snapshot_id`/`strict_snapshot`）**或**方向（`direction`: `"up"` \| `"down"` \| `"left"` \| `"right"`, 可选 `distance`/`scroll_to`/`max_swipes` `1..8` 默认 `4`）；另有 `duration`（`0<d<=10` 默认 `0.5`）, `drag`（默认 `false`）, `observe`, `quality`, `wait_ms`, `include_ui`, `device_id?` | `CallToolResult` | 滑动、拖拽或按方向滚动直至 `scroll_to` 可见（不自动点击） |
-| `input_text` | `text`（最长 16384 字符；IME 限 1–8192 字节严格 UTF-8）, `clear`（默认 `false`）, `device_id?`, `method`（`"auto"` \| `"ime"` \| `"clipboard"`）, `editor_action`（`"none"` \| `"search"` \| `"done"` \| `"next"` \| `"go"` \| `"send"` \| `"enter"`）, `observe`, `quality`, `wait_ms`, `include_ui` | `CallToolResult` | 插入或替换焦点文本，可选经校验的显式 IME 编辑器动作 |
-| `key` | `key`（`^[a-z0-9_]{1,48}$` 键名、整数键码 `0..65535`，或 `"notifications"` / `"quick_settings"`）, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui` | `CallToolResult` | 按下 Android 按键或展开通知栏/快捷设置 |
+| `app` | `action`（`"list"` \| `"current"` \| `"running"` \| `"info"` \| `"open"` \| `"stop"` \| `"restart"` \| `"install"`）, `query?`, `name?`, `package?`, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 应用查询、本地化名称定位、启停重启与白名单本地 APK 安装 |
+| `click` | **四选一**：`selector` \| `xpath` \| (`snapshot_id` + `target_id`) \| (`x`, `y`, 可选 `snapshot_id` 或 `coord_space="norm1000"`)；另有 `gesture`, `hold_ms`, `strict_snapshot`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable`, `device_id?` | `CallToolResult` | 单击/长按/双击；支持原生像素、快照像素与 `0–1000` 归一化坐标 |
+| `swipe` | 4 坐标（支持 `coord_space="norm1000"` 或 `snapshot_id`/`strict_snapshot`）**或**方向（`direction`, 可选 `distance`/`scroll_to`/`max_swipes`）；另有 `duration`, `drag`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable`, `device_id?` | `CallToolResult` | 滑动、拖拽或按方向滚动直至 `scroll_to` 可见（不自动点击） |
+| `input_text` | `text`, `clear`, `device_id?`, `method`, `editor_action`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 插入或替换焦点文本，可选经校验的显式 IME 编辑器动作 |
+| `key` | `key`, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 按下 Android 按键或展开通知栏/快捷设置 |
+| `batch` | `steps`（1–20 步 `tap`/`swipe`/`sleep`/`key`，支持 `coord_space="norm1000"`，总 `sleep` ≤ 15s）, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 单次往返串行执行多步动作并在末尾统一观察；遇错即停且不重放已完成步骤 |
 
 ### 兼容开关（`DROIDBOX_LEGACY_TOOLS=1`）
 
@@ -39,8 +40,9 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
 ## 选择器（`Selector`）、`find` 与 `wait_for`
 
 - `Selector` 为严格对象（禁止未知字段，字符串长度 `1..512`），至少需包含以下过滤条件之一：
-  - `text`（精确匹配）、`text_contains`（子串匹配）、`description`（`content-desc` 精确匹配）、`resource_id`、`class_name`；
+  - `text`（精确匹配）、`text_contains`（子串匹配）、`description`（`content-desc` 精确匹配）、`description_contains`（`content-desc` 子串匹配）、`label`（同时精确匹配 `text`、`content-desc` 或 `hint`）、`label_contains`（同时子串匹配 `text`、`content-desc` 或 `hint`）、`resource_id`、`class_name`；
   - 可选 `index`（从 `0` 开始的严格整数 `0..65535`），用于存在多个匹配项时定位单个节点。
+- `find` 与 `ui_tree(compact=true)` 返回的紧凑节点同时包含原生像素 `bounds: [left, top, right, bottom]` 与中心点 `center: [x, y]`。
 - `find` 与 `click(selector/xpath)` 仅匹配**可见**节点（`visible-to-user != "false"` 且边界有效），且自动脱敏所有 `password="true"` 节点及其子节点的文本与提示字段。
 - `click` 使用 `selector` 或 `xpath` 时要求恰好命中 **1 个**可见且未禁用的控件，否则拒绝（`expected one visible target; specify selector.index or indexed XPath` / `target disabled`）。
 - `wait_for` 仅执行只读轮询（最长 `timeout=30s`，Worker 超时 `35s`）。`foreground`/`leave` 检查前台包名，`visible`/`gone`/`focused` 检查选择器或 XPath。界面层级为空或不可用时返回错误。`timeout=0` 只检查一次，正超时值包含读取耗时，逾期结果返回 `wait timeout`。
@@ -48,7 +50,7 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
 ## 应用管理（`app`）与白名单安装防护
 
 - **查询类动作**（不可传 `observe`/`include_ui`/`name`/`package`）：
-  - `current`：返回 `{"package", "activity"}`（不可传 `query`）。
+  - `current`：返回 `{"package", "activity"}`（Agent 模式下同时包含 `foregroundProtected`，受保护时附带 `protectedReason` 与安全诊断字段 `protectedDetail`；不可传 `query`）。
   - `list` / `running`：可选 `query`（对包名与本地化应用名做大小写不敏感子串过滤），返回 `{"apps": [{"package", "labels"}], "total": N}`（最多返回 200 条）。本地化标签通过临时推送 `/app/droidbox-ime.apk` 并执行 `app_process ... io.droidbox.ime.AppCatalog` 获取（默认语言 + 简体中文，与是否安装 IME 无关，按用户缓存 `30s`）。
 - **单应用目标动作**（必须传精确 `package` 或唯一本地化 `name` 之一，不可传 `query`）：
   - `info`：返回 `{"package", "version_code", "labels"}`。
@@ -64,7 +66,12 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
 
 ### 画质预设、标注、局部放大与 `include_ui`
 
-- **画质预设（`quality`）**：`"low"`（JPEG 70，长边 ≤ 768）、`"standard"`（默认，JPEG 80，长边 ≤ 1280）、`"high"`（JPEG 90，长边 ≤ 1920）、`"original"`（无损 PNG 原始分辨率）。
+- **画质预设（`quality`）**：`"tiny"`（JPEG 50，长边 ≤ 512，高频游戏/严苛内联阈值）、`"low"`（JPEG 70，长边 ≤ 768）、`"standard"`（默认，JPEG 80，长边 ≤ 1280）、`"high"`（JPEG 90，长边 ≤ 1920）、`"original"`（无损 PNG 原始分辨率）。
+- **Harness 预设（`DROIDBOX_HARNESS` / `./droidbox up --harness <preset>`）**：按宿主 MCP 客户端的内联图片阈值切换默认画质与压缩策略（单次调用显式传 `quality` 仍可随时覆盖）：
+  - `standard`（默认）：默认 `quality="standard"`（1280px），适合宽松内联/高清文字识别；
+  - `compact`：默认 `quality="low"`（768px）；
+  - `hd`：默认 `quality="high"`（1920px）；
+  - `agy`：针对 Antigravity CLI 严苛内联阈值（约 10–12 KB），默认 `quality="tiny"`、启用低频虚线标尺网格并自适应将单图体积压至 **≤ 9.5 KB**（同时支持 `DROIDBOX_MAX_IMAGE_BYTES` 微调字节上限），避免触发落盘多调一次 `read_file`。
 - **洁净/标注模式（`annotate`）**：`false` 返回无叠加层的干净截图；`true` 叠加最多 24 个候选框并返回 `labels`（`T*` 控件、`V*` 视觉轮廓、`R*` 3×3 分区网格——**`R*` 仅用于 `region` 放大，不可点击**）。全屏标注避让顶部 4% 状态栏放置徽章，不偏移目标框。
 - **局部放大（`region` + `snapshot_id`）**：传 `snapshot_id` 时裁剪父快照并继承过期时间，`region` 可为父标签或父图像像素 `[left, top, right, bottom]`（JPEG 预设下最多放大 `4x`）；未传 `snapshot_id` 时按新截屏原生像素裁剪。
 - **联合 UI 摘要（`include_ui=true`）**：
@@ -91,7 +98,7 @@ DroidBox Core 在共享端口的 `/mcp` 路径提供标准 **MCP Streamable HTTP
   - 坐标模式与方向模式互斥；方向模式（`direction` 必填，不可传 `snapshot_id`）默认滑动屏幕轴长的 `3/5`，可指定原生像素 `distance`（须小于对应屏幕宽/高）。
   - `drag=true` 调用拖拽手势（不可与 `scroll_to` 同用）。
   - `scroll_to`（搭配 `direction`，`max_swipes` `1..8` 默认 `4`）每次滑动前先检查目标是否可见，找到即停（**不自动点击**）并返回 `{"ok": true, "found": true, "swipes": N, "target": {...}}`；界面结构不再变化或达上限返回 `found: false`；滚动期间应用或方向变化返回 `screen changed during scroll`。
-- **`observe` / `wait_ms`**：动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..2000`，默认 `500`）做**单次固定等待**并采集 **1 帧**（ADB 超时 `10s + wait_ms`，最长 `12s`；Agent 超时 `25s + wait_ms`，最长 `27s`；不做自动稳态轮询，无 `settled` 字段）。观察失败返回 `action_completed: true`、`observation_error: "timeout" | "unavailable"`、`retry: false`（原动作已完成，切勿重试）。
+- **`observe` / `wait_ms`**：动作完成且 IME/剪贴板恢复后，按 `wait_ms`（`0..5000`，默认 `500`）等待并采集 1 帧（ADB 超时 `10s + wait_ms`，最长 `15s`；Agent 超时 `25s + wait_ms`，最长 `30s`）。若只读观察截屏因短暂页面过渡失败（如 `not_ready`/`display_changed`），Core 会**在不重放原动作的前提下**做最多 1 次短退避重试；仍失败时返回 `action_completed: true`、`observation_error: "timeout" | "unavailable"`、`retry: false`（可附 `observation_detail`；原动作已完成，切勿重试）。
 
 ## `input_text`、显式编辑器动作与 IME v0.2.0 限制
 

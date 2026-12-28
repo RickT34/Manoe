@@ -10,7 +10,7 @@ import sys
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
-from .agent import OPS
+from .agent import OPS, SAFE_DETAIL
 from .execution import Error
 from .http import body
 
@@ -49,13 +49,14 @@ async def handle(hub, request, op):
         raise Error("expected_json", 415)
     uid = None if op == "pair" else hub.authenticate(bearer(request))
     try:
-        async with asyncio.timeout(8):
+        async with asyncio.timeout(20 if op == "result" else 8):
             data = json.loads(await body(request, 12 << 20 if op == "result" else 4096),
                               object_pairs_hook=unique)
     except (ValueError, RecursionError, TimeoutError):
         raise Error("invalid_request", 422) from None
     require(isinstance(data, dict))
-    require(data.keys() == FIELDS[op] or op == "result" and data.keys() == {"session_id", "id", "error"})
+    require(data.keys() == FIELDS[op] or op == "result" and data.keys() in (
+        {"session_id", "id", "error"}, {"session_id", "id", "error", "detail"}))
     if op == "pair":
         require(valid_text(data["name"]) and valid_text(data["code"]))
         result = hub.store.redeem(data["code"], data["name"].strip())
@@ -82,8 +83,9 @@ async def handle(hub, request, op):
     elif op == "poll":
         return await session.poll(request)
     else:
-        require(isinstance(data.get("result"), dict) or
-                isinstance(data.get("error"), str) and re.fullmatch("[a-z_]{1,64}", data["error"]))
+        require(isinstance(data.get("result"), dict) or (
+            isinstance(data.get("error"), str) and re.fullmatch("[a-z_]{1,64}", data["error"])
+            and ("detail" not in data or isinstance(data["detail"], str) and bool(SAFE_DETAIL.fullmatch(data["detail"])))))
         session.result(data)
     return {}
 

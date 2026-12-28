@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -16,6 +17,19 @@ OPS = {"info", "tree", "screenshot", "apps", "input", "tap", "swipe", "key", "op
 READS = {"info", "tree", "screenshot", "apps"}
 # Android checks its own deadline even after POST /result returns.
 READ_GRACE = 5
+AGENT_ERRORS = {
+    "unsupported", "permission_denied", "protected_screen", "no_focus",
+    "invalid_args", "not_ready", "timeout", "unknown",
+    "screen_locked", "no_focused_app_window", "window_overlap",
+    "sensitive_title", "sensitive_field", "protected_package",
+    "secure_surface", "window_mismatch", "display_changed",
+}
+PROTECTED_ERRORS = {
+    "protected_screen", "screen_locked", "no_focused_app_window",
+    "window_overlap", "sensitive_title", "sensitive_field",
+    "protected_package", "secure_surface", "window_mismatch",
+}
+SAFE_DETAIL = re.compile(r"[a-zA-Z0-9_.,=:/ -]{1,128}")
 
 
 @dataclass
@@ -42,6 +56,7 @@ class AgentSession(Lane):
         self.polling = False
         self.late = {}
         self.closed = False
+        self.tree_includes_info = False
         self.last_seen = int(wall_time())
         self.saved = 0
 
@@ -192,10 +207,14 @@ class AgentSession(Lane):
         if "error" in body:
             # Never relay arbitrary device-supplied text to MCP.
             code = body["error"]
-            if code not in {"unsupported", "permission_denied", "protected_screen", "no_focus",
-                            "invalid_args", "not_ready", "timeout", "unknown"}:
+            if code not in AGENT_ERRORS:
                 code = "agent_operation_failed"
-            future.set_exception(Error(code, 422))
+            detail = body.get("detail")
+            if code != "agent_operation_failed" and isinstance(detail, str) and SAFE_DETAIL.fullmatch(detail):
+                msg = f"{code} ({detail})"
+            else:
+                msg = code
+            future.set_exception(Error(msg, 403 if code in PROTECTED_ERRORS else 422))
         else:
             future.set_result(body["result"])
         self.seen()
@@ -263,9 +282,24 @@ class Hub:
                 SELECT id,name,enabled,last_seen,metadata FROM agent_devices
                 LEFT JOIN agent_history USING(id)"""):
             session = self.sessions.get(uid)
+            meta = session.metadata if session else json.loads(metadata or "{}")
+            caps = set(meta.get("capabilities", ()))
+            tool_caps = {
+                "input_methods": ["auto"] if "input" in caps else [],
+                "input_modes": ["a11y_set_text"] if "input" in caps else [],
+                "app_actions": (["current"] if "info" in caps else [])
+                    + (["list", "info"] if "apps" in caps else [])
+                    + (["open"] if "open" in caps else []),
+                "keys": ["back", "home", "notifications", "quick_settings", "recent"] if "key" in caps else [],
+                "drag": False,
+                "batch": bool({"tap", "swipe", "key"} & caps),
+                "grid_overlay": "screenshot" in caps,
+                "wait_stable": "screenshot" in caps,
+            }
             result.append(dict(id=uid, name=name, enabled=bool(enabled), driver="agent",
                                online=bool(session), serial=None, transport_id=None, aliases=[],
                                removable=[], busy=bool(session and session.active), takeover=False,
                                last_seen=session.last_seen if session else seen,
-                               **(session.metadata if session else json.loads(metadata or "{}"))))
+                               tool_capabilities=tool_caps,
+                               **meta))
         return result

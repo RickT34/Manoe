@@ -156,6 +156,16 @@ test("pairing requires operator credentials, same origin and private socket", as
     assert.equal(reply.headers.get("cache-control"), "no-store");
     assert.deepEqual(hits.at(-1), ["/pairing" + suffix, method]);
   }
+  const keysTarget = origin + "/ui/api/mcp-keys";
+  for (const [method, suffix] of [["GET", ""], ["POST", ""], ["DELETE", "/mcp_" + id]]) {
+    const reply = await fetch(keysTarget + suffix, { method, headers });
+    assert.equal(reply.status, 200);
+    assert.equal(reply.headers.get("cache-control"), "no-store");
+    assert.deepEqual(hits.at(-1), ["/mcp-keys" + suffix, method]);
+  }
+  for (const [method, suffix] of [["DELETE", ""], ["GET", "/mcp_" + id], ["DELETE", "/" + id]]) {
+    assert.equal((await fetch(keysTarget + suffix, { method, headers })).status, 404);
+  }
 });
 
 test("file bytes and Unicode filenames survive both directions", async t => {

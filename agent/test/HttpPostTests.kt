@@ -80,6 +80,11 @@ internal fun checkHttpPost() {
         check(runCatching { post(bad) }.isFailure)
         check(bad.disconnected.count == 0L && bad.writes == 1)
     }
+    for (status in listOf(401, 403, 409, 503)) {
+        val reply = Reply(status = status)
+        val err = runCatching { post(reply) }.exceptionOrNull()
+        check(err is HttpStatusError && err.code == status && reply.disconnected.count == 0L && reply.writes == 1)
+    }
     val stalled = Reply(stall = true)
     val aborted = AtomicBoolean()
     val worker = Thread { aborted.set(runCatching { post(stalled, "poll") }.exceptionOrNull() is IOException) }

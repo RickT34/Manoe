@@ -138,7 +138,7 @@ async def test_real_mcp_without_adb(env, api):
     async with asyncio.timeout(10), asyncio.TaskGroup() as group:
         group.create_task(fake_phone(client, session, actions, dict(INFO, sdk=api)))
         async with sdk(app, secret) as m:
-            assert len((await m.list_tools()).tools) == 11
+            assert len((await m.list_tools()).tools) == 12
             assert (await m.call_tool("device_info", {})).isError
             devices = (await m.call_tool("device_list", {})).structuredContent["result"]
             assert devices[0]["id"] == uid and "session_id" not in devices[0]
@@ -387,7 +387,7 @@ async def test_temporary_mcp_cli(env, monkeypatch):
     assert (await phone.post(ROOT+"revoke", headers=headers, json={})).status_code == 401
     clock.time = lambda: 1599
     async with sdk(app, second) as client:
-        assert len((await client.list_tools()).tools) == 11
+        assert len((await client.list_tools()).tools) == 12
     clock.time = lambda: 1600
     await denied(second)
     assert store.allows_mcp(primary)
@@ -402,7 +402,7 @@ async def test_temporary_mcp_cli(env, monkeypatch):
 async def test_gateway_operator_access(env):
     _, app, phone, _, secret = env
     async with sdk(app, secret, "192.0.2.1") as client:
-        assert len((await client.list_tools()).tools) == 11
+        assert len((await client.list_tools()).tools) == 12
     auth = {"Authorization": "Bearer " + secret}
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app, client=("192.0.2.1", 1)),
                                  base_url=ORIGIN) as client:
@@ -547,3 +547,212 @@ async def test_non_native_image_rejected_before_masking(size):
     with pytest.raises(Error, match="image_size_mismatch"):
         driver.execute("screenshot", dict(include_ui=True))
     assert not driver.views.views
+
+
+async def test_granular_errors_app_current_wait_timeout_and_escape_keys(env):
+    _, app, phone, uid, secret = env
+    session = await start(phone, dict(META, sdk=31))
+    info = dict(INFO, sdk=31, package="", activity="",
+                protectedReason="protected_package",
+                protectedDetail="package=com.android.systemui",
+                policy="strict")
+    actions = []
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(fake_phone(phone, session, actions, info))
+        async with sdk(app, secret) as m:
+            async def call(tool, **args):
+                return await m.call_tool(tool, dict(device_id=uid, **args))
+
+            # app(action="current") aligns with device_info when protected
+            cur = await call("app", action="current")
+            assert not cur.isError
+            assert cur.structuredContent == {
+                "package": "", "activity": "", "foregroundProtected": True,
+                "protectedReason": "protected_package",
+                "protectedDetail": "package=com.android.systemui",
+            }
+            # screenshot surfaces granular protectedReason + safe diagnostic detail
+            shot = await call("screenshot")
+            assert shot.isError
+            assert "protected_package (package=com.android.systemui)" in shot.content[0].text
+
+            # wait_for timeout surfaces wait_timeout instead of agent_request_rejected
+            wait = await call("wait_for", condition="foreground", package="com.example.missing", timeout=0)
+            assert wait.isError
+            assert "wait_timeout" in wait.content[0].text
+
+            # strict: home escapes when unlocked, back is still blocked on protected screen
+            assert (await call("key", key="back")).isError
+            assert not (await call("key", key="home")).isError
+
+            # balanced: back is also allowed to dismiss notification shade / overlay
+            info["policy"] = "balanced"
+            assert not (await call("key", key="back")).isError
+
+            # screen locked: even home is blocked with screen_locked
+            info["screenOn"] = False
+            locked = await call("key", key="home")
+            assert locked.isError and "screen_locked" in locked.content[0].text
+
+            # unprotected state returns foregroundProtected: False
+            info.update(screenOn=True, package="test.app", activity=".Main")
+            cur_ok = await call("app", action="current")
+            assert not cur_ok.isError
+            assert cur_ok.structuredContent == {
+                "package": "test.app", "activity": ".Main", "foregroundProtected": False,
+            }
+        await phone.post(ROOT+"stop", json=session)
+    assert actions == ["key", "key"]
+
+
+async def test_agent_result_detail_passthrough_and_sanitization(env):
+    core, _, phone, uid, _ = env
+    session = await start(phone)
+    lane = core.resolve(uid)
+    async with asyncio.timeout(3):
+        task = asyncio.create_task(lane.call("ui_tree", {}))
+        cmd = (await phone.post(ROOT+"poll", json=session)).json()
+        assert cmd["op"] == "tree"
+        # Invalid detail characters are rejected at HTTP boundary
+        bad = await phone.post(ROOT+"result", json=dict(
+            session, id=cmd["id"], error="window_overlap", detail="bad\nsecret"))
+        assert bad.status_code == 422
+        ok = await phone.post(ROOT+"result", json=dict(
+            session, id=cmd["id"], error="window_overlap", detail="type=accessibility_overlay"))
+        assert ok.status_code == 200
+        with pytest.raises(Error, match=r"window_overlap \(type=accessibility_overlay\)"):
+            await task
+
+
+async def test_agent_find_label_contains_across_text_desc_and_hint(env):
+    _, app, phone, uid, secret = env
+    session = await start(phone, dict(META, sdk=31))
+    notes_xml = (
+        '<hierarchy rotation="0">'
+        '<node package="com.miui.notes" text="搜索笔记" content-desc="" clickable="true" '
+        'visible-to-user="true" bounds="[48,200][500,280]"/>'
+        '<node package="com.miui.notes" text="" content-desc="搜索历史" clickable="true" '
+        'visible-to-user="true" bounds="[48,300][500,380]"/>'
+        '<node package="com.miui.notes" text="" content-desc="" hint="搜索待办" clickable="true" '
+        'visible-to-user="true" bounds="[48,400][500,480]"/>'
+        '</hierarchy>'
+    )
+
+    async def notes_phone():
+        while True:
+            res = await phone.post(ROOT + "poll", json=session)
+            if res.status_code == 409:
+                return
+            job = res.raise_for_status().json()
+            if not job:
+                continue
+            payload = {"xml": notes_xml} if job["op"] == "tree" else dict(INFO, package="com.miui.notes")
+            (await phone.post(ROOT + "result", json=dict(session, id=job["id"], result=payload))).raise_for_status()
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(notes_phone())
+        async with sdk(app, secret) as m:
+            found = await m.call_tool("find", dict(device_id=uid, selector={"label_contains": "搜索"}))
+            assert not found.isError
+            rows = found.structuredContent["result"]
+            assert len(rows) == 3
+            assert rows[0]["text"] == "搜索笔记" and rows[1]["description"] == "搜索历史" and rows[2]["hint"] == "搜索待办"
+        await phone.post(ROOT + "stop", json=session)
+
+
+async def test_fast_path_click_selector_keeps_security_guards():
+    session = SimpleNamespace(metadata=META, tree_includes_info=True)
+    driver = AgentDriver(session)
+
+    # 1) Mismatch between tree XML rotation and embedded info rejects before tap
+    driver.rpc = lambda op, **args: (
+        {"xml": '<hierarchy rotation="1"><node package="test.app" text="Go" bounds="[0,0][40,40]"/></hierarchy>',
+         "info": dict(INFO, rotation=0)}
+        if op == "tree" else pytest.fail(f"unexpected {op}")
+    )
+    with pytest.raises(Error, match="display_changed"):
+        driver.execute("click", dict(selector={"text": "Go"}))
+
+    # 2) Blocked permissioncontroller in embedded info under balanced rejects before tap
+    driver.rpc = lambda op, **args: (
+        {"xml": '<hierarchy rotation="0"><node package="com.android.permissioncontroller" text="Allow" bounds="[0,0][40,40]"/></hierarchy>',
+         "info": dict(INFO, package="com.android.permissioncontroller", policy="balanced")}
+        if op == "tree" else pytest.fail(f"unexpected {op}")
+    )
+    with pytest.raises(Error, match="protected_package"):
+        driver.execute("click", dict(selector={"text": "Allow"}))
+
+    # 3) Locked screen in embedded info rejects with screen_locked before tap
+    driver.rpc = lambda op, **args: (
+        {"xml": '<hierarchy rotation="0"><node package="test.app" text="Go" bounds="[0,0][40,40]"/></hierarchy>',
+         "info": dict(INFO, screenOn=False)}
+        if op == "tree" else pytest.fail(f"unexpected {op}")
+    )
+    with pytest.raises(Error, match="screen_locked"):
+        driver.execute("click", dict(selector={"text": "Go"}))
+
+
+async def test_agent_batch_tool_capabilities_and_annotate_timeout(env):
+    _, app, phone, uid, secret = env
+    session = await start(phone, dict(META, sdk=31))
+    taps = []
+    png = io.BytesIO()
+    Image.new("RGB", (160, 180), "white").save(png, "PNG")
+    b64 = base64.b64encode(png.getvalue()).decode()
+
+    async def game_phone():
+        while True:
+            res = await phone.post(ROOT + "poll", json=session)
+            if res.status_code == 409:
+                return
+            job = res.raise_for_status().json()
+            if not job:
+                continue
+            op = job["op"]
+            if op == "info":
+                payload = dict(INFO, sdk=31, policy="lab")
+            elif op == "screenshot":
+                payload = {"png": b64, "info": dict(INFO, sdk=31, policy="lab")}
+            elif op == "tap":
+                taps.append((job["args"]["x"], job["args"]["y"]))
+                payload = {"ok": True}
+            elif op == "tree":
+                payload = {"xml": '<hierarchy rotation="0"><node package="test.app" text="Play" bounds="[10,10][80,50]"/></hierarchy>',
+                           "info": dict(INFO, sdk=31, policy="lab")}
+            else:
+                payload = {"ok": True}
+            (await phone.post(ROOT + "result", json=dict(session, id=job["id"], result=payload))).raise_for_status()
+
+    async with asyncio.timeout(10), asyncio.TaskGroup() as group:
+        group.create_task(game_phone())
+        async with sdk(app, secret) as m:
+            devices = (await m.call_tool("device_list", {})).structuredContent["result"]
+            tc = devices[0]["tool_capabilities"]
+            assert tc["input_methods"] == ["auto"] and tc["input_modes"] == ["a11y_set_text"]
+            assert tc["app_actions"] == ["current", "list", "info", "open"]
+            assert tc["batch"] is True and tc["grid_overlay"] is True and tc["wait_stable"] is True
+
+            # Batch tap + sleep + norm1000 tap + observe="grid" in one round trip
+            res = await m.call_tool("batch", dict(
+                device_id=uid,
+                steps=[
+                    {"action": "tap", "x": 10, "y": 20},
+                    {"action": "sleep", "ms": 10},
+                    {"action": "tap", "x": 500, "y": 500, "coord_space": "norm1000"},
+                ],
+                observe="grid", quality="tiny", wait_ms=0,
+            ))
+            assert not res.isError
+            assert res.structuredContent["ok"] is True and res.structuredContent["completed"] == 3
+            assert res.structuredContent["coord_grid"] == "norm1000"
+            assert res.content[0].type == "image" and res.content[1].type == "text"
+            assert "coord_grid" in res.content[1].text
+            assert taps == [(10, 20), (80, 90)]
+
+            # screenshot(include_ui=True) returns both ImageContent and TextContent with ui tree
+            shot_ui = await m.call_tool("screenshot", dict(device_id=uid, include_ui=True, quality="tiny"))
+            assert not shot_ui.isError
+            assert len(shot_ui.content) == 2
+            assert shot_ui.content[0].type == "image" and shot_ui.content[1].type == "text"
+            assert '"Play"' in shot_ui.content[1].text
+        await phone.post(ROOT + "stop", json=session)

@@ -112,3 +112,41 @@ async def test_only_one_refresh_wins(clients):
     replies = await asyncio.gather(*(web.post(path+"/refresh") for _ in range(4)))
     assert sorted(r.status_code for r in replies) == [201, 404, 404, 404]
     assert (await phone.post("/agent/v1/pair", json=original)).status_code == 401
+
+
+async def test_web_mcp_api_keys_lifecycle(clients):
+    core, web, phone = clients
+    assert (await web.get("/mcp-keys")).json() == {"keys": []}
+    assert (await web.post("/mcp-keys", json={"name": "  "})).status_code == 422
+    assert (await web.post("/mcp-keys", json={"name": "bad", "ttl_seconds": 5})).status_code == 422
+    assert (await web.post("/mcp-keys", json={"name": "bad", "extra": 1})).status_code == 422
+
+    created = await web.post("/mcp-keys", json={"name": "Claude Desktop", "ttl_seconds": 3600})
+    assert created.status_code == 201 and created.headers["cache-control"] == "no-store"
+    item = created.json()
+    token = item["token"]
+    assert item["id"].startswith("mcp_") and item["prefix"] == token[:8]
+    assert item["expires_at"] - item["created_at"] == 3600
+
+    # Plaintext token never returned again on list
+    listing = (await web.get("/mcp-keys")).json()["keys"]
+    assert len(listing) == 1 and "token" not in listing[0] and token not in str(listing)
+    assert listing[0]["last_used"] is None and not listing[0]["expired"]
+
+    # Token authenticates /mcp and updates last_used
+    assert core.agents.store.allows_mcp(token)
+    listed_after = (await web.get("/mcp-keys")).json()["keys"][0]
+    assert isinstance(listed_after["last_used"], int)
+
+    # Expired key is rejected
+    with core.agents.db:
+        core.agents.db.execute("UPDATE mcp_keys SET expires_at=1 WHERE id=?", (item["id"],))
+    assert not core.agents.store.allows_mcp(token)
+    assert (await web.get("/mcp-keys")).json()["keys"][0]["expired"] is True
+
+    # Revoke deletes key and returns 404 on repeat
+    assert (await web.delete("/mcp-keys/" + item["id"])).status_code == 200
+    assert (await web.delete("/mcp-keys/" + item["id"])).status_code == 404
+    assert (await web.delete("/mcp-keys/invalid")).status_code == 404
+    assert (await web.get("/mcp-keys")).json() == {"keys": []}
+    assert (await phone.get("/mcp-keys")).status_code == 404

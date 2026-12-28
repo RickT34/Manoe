@@ -15,12 +15,23 @@ internal val capabilities = sessionCapabilities(Build.VERSION.SDK_INT)
 
 class Stop : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        (context.applicationContext as Agent).stop()
+        (context.applicationContext as Agent).stop("已手动停止会话。", userInitiated = true)
     }
 }
 
-internal class Rejected(val code: String) : Exception()
-internal fun requireSafe(ok: Boolean) { if (!ok) throw Rejected("protected_screen") }
+class Boot : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val action = intent.action ?: return
+        if (action == Intent.ACTION_BOOT_COMPLETED || action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+            (context.applicationContext as Agent).onSystemTrigger("boot")
+        }
+    }
+}
+
+internal class Rejected(val code: String, val detail: String? = null) : Exception()
+internal fun requireSafe(ok: Boolean, code: String = "protected_screen", detail: String? = null) {
+    if (!ok) throw Rejected(code, detail)
+}
 
 class Agent : Application() {
     private val handler = Handler(Looper.getMainLooper())
@@ -31,13 +42,23 @@ class Agent : Application() {
     internal var changed: (() -> Unit)? = null
     internal var credential: Credential? = null
         private set
+    @Volatile internal var policy: SecurityPolicy = SecurityPolicy.STRICT
+        private set
+    @Volatile internal var settings: SessionSettings = SessionSettings()
+        private set
+    @Volatile internal var desiredActive: Boolean = false
+        private set
     @Volatile internal var bridge: Bridge? = null
     @Volatile internal var dashboardFocused = false
     @Volatile private var current: Session? = null
     internal val running get() = current != null
+    internal var reconnecting = false
+        private set
     internal var stopping = false
         private set
     private var outstanding: PendingGesture? = null
+    private var reconnectAttempts = 0
+    private var reconnectTask: Runnable? = null
     internal var busy = false
         private set
     internal var message = ""
@@ -52,14 +73,51 @@ class Agent : Application() {
             message = "本地凭据不可用。请在服务器撤销旧配对后重新配对。"
             null
         }
+        policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.STRICT)
+        settings = runCatching { vault.loadSettings() }.getOrDefault(SessionSettings())
+        desiredActive = credential != null && runCatching { vault.loadDesiredActive() }.getOrDefault(false)
+
         val screen = object : BroadcastReceiver() {
-            override fun onReceive(context: Context, intent: Intent) = stop("屏幕已关闭，会话已停止。")
+            override fun onReceive(context: Context, intent: Intent) {
+                when (intent.action) {
+                    Intent.ACTION_SCREEN_OFF -> {
+                        if (!settings.keepOnLock) {
+                            stop("屏幕已关闭，会话已暂停。", userInitiated = false)
+                        }
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        if (desiredActive && (settings.autoReconnect || settings.autoStart) && !running && !stopping) {
+                            reconnectAttempts = 0
+                            reconnectNow()
+                        }
+                    }
+                }
+            }
         }
-        registerReceiver(screen, IntentFilter(Intent.ACTION_SCREEN_OFF))
+        registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        })
         network.registerDefaultNetworkCallback(object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(available: Network) {
+                handler.post {
+                    if (reconnecting || (desiredActive && settings.autoReconnect && !running && !stopping && bridge != null)) {
+                        reconnectAttempts = 0
+                        reconnectNow()
+                    }
+                }
+            }
+
             override fun onLost(lost: Network) {
-                val s = current ?: return
-                handler.post { if (current === s) stop("网络已断开，会话已停止。") }
+                handler.post {
+                    val s = current ?: return@post
+                    if (network.activeNetwork != null) return@post
+                    if (settings.autoReconnect && desiredActive) {
+                        disconnectForReconnect(s, "网络已断开，等待网络恢复后自动重连…")
+                    } else {
+                        stop("网络已断开，会话已停止。", userInitiated = false)
+                    }
+                }
             }
         })
     }
@@ -67,11 +125,70 @@ class Agent : Application() {
     internal fun notifications() = nm.areNotificationsEnabled() &&
         (nm.getNotificationChannel(CHANNEL)?.importance ?: 0) >= NotificationManager.IMPORTANCE_LOW
 
+    internal fun setPolicy(next: SecurityPolicy) {
+        if (running || reconnecting || busy || policy == next) return
+        if (runCatching { vault.savePolicy(next) }.isFailure) {
+            message = "无法保存安全策略设置。"
+            changed?.invoke()
+            return
+        }
+        policy = next
+        bridge?.newSession()
+        changed?.invoke()
+    }
+
+    internal fun updateSettings(next: SessionSettings) {
+        if (running || reconnecting || busy || settings == next) return
+        if (runCatching { vault.saveSettings(next) }.isFailure) {
+            message = "无法保存后台与重连设置。"
+            changed?.invoke()
+            return
+        }
+        settings = next
+        if (!next.autoStart && !running && !reconnecting) {
+            setDesiredActive(false)
+        }
+        changed?.invoke()
+    }
+
+    private fun setDesiredActive(active: Boolean) {
+        desiredActive = active
+        runCatching { vault.saveDesiredActive(active) }
+    }
+
     internal fun unlocked() = getSystemService(PowerManager::class.java).isInteractive &&
         !getSystemService(KeyguardManager::class.java).isKeyguardLocked
 
+    internal fun onSystemTrigger(source: String) {
+        handler.post {
+            if (!desiredActive || !settings.autoStart || running || stopping || busy) return@post
+            if (credential == null || bridge == null || !notifications()) return@post
+            if (!settings.keepOnLock && !unlocked()) return@post
+            reconnectAttempts = 0
+            message = if (source == "boot") "开机自启动：正在恢复远程会话…" else "无障碍服务已恢复：正在自动连接…"
+            start(fromAuto = true)
+        }
+    }
+
+    internal fun onBridgeLost(reason: String) {
+        handler.post {
+            clearReconnect()
+            val s = current
+            if (s != null) {
+                current = null
+                s.http.cancel()
+                stopping = outstanding != null
+                if (stopping) runCatching { notice(s.cred.target.origin, pending = true) } else nm.cancel(NOTICE)
+            } else {
+                nm.cancel(NOTICE)
+            }
+            message = if (desiredActive && settings.autoStart) "$reason（无障碍服务恢复后将自动重连）" else reason
+            changed?.invoke()
+        }
+    }
+
     internal fun pair(invite: Invite, name: String, trustedLan: Boolean) {
-        if (busy || running || credential != null) return
+        if (busy || running || reconnecting || credential != null) return
         if (!invite.target.canPair(trustedLan)) return
         busy = true
         message = "正在配对…"
@@ -86,6 +203,7 @@ class Agent : Application() {
             handler.post {
                 val value = outcome.getOrNull()
                 credential = value
+                setDesiredActive(false)
                 busy = false
                 message = when (outcome.exceptionOrNull()) {
                     null -> "配对成功，尚未开始共享。"
@@ -104,7 +222,7 @@ class Agent : Application() {
     internal fun revoke() {
         val old = credential ?: return
         if (busy) return
-        stop()
+        stop("已解除配对。", userInitiated = true)
         credential = null
         busy = true
         message = "正在撤销配对…"
@@ -126,23 +244,97 @@ class Agent : Application() {
         }
     }
 
-    private fun notice(origin: String, pending: Boolean = false) {
+    private fun notice(origin: String, pending: Boolean = false, waiting: Boolean = false) {
         val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val halt = PendingIntent.getBroadcast(this, 1, Intent(this, Stop::class.java), immutable)
         val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
+        val title = when {
+            pending -> "正在停止 · 等待当前手势结束"
+            waiting -> "DroidBox 正在等待自动重连"
+            else -> "DroidBox 正在共享屏幕和控制权"
+        }
         nm.notify(NOTICE, Notification.Builder(this, CHANNEL)
             .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
-            .setContentTitle(if (pending) "正在停止 · 等待当前手势结束" else "DroidBox 正在共享屏幕和控制权")
+            .setContentTitle(title)
             .setContentText(origin).setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open).setDeleteIntent(halt).setOngoing(true)
             .addAction(Notification.Action.Builder(null, "立即停止", halt).build()).build())
     }
 
-    internal fun start() {
+    private fun clearReconnect() {
+        reconnectTask?.let(handler::removeCallbacks)
+        reconnectTask = null
+        reconnecting = false
+    }
+
+    internal fun reconnectNow() {
+        if (busy || running || stopping) return
+        clearReconnect()
+        if (credential == null || bridge == null || !notifications()) {
+            nm.cancel(NOTICE)
+            changed?.invoke()
+            return
+        }
+        if (!settings.keepOnLock && !unlocked()) {
+            nm.cancel(NOTICE)
+            changed?.invoke()
+            return
+        }
+        start(fromAuto = true)
+    }
+
+    private fun scheduleReconnect(reason: String, serverDisabled: Boolean = false) {
+        val cred = credential ?: return
+        if (!desiredActive || !settings.autoReconnect || bridge == null || !notifications()) {
+            clearReconnect()
+            nm.cancel(NOTICE)
+            message = reason
+            changed?.invoke()
+            return
+        }
+        clearReconnect()
+        reconnecting = true
+        val delay = reconnectDelayMs(reconnectAttempts++, serverDisabled)
+        runCatching { notice(cred.target.origin, waiting = true) }
+        val seconds = delay / 1000
+        message = if (serverDisabled) "设备已在服务端停用，${seconds} 秒后自动检查重连…"
+        else "$reason（${seconds} 秒后自动重连）"
+        val task = Runnable {
+            reconnectTask = null
+            if (reconnecting && desiredActive && !running && !stopping) {
+                reconnectNow()
+            }
+        }
+        reconnectTask = task
+        handler.postDelayed(task, delay)
+        changed?.invoke()
+    }
+
+    private fun disconnectForReconnect(s: Session, reason: String) {
+        if (current !== s) return
+        current = null
+        s.http.cancel()
+        if (outstanding != null) {
+            stopping = true
+            runCatching { notice(s.cred.target.origin, pending = true) }
+            message = "正在等待当前手势结束，随后自动重连…"
+            changed?.invoke()
+            return
+        }
+        scheduleReconnect(reason)
+    }
+
+    internal fun start(fromAuto: Boolean = false) {
         if (busy || running || stopping) return
         val cred = credential ?: return
         val service = bridge ?: return
-        if (!unlocked() || !notifications()) return
+        if (!notifications()) return
+        if (!settings.keepOnLock && !unlocked()) return
+        clearReconnect()
+        if (!fromAuto) {
+            setDesiredActive(true)
+            reconnectAttempts = 0
+        }
         if (runCatching { notice(cred.target.origin) }.isFailure) {
             message = "无法显示会话通知，未启动。"
             changed?.invoke()
@@ -151,7 +343,7 @@ class Agent : Application() {
         service.newSession()
         val s = Session(service, cred)
         current = s
-        message = "正在连接…"
+        if (!fromAuto) message = "正在连接…"
         changed?.invoke()
         handler.postDelayed({ watch(s) }, 500)
         worker.execute { s.run() }
@@ -159,17 +351,35 @@ class Agent : Application() {
 
     private fun watch(s: Session) {
         if (current !== s) return
-        if (!s.allowed() || SystemClock.elapsedRealtime() >= s.deadline) {
-            stop("权限、连接或会话已失效，已停止。")
+        val expired = SystemClock.elapsedRealtime() >= s.deadline
+        if (!s.allowed() || expired) {
+            when {
+                bridge !== s.service || !notifications() ->
+                    onBridgeLost("无障碍服务或通知权限已失效，会话已暂停。")
+                !settings.keepOnLock && !unlocked() ->
+                    stop("屏幕已锁定，会话已暂停。", userInitiated = false)
+                settings.autoReconnect && desiredActive ->
+                    disconnectForReconnect(s, if (expired) "连接超时" else "会话状态变更")
+                else ->
+                    stop("权限、连接或会话已失效，已停止。", userInitiated = false)
+            }
         } else handler.postDelayed({ watch(s) }, 500)
     }
 
-    internal fun stop(reason: String = "会话已停止。") {
-        val s = current ?: return
+    internal fun stop(reason: String = "会话已停止。", userInitiated: Boolean = true) {
+        if (userInitiated) setDesiredActive(false)
+        clearReconnect()
+        val s = current
+        if (s == null) {
+            nm.cancel(NOTICE)
+            message = reason
+            changed?.invoke()
+            return
+        }
         current = null
         s.http.cancel()
         stopping = outstanding != null
-        if (stopping) runCatching { notice(s.cred.target.origin, true) } else nm.cancel(NOTICE)
+        if (stopping) runCatching { notice(s.cred.target.origin, pending = true) } else nm.cancel(NOTICE)
         message = if (stopping) "已拒绝新指令，正在等待当前手势结束。" else reason
         changed?.invoke()
     }
@@ -187,10 +397,51 @@ class Agent : Application() {
         gesture.complete(completed && running)
         if (stopping) {
             stopping = false
+            if (desiredActive && settings.autoReconnect && credential != null && bridge != null && notifications()) {
+                scheduleReconnect(if (timeout) "手势超时，已重建会话" else "手势结束，正在重连")
+            } else {
+                nm.cancel(NOTICE)
+                message = if (timeout) "已停止，手势结果未知。" else "会话已停止。"
+                changed?.invoke()
+            }
+        } else if (!completed) {
+            val s = current ?: return
+            if (settings.autoReconnect && desiredActive) {
+                disconnectForReconnect(s, "手势取消或结果未知")
+            } else {
+                stop("手势取消或结果未知，会话已停止。", userInitiated = false)
+            }
+        }
+    }
+
+    private fun onSessionClosed(s: Session, failure: Throwable?) {
+        if (current !== s) return
+        current = null
+        s.http.cancel()
+        val status = (failure as? HttpStatusError)?.code
+        if (status == 401) {
+            setDesiredActive(false)
+            clearReconnect()
             nm.cancel(NOTICE)
-            message = if (timeout) "已停止，手势结果未知。" else "会话已停止。"
+            message = "设备凭据已在服务端撤销，请解除配对后重新扫码。"
             changed?.invoke()
-        } else if (!completed) stop("手势取消或结果未知，会话已停止。")
+            return
+        }
+        if (desiredActive && settings.autoReconnect && credential != null && bridge != null && notifications()) {
+            val reason = when {
+                status == 403 -> "设备已在服务端停用"
+                failure is LanUnavailable -> "等待可信局域网 Wi-Fi 恢复"
+                failure is java.net.SocketTimeoutException -> "服务器连接超时"
+                failure is java.io.IOException -> "与服务器连接中断"
+                else -> "会话已断开"
+            }
+            scheduleReconnect(reason, serverDisabled = status == 403)
+            return
+        }
+        clearReconnect()
+        nm.cancel(NOTICE)
+        message = "会话中断。请检查网络、权限及服务器状态后手动开始。"
+        changed?.invoke()
     }
 
     private inner class Session(val service: Bridge, val cred: Credential) {
@@ -198,7 +449,9 @@ class Agent : Application() {
         @Volatile var deadline = SystemClock.elapsedRealtime() + 15000
         val ledger = Ledger()
         fun allowed() = runCatching {
-            current === this && bridge === service && unlocked() && notifications() &&
+            current === this && bridge === service &&
+                (settings.keepOnLock || unlocked()) &&
+                notifications() &&
                 nm.activeNotifications.any { it.id == NOTICE }
         }.getOrDefault(false)
 
@@ -208,6 +461,8 @@ class Agent : Application() {
 
         fun run() {
             var sid: String? = null
+            var failure: Throwable? = null
+            deadline = SystemClock.elapsedRealtime() + 15000
             try {
                 // NotificationManager.notify returns before the system posts the indicator.
                 for (i in 0 until 10) {
@@ -221,7 +476,11 @@ class Agent : Application() {
                 checkLive()
                 handler.post {
                     if (current === this) {
-                        message = "已连接。锁屏、断网或撤销权限将结束会话。"
+                        reconnectAttempts = 0
+                        message = if (settings.keepOnLock)
+                            "已连接。息屏保持在线（锁屏态仍拦截操作），断网自动重连。"
+                        else
+                            "已连接。锁屏或撤销权限将暂停会话。"
                         changed?.invoke()
                     }
                 }
@@ -239,28 +498,37 @@ class Agent : Application() {
                     checkLive()
                     val reply = json("session_id" to sid, "id" to id)
                     val op = task.get("op") as String
+                    val isRead = op in setOf("info", "tree", "screenshot", "apps")
                     try {
                         if (op !in capabilities) throw Rejected("unsupported")
                         val result = service.execute(op, task.getJSONObject("args"), deadline, ::checkLive)
                         reply.put("result", result)
                     } catch (e: Rejected) {
                         reply.put("error", e.code)
+                        e.detail?.let { reply.put("detail", it) }
                     } catch (_: IllegalArgumentException) {
                         reply.put("error", "invalid_args")
+                    } catch (e: RuntimeException) {
+                        if (!isRead || !allowed() || SystemClock.elapsedRealtime() >= deadline) throw e
+                        reply.put("error", "not_ready")
                     }
                     checkLive()
                     http.post("result", reply).exact()
                     checkLive()
                 }
-            } catch (_: Exception) {
+            } catch (e: Exception) {
                 // Discard pending work. Never retry a poll or an ambiguous result.
+                failure = e
             } finally {
-                handler.post {
-                    if (current === this) stop("会话中断。请检查网络、权限及服务器状态后手动开始。")
+                if (sid != null) {
+                    val closingId = sid
+                    if (failure is java.io.IOException || failure is LanUnavailable) {
+                        Thread { runCatching { http.stopSession(closingId) } }.start()
+                    } else {
+                        runCatching { http.stopSession(closingId) }
+                    }
                 }
-                if (sid != null) runCatching {
-                    http.stopSession(sid)
-                }
+                handler.post { onSessionClosed(this, failure) }
             }
         }
     }

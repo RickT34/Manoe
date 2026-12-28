@@ -325,7 +325,7 @@ async def test_streamable_protocol_with_shared_lease():
         client.headers["MCP-Protocol-Version"] = init["protocolVersion"]
         assert {tool["name"] for tool in (await rpc("tools/list"))["tools"]} == {
             "device_list", "device_info", "ui_tree", "screenshot",
-            "find", "wait_for", "app", "click", "swipe", "input_text", "key",
+            "find", "wait_for", "app", "click", "swipe", "input_text", "key", "batch",
         }
         shot = await rpc("tools/call", name="screenshot", arguments={})
         image, = shot["content"]

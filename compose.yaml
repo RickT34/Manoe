@@ -13,6 +13,8 @@ services:
       DROIDBOX_IME_TARGETS: "${DROIDBOX_IME_TARGETS:-}"
       DROIDBOX_LEGACY_TOOLS: "${DROIDBOX_LEGACY_TOOLS:-0}"
       DROIDBOX_INSTALL_APKS: "${DROIDBOX_INSTALL_APKS:-}"
+      DROIDBOX_HARNESS: "${DROIDBOX_HARNESS:-standard}"
+      DROIDBOX_MAX_IMAGE_BYTES: "${DROIDBOX_MAX_IMAGE_BYTES:-}"
     volumes:
       - ./data/core:/data
       - ./data/apks:/opt/droidbox/apks:ro

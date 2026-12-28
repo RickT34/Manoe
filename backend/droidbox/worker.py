@@ -146,9 +146,20 @@ def clipboard_input(device, text, clear, previous):
     raise InputError("unknown")
 
 
+def normalize_point(point, size, coord_space="native"):
+    x, y = point
+    if coord_space == "norm1000":
+        if not all(type(p) is int and 0 <= p <= 1000 for p in (x, y)):
+            raise Rejected("pixel outside image")
+        w, h = size
+        return (min(w - 1, round(x * (w - 1) / 1000)), min(h - 1, round(y * (h - 1) / 1000)))
+    return check_point((x, y), size)
+
+
 def gesture(device, args, views):
     direction = args.get("direction")
     target = args.get("scroll_to")
+    coord_space = args.get("coord_space", "native")
     if direction:
         w, h = device.window_size()
         vertical = direction in ("up", "down")
@@ -163,6 +174,11 @@ def gesture(device, args, views):
         points = [(w//2, a), (w//2, b)] if vertical else [(a, h//2), (b, h//2)]
     else:
         points = [(args["fx"], args["fy"]), (args["tx"], args["ty"])]
+        if coord_space == "norm1000":
+            if args.get("snapshot_id") is not None:
+                raise Rejected("norm1000 cannot combine with snapshot_id")
+            size = device.window_size()
+            points = [normalize_point(p, size, "norm1000") for p in points]
     first, last = views.resolve(device, points, args.get("snapshot_id"),
                                 strict_snapshot=args.get("strict_snapshot", False))
     steps = max(2, int(args["duration"] * 200))
@@ -236,6 +252,10 @@ def execute(device, method, args, views=None):
         if args.get("xpath") or args.get("selector"):
             point = ui.single(ui.hierarchy(device), selector=args.get("selector"), xpath=args.get("xpath"))
             check_point(point, device.window_size())
+        elif args.get("coord_space") == "norm1000":
+            if args.get("snapshot_id") is not None:
+                raise Rejected("norm1000 cannot combine with snapshot_id")
+            point = normalize_point((args["x"], args["y"]), device.window_size(), "norm1000")
         else:
             points = [(args["x"], args["y"])] if "x" in args else []
             point, = views.resolve(device, points, args.get("snapshot_id"), args.get("target_id"),
@@ -248,6 +268,45 @@ def execute(device, method, args, views=None):
             time.sleep(.08)
             if device.jsonrpc.click(*point) is not True:
                 raise Rejected("second tap rejected")
+    elif method == "batch":
+        size = device.window_size()
+        steps = args["steps"]
+        completed = 0
+        for idx, step in enumerate(steps):
+            action = step["action"]
+            space = step.get("coord_space", "native")
+            try:
+                if action == "sleep":
+                    time.sleep(step["ms"] / 1000)
+                elif action == "tap":
+                    px, py = normalize_point((step["x"], step["y"]), size, space)
+                    dur = step.get("duration_ms", 80)
+                    ok = device.jsonrpc.click(px, py, dur) if dur >= 500 else device.jsonrpc.click(px, py)
+                    if ok is not True:
+                        raise Rejected("click rejected")
+                elif action == "swipe":
+                    x1, y1 = normalize_point((step["x1"], step["y1"]), size, space)
+                    x2, y2 = normalize_point((step["x2"], step["y2"]), size, space)
+                    steps_n = max(2, int(step.get("duration_ms", 300) / 5))
+                    if device.jsonrpc.swipe(x1, y1, x2, y2, steps_n) is not True:
+                        raise Rejected("swipe rejected")
+                elif action == "key":
+                    key = step["key"]
+                    if key in ("notifications", "notification"):
+                        ok = device.jsonrpc.openNotification()
+                    elif key == "quick_settings":
+                        ok = device.jsonrpc.openQuickSettings()
+                    else:
+                        ok = device.press(key)
+                    if ok is not True:
+                        raise Rejected("key rejected")
+                completed += 1
+            except (Rejected, InvalidView) as exc:
+                if completed == 0:
+                    raise
+                return {"ok": False, "completed": completed, "total": len(steps),
+                        "failed_step": idx, "error": str(exc), "retry": False}
+        return {"ok": True, "completed": completed, "total": len(steps)}
     elif method == "swipe":
         return gesture(device, args, views)
     elif method == "input_text":
@@ -283,7 +342,7 @@ def request(device, views, method, args):
     if revision != views.revision:
         views.views.clear()
         views.revision = revision
-    mutate = (method in ("click", "xpath_click", "swipe", "input_text", "key", "open_app", "upload")
+    mutate = (method in ("click", "xpath_click", "swipe", "input_text", "key", "open_app", "upload", "batch")
               or method == "app" and args["action"] in ("open", "stop", "restart", "install"))
     try:
         result = execute(device, method, args, views)

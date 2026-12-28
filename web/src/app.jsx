@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
-  Box, CircleAlert, Download, Eye, File, FolderOpen, Hand, Pencil, Plus, Power,
+  Box, CircleAlert, Download, Eye, File, FolderOpen, Hand, KeyRound, Pencil, Plus, Power,
   RefreshCw, RotateCw, Smartphone, SmartphoneNfc, Trash2, Upload, X, Link2, Unlink,
   CircleCheck, Copy, Timer, QrCode,
 } from "lucide-react";
@@ -147,7 +147,7 @@ function PairDevice({ paired, close }) {
 }
 const errors = {
   404: "设备或地址已移除", 409: "设备忙或状态已变化，请刷新重试", 413: "文件超过 8 MiB",
-  422: "请检查输入内容", 423: "设备已被接管，请先释放控制权", 429: "设备繁忙，请稍后重试",
+  422: "请检查输入内容", 423: "设备已被接管，请先释放控制权", 429: "请求过多或已达上限，请稍后重试",
   502: "设备操作异常，结果未知，请刷新确认", 503: "设备离线或 ADB 不可用",
   504: "操作超时，结果未知，请刷新确认",
   "ADB disabled": "当前 Core 已禁用 ADB（DROIDBOX_NO_ADB=1）",
@@ -156,11 +156,139 @@ const errors = {
   "device busy": "设备正在执行操作，请稍后再试",
   "target is not Web-managed": "该地址来自环境变量，无法在网页中移除",
   "invalid name": "设备名称需为 1–80 个可打印字符",
+  "invalid key name": "密钥名称需为 1–80 个可打印字符",
+  "invalid key ttl": "密钥有效期无效",
+  "too many keys": "密钥数量已达上限（最多 64 个），请先撤销不再使用的密钥",
   "invalid filename": "文件名无效，仅支持字母、数字、中文、空格和 _ . ( ) -",
   "file exists or too large": "文件已存在或超过 8 MiB", "expected host:port": "请输入有效的主机名和端口",
   "Download unavailable": "下载目录不可用", "file missing or too large": "文件不存在或超过 8 MiB",
   "file too large": "文件超过 8 MiB",
 };
+
+const keyTtls = [
+  { label: "永不过期", value: "" },
+  { label: "10 分钟（测试）", value: "600" },
+  { label: "24 小时", value: "86400" },
+  { label: "7 天", value: "604800" },
+  { label: "30 天", value: "2592000" },
+];
+
+function McpKeys() {
+  const [keys, setKeys] = useState([]);
+  const [name, setName] = useState("");
+  const [ttl, setTtl] = useState("");
+  const [created, setCreated] = useState(null);
+  const [copied, setCopied] = useState(false);
+  const [busy, setBusy] = useState(true);
+  const [error, setError] = useState("");
+  const [confirmId, setConfirmId] = useState(null);
+  const secretInput = useRef();
+
+  async function refresh() {
+    setBusy(true);
+    setError("");
+    try {
+      const data = await api("/mcp-keys");
+      setKeys(data.keys || []);
+    } catch (e) { setError(e.message); }
+    finally { setBusy(false); }
+  }
+  useEffect(() => { refresh(); }, []);
+
+  async function create(event) {
+    event.preventDefault();
+    const label = name.trim();
+    if (!label) return;
+    setBusy(true);
+    setError("");
+    setCopied(false);
+    try {
+      const payload = { name: label };
+      if (ttl) payload.ttl_seconds = Number(ttl);
+      const item = await api("/mcp-keys", "POST", payload);
+      setCreated(item);
+      setName("");
+      setTtl("");
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
+  async function revoke(id) {
+    setBusy(true);
+    setError("");
+    try {
+      await api("/mcp-keys/" + id, "DELETE");
+      if (created?.id === id) setCreated(null);
+      setConfirmId(null);
+      await refresh();
+    } catch (e) {
+      setError(e.message);
+      setBusy(false);
+    }
+  }
+
+  async function copyToken() {
+    if (!created?.token) return;
+    try {
+      await navigator.clipboard.writeText(created.token);
+      setCopied(true);
+    } catch {
+      if (secretInput.current) {
+        secretInput.current.select();
+        try { if (document.execCommand("copy")) setCopied(true); } catch { /* manual select */ }
+      }
+    }
+  }
+
+  const formatTime = ts => ts ? new Date(ts * 1000).toLocaleString("zh-CN") : "—";
+  return <div className="keys-panel">
+    <p className="muted keys-hint">用于 MCP 客户端连接 <code>/mcp</code>（Header：<code>Authorization: Bearer &lt;密钥&gt;</code>）。CLI 主令牌仍可独立使用。</p>
+    <form className="key-form" onSubmit={create}>
+      <input name="name" placeholder="密钥名称（如 Claude / Cursor / 自动化脚本）" required maxLength={80}
+        value={name} onChange={e => setName(e.target.value)} disabled={busy}/>
+      <div className="key-form-row">
+        <select aria-label="有效期" value={ttl} onChange={e => setTtl(e.target.value)} disabled={busy}>
+          {keyTtls.map(opt => <option key={opt.value} value={opt.value}>{opt.label}</option>)}
+        </select>
+        <button className="primary" disabled={busy || !name.trim()}><Plus/>创建密钥</button>
+      </div>
+    </form>
+    {created && <div className="secret-box" role="status">
+      <strong><CircleCheck/>密钥「{created.name}」已创建（仅展示一次）</strong>
+      <div className="secret-row">
+        <input ref={secretInput} aria-label="新建 MCP API 密钥" readOnly value={created.token}
+          onFocus={e => e.target.select()}/>
+        <button type="button" onClick={copyToken}><Copy/>{copied ? "已复制" : "复制"}</button>
+      </div>
+      <small>关闭窗口后无法再次查看明文，请立即妥善保存。</small>
+    </div>}
+    {error && <p role="alert"><CircleAlert/>{error}</p>}
+    <div className="tools keys-head">
+      <span>已创建密钥（{keys.length}）</span>
+      <button type="button" disabled={busy} onClick={refresh} title="刷新密钥" aria-label="刷新密钥"><RefreshCw/></button>
+    </div>
+    {busy && !keys.length ? <p className="muted">正在加载…</p> : !keys.length ?
+      <p className="muted">尚未在网页端创建 MCP 密钥。</p> :
+      keys.map(k => <div className="key-row" key={k.id}>
+        <div className="key-meta">
+          <div className="key-title">
+            <strong>{k.name}</strong>
+            <b data-state={k.expired ? "已过期" : "有效"}>{k.expired ? "已过期" : "有效"}</b>
+          </div>
+          <small>前缀 <code>{k.prefix}…</code> · 创建于 {formatTime(k.created_at)}</small>
+          <small>最近使用：{k.last_used ? formatTime(k.last_used) : "尚未使用"} · 过期：{k.expires_at ? formatTime(k.expires_at) : "永不过期"}</small>
+        </div>
+        {confirmId === k.id ? <div className="key-actions">
+          <button type="button" disabled={busy} onClick={() => setConfirmId(null)}>取消</button>
+          <button type="button" className="danger" disabled={busy} onClick={() => revoke(k.id)}>确认撤销</button>
+        </div> : <button type="button" disabled={busy} title={"撤销 " + k.name} aria-label={"撤销 " + k.name}
+          onClick={() => setConfirmId(k.id)}><Trash2/></button>}
+      </div>)}
+  </div>;
+}
 const rpcLabels = { ok: "RPC 正常", unknown: "RPC 待探测", timeout: "RPC 超时", failed: "RPC 异常" };
 const adbLabels = {
   offline: "ADB 离线", unauthorized: "等待设备授权",
@@ -354,6 +482,7 @@ function App() {
       <div className="tools device-tools">
         <h1>设备管理</h1>
         <button onClick={refresh} title="刷新设备" aria-label="刷新设备"><RefreshCw/></button>
+        {options?.agent && <button onClick={() => show({ title: "MCP API 密钥", mcpKeys: true })}><KeyRound/>MCP 密钥</button>}
         {options?.agent && options.adb && <button onClick={addTcp}><Link2/>添加 ADB</button>}
         <button onClick={() => { setNotice(""); options.agent ? show({ title: "添加设备", pair: true }) : addTcp(); }}
           className="primary" disabled={pending || !options}><Plus/>添加设备</button>
@@ -375,6 +504,7 @@ function App() {
       {dialog.pair ? <PairDevice close={close} paired={() => {
         setFilter("全部"); setNotice("配对成功。请在手机端开始远程会话。"); close();
       }}/> :
+        dialog.mcpKeys ? <McpKeys/> :
         dialog.mode === "files" ? <Files device={dialog.device}/> : dialog.mode ?
         <Screen id={dialog.device.id} mode={dialog.mode} close={close}/> :
         <form onSubmit={event => {

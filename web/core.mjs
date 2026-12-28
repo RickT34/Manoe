@@ -55,7 +55,9 @@ export function route(method, url, operator = false) {
     (url === "/api/pairing" && method === "POST") ||
     (/^\/api\/pairing\/[a-f0-9]{32}$/.test(url) && ["GET", "DELETE"].includes(method)) ||
     (/^\/api\/pairing\/[a-f0-9]{32}\/refresh$/.test(url) && method === "POST") ||
-    (/^\/api\/pairing\/devices\/agent_[a-f0-9]{32}$/.test(url) && method === "DELETE")
+    (/^\/api\/pairing\/devices\/agent_[a-f0-9]{32}$/.test(url) && method === "DELETE") ||
+    (url === "/api/mcp-keys" && ["GET", "POST"].includes(method)) ||
+    (/^\/api\/mcp-keys\/mcp_[a-f0-9]{32}$/.test(url) && method === "DELETE")
   )) return url.slice(4);
   if (url === "/api/devices" && method === "GET") return "/devices";
   if (url === "/api/tcp" && ["POST", "DELETE"].includes(method)) return "/tcp";

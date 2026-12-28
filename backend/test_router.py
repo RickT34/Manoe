@@ -66,7 +66,7 @@ async def test_pinless_pairing_and_separate_credentials(tmp_path, monkeypatch, p
         auth.update({"Accept": "application/json, text/event-stream", "Origin": url})
         response = await client.post("/mcp", headers=auth, json={
             "jsonrpc":"2.0", "id":1, "method":"tools/list", "params":{}})
-        assert len(response.raise_for_status().json()["result"]["tools"]) == 11
+        assert len(response.raise_for_status().json()["result"]["tools"]) == 12
         assert (await web.delete("/pairing/devices/"+reply["device_id"])).status_code == 200
         assert (await client.post("/agent/v1/session", headers={"Authorization": "Bearer "+reply["token"]},
                                   json={})).status_code == 401

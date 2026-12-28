@@ -22,13 +22,17 @@ class Selector(BaseModel):
     text: str | None = None
     text_contains: str | None = None
     description: str | None = None
+    description_contains: str | None = None
+    label: str | None = None
+    label_contains: str | None = None
     resource_id: str | None = None
     class_name: str | None = None
     index: int | None = Field(None, ge=0, le=65535)
 
     @model_validator(mode="after")
     def validate_filters(self):
-        if not any(getattr(self, k) for k in (*FIELDS, "text_contains")):
+        if not any(getattr(self, k) for k in (
+                *FIELDS, "text_contains", "description_contains", "label", "label_contains")):
             raise ValueError("selector needs a filter")
         return self
 
@@ -63,8 +67,13 @@ def visible(n):
 
 
 def compact(n):
+    box = bounds(n)
     item = {k: n.get(v)[:160] for k, v in FIELDS.items() if n.get(v)}
-    item["bounds"] = bounds(n)
+    hint = n.get("hint") or n.get("hintText")
+    if hint:
+        item["hint"] = hint[:160]
+    item["bounds"] = box
+    item["center"] = center(box)
     flags = [k for k in FLAGS if n.get(k) == "true"]
     if n.get("enabled") == "false":
         flags.append("disabled")
@@ -100,7 +109,7 @@ def summary(device, tree, region=None):
             x, y = center(bounds(n))
             if not (region[0] <= x < region[2] and region[1] <= y < region[3]):
                 continue
-        if any(n.get(k) for k in ("text", "content-desc", "resource-id")) or any(
+        if any(n.get(k) for k in ("text", "content-desc", "hint", "hintText", "resource-id")) or any(
                 n.get(f) == "true" for f in FLAGS):
             targets.append(compact(n))
     return {**app, "keyboard": keyboard,
@@ -108,6 +117,25 @@ def summary(device, tree, region=None):
                           n.get("resource-id", "").endswith("/alertTitle") for n in nodes),
             "focus": compact(focused) if focused is not None else None,
             "targets": targets[:80], "truncated": len(targets) > 80}
+
+
+def _matches_selector(n, selector):
+    if not all(n.get(attr) == selector[key] for key, attr in FIELDS.items()
+               if selector.get(key) is not None):
+        return False
+    text = n.get("text") or ""
+    desc = n.get("content-desc") or ""
+    hint = n.get("hint") or n.get("hintText") or ""
+    if selector.get("text_contains") is not None and selector["text_contains"] not in text:
+        return False
+    if selector.get("description_contains") is not None and selector["description_contains"] not in desc:
+        return False
+    if selector.get("label") is not None and selector["label"] not in (text, desc, hint):
+        return False
+    if selector.get("label_contains") is not None and not any(
+            selector["label_contains"] in value for value in (text, desc, hint)):
+        return False
+    return True
 
 
 def match(tree, selector=None, xpath=None):
@@ -121,9 +149,7 @@ def match(tree, selector=None, xpath=None):
         if not isinstance(nodes, list) or any(not isinstance(n, etree._Element) for n in nodes):
             raise UIError("XPath must return elements")
         return [n for n in nodes if visible(n)]
-    nodes = [n for n in tree.iter() if visible(n)
-             and all(n.get(attr) == selector[key] for key, attr in FIELDS.items() if key in selector)
-             and selector.get("text_contains", "") in n.get("text", "")]
+    nodes = [n for n in tree.iter() if visible(n) and _matches_selector(n, selector)]
     index = selector.get("index")
     return nodes if index is None else nodes[index:index+1]
 

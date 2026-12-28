@@ -67,13 +67,13 @@ def settings():
     # Let Compose handle .env interpolation and shell precedence without sourcing it.
     keys = ("DROIDBOX_AGENT_BIND", "DROIDBOX_AGENT_ORIGIN", "DROIDBOX_PUBLIC_URL", "WEB_ORIGIN",
             "DROIDBOX_TLS_CERT", "DROIDBOX_TLS_KEY", "DROIDBOX_PORT", "MCP_PORT", "WEB_PORT",
-            "DROIDBOX_NO_ADB", "ADB_ADDRESSES")
+            "DROIDBOX_NO_ADB", "ADB_ADDRESSES", "DROIDBOX_HARNESS", "DROIDBOX_MAX_IMAGE_BYTES")
     variables = {key: "$" + "{" + key + ":-}" for key in keys}
     source = json.dumps({"services": {"probe": {"image": "scratch", "environment": variables}}})
     return config(COMPOSE + ["-f", "-"], os.environ, source)["probe"]["environment"]
 
 
-def options(values, ip, override):
+def options(values, ip, override, harness=None):
     proxy = values.get("DROIDBOX_PUBLIC_URL")
     bind = ip or values.get("DROIDBOX_AGENT_BIND") or ("127.0.0.1" if proxy else choose_ip())
     if not lan_ip(bind) and not (proxy and bind == "127.0.0.1"):
@@ -85,6 +85,10 @@ def options(values, ip, override):
         origin({**values, **result})
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+    if harness:
+        result["DROIDBOX_HARNESS"] = harness
+    elif values.get("DROIDBOX_HARNESS"):
+        result["DROIDBOX_HARNESS"] = values["DROIDBOX_HARNESS"]
     if not override and not values.get("ADB_ADDRESSES") and not values.get("DROIDBOX_NO_ADB"):
         result["DROIDBOX_NO_ADB"] = "1"
     return result
@@ -108,6 +112,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=("up", "restart", "stop", "login"))
     parser.add_argument("--ip")
+    parser.add_argument("--harness", choices=("standard", "agy", "compact", "hd"))
     parser.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     os.chdir(ROOT)
@@ -125,7 +130,7 @@ def main():
             subprocess.run(cmd + ["exec", "-T", "web", "cat", "/tmp/droidbox-web-password"], check=True)
         return
     override = next((f for f in ("compose.override.yaml", "compose.override.yml") if Path(f).is_file()), None)
-    env = {**os.environ, **options(settings(), args.ip, override)}
+    env = {**os.environ, **options(settings(), args.ip, override, args.harness)}
     cmd += ["-f", "compose.build.yaml"]
     if override:
         cmd += ["-f", override]

@@ -13,8 +13,35 @@ import javax.crypto.spec.GCMParameterSpec
 
 internal class Vault(context: Context) {
     private val prefs = context.getSharedPreferences("pairing", Context.MODE_PRIVATE)
+    private val policyPrefs = context.getSharedPreferences("policy", Context.MODE_PRIVATE)
     private val alias = "droidbox.agent.v1"
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+
+    fun loadPolicy(): SecurityPolicy = SecurityPolicy.fromWire(policyPrefs.getString("mode", null))
+
+    fun savePolicy(value: SecurityPolicy) {
+        check(policyPrefs.edit().putString("mode", value.wire).commit())
+    }
+
+    fun loadSettings(): SessionSettings = SessionSettings(
+        autoReconnect = policyPrefs.getBoolean("auto_reconnect", true),
+        autoStart = policyPrefs.getBoolean("auto_start", true),
+        keepOnLock = policyPrefs.getBoolean("keep_on_lock", true)
+    )
+
+    fun saveSettings(value: SessionSettings) {
+        check(policyPrefs.edit()
+            .putBoolean("auto_reconnect", value.autoReconnect)
+            .putBoolean("auto_start", value.autoStart)
+            .putBoolean("keep_on_lock", value.keepOnLock)
+            .commit())
+    }
+
+    fun loadDesiredActive(): Boolean = policyPrefs.getBoolean("desired_active", false)
+
+    fun saveDesiredActive(active: Boolean) {
+        policyPrefs.edit().putBoolean("desired_active", active).commit()
+    }
 
     fun save(value: Credential) {
         val generator = KeyGenerator.getInstance("AES", "AndroidKeyStore")
@@ -46,6 +73,7 @@ internal class Vault(context: Context) {
 
     fun clear() {
         prefs.edit().clear().commit()
+        policyPrefs.edit().putBoolean("desired_active", false).commit()
         store().deleteEntry(alias)
     }
 }

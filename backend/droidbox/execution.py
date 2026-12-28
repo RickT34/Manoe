@@ -19,9 +19,24 @@ LEASE_SECONDS = 30
 TIMEOUTS = {"screenshot": 10, "ui_tree": 10, "probe": 10, "xpath_find": 15, "xpath_click": 15,
             "find": 15, "wait_for": 35, "app": 45}
 AGENT_SCREENSHOT_SECONDS = 25
+OBSERVATION_RETRY_DELAY = 0.4
+RETRYABLE_OBSERVATION_ERRORS = {
+    "not_ready", "display_changed", "screen_changed_during_capture",
+    "screen changed during capture", "foreground_changed_during_inspection",
+    "foreground changed during inspection", "no_focused_app_window",
+    "window_mismatch", "window_overlap", "protected_screen",
+    "secure_surface", "agent_request_rejected",
+}
+
+
+def _retryable_observation_error(exc):
+    return str(exc).split(" (", 1)[0] in RETRYABLE_OBSERVATION_ERRORS
 
 
 def budget(method, args, remote):
+    if method == "batch":
+        extra = sum((s.get("ms") or s.get("duration_ms") or 0) for s in args.get("steps", [])) / 1000
+        return min(45, 20 + extra)
     if remote and method == "screenshot":
         return AGENT_SCREENSHOT_SECONDS + (args.get("wait_ms") or 0) / 1000
     return TIMEOUTS.get(method, 30)
@@ -326,17 +341,42 @@ class Lane:
                 result = await self.exchange(method, args)
             if observation is not None:
                 result = dict(result, action_completed=True)
+                obs = dict(observation)
+                if method == "batch" and result.get("ok") is False:
+                    # Batch already aborted midway; grab one quick diagnostic frame instead of stability polling.
+                    obs["wait_stable"] = False
+                    obs["wait_ms"] = min(obs.get("wait_ms") or 0, 300)
                 try:
                     restore_attempted = True
                     await self.restore()
                     self.check()
                     if revision != self.epoch or self.worker is None:
                         raise Error("device changed")
-                    timeout = budget("screenshot", observation, self.remote)
+                    timeout = budget("screenshot", obs, self.remote)
                     if not self.remote:
-                        timeout += observation["wait_ms"] / 1000
+                        timeout += obs["wait_ms"] / 1000
+                    obs_deadline = time.monotonic() + timeout
                     async with asyncio.timeout(timeout):
-                        frame = await self.exchange("screenshot", dict(observation, _revision=revision))
+                        frame = None
+                        for attempt in range(2):
+                            obs_args = dict(obs, _revision=revision)
+                            if attempt > 0:
+                                obs_args["wait_ms"] = 0
+                                obs_args["wait_stable"] = False
+                            try:
+                                frame = await self.exchange("screenshot", obs_args)
+                                break
+                            except Error as exc:
+                                if attempt > 0 or not _retryable_observation_error(exc):
+                                    raise
+                                remaining = obs_deadline - time.monotonic()
+                                delay = min(OBSERVATION_RETRY_DELAY, max(0.0, remaining - 0.5))
+                                if delay <= 0:
+                                    raise
+                                await asyncio.sleep(delay)
+                                self.check()
+                                if revision != self.epoch or self.worker is None:
+                                    raise Error("device changed")
                     if not frame.get("data") or not frame["meta"].get("snapshot_id") or not frame["mime"]:
                         raise Error("invalid observation")
                     if revision != self.epoch:
@@ -347,6 +387,8 @@ class Lane:
                         self.recycle()
                     result.update(observation_error="timeout" if isinstance(exc, TimeoutError) else "unavailable",
                                   retry=False)
+                    if isinstance(exc, Error):
+                        result["observation_detail"] = str(exc)
                     if self.pending_ime or self.pending_clip:
                         result["restore_pending"] = True
                 status = "ok"
