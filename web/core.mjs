@@ -1,12 +1,25 @@
+import { request as httpRequest } from "node:http";
+import { Readable } from "node:stream";
 import { supports } from "./devices.mjs";
 
 export const fileLimit = 8 << 20;
 
-export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:9000") {
-  const request = (path, method, body, timeout = 8000) => fetch(new URL(path, base), {
-    method, body, redirect: "error", signal: AbortSignal.timeout(timeout),
-    headers: { "Content-Type": method === "PUT" ? "application/octet-stream" : "application/json" },
-  });
+export function coreClient(base = process.env.CORE_API_URL ?? "http://127.0.0.1:9000",
+                           socketPath = process.env.CORE_API_SOCKET) {
+  function request(path, method, body, timeout = 8000) {
+    const options = {
+      method, signal: AbortSignal.timeout(timeout),
+      headers: { "Content-Type": method === "PUT" ? "application/octet-stream" : "application/json" },
+    };
+    if (!socketPath) return fetch(new URL(path, base), { ...options, body, redirect: "error" });
+    return new Promise((resolve, reject) => {
+      const req = httpRequest({ ...options, socketPath, path }, reply => {
+        resolve(new Response(Readable.toWeb(reply), { status: reply.statusCode }));
+      });
+      req.on("error", reject);
+      req.end(body);
+    });
+  }
 
   async function json(path, method, data) {
     const result = await request(path, method, JSON.stringify(data));

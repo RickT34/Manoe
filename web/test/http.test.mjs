@@ -1,6 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createServer } from "node:http";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { WebSocket } from "ws";
 import { dashboard } from "../server.mjs";
 import { coreClient, route } from "../core.mjs";
@@ -21,13 +25,44 @@ test("only dashboard operations and valid file names match", () => {
   }
 });
 
-async function serve(t, core) {
-  const { server } = dashboard(core, async () => { throw new Error("missing-server"); });
+async function serve(t, core, password) {
+  const { server } = dashboard(core, async () => { throw new Error("missing-server"); }, password);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
   return "http://127.0.0.1:" + server.address().port;
 }
+
+test("Agent Web authenticates before HTTP or WS and only proxies over the socket", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "droidbox-web-"));
+  const socket = join(dir, "test.sock");
+  const rows = [{ id: "agent_" + id, driver: "agent", online: true }];
+  let hits = 0;
+  const local = createServer((req, res) => {
+    hits++;
+    assert.equal(req.url, "/devices");
+    assert.equal(req.headers.authorization, undefined);
+    res.end(JSON.stringify(rows));
+  });
+  local.listen(socket);
+  await once(local, "listening");
+  t.after(async () => {
+    local.close();
+    await rm(dir, { recursive: true });
+  });
+  const origin = await serve(t, coreClient("http://invalid.invalid", socket), "test-only");
+  const headers = { origin, "X-DroidBox": "1" };
+  for (const authorization of ["", "Basic invalid"]) {
+    const reply = await fetch(origin + "/api/devices", { headers: { ...headers, authorization } });
+    assert.equal(reply.status, 401);
+  }
+  const ws = new WebSocket(origin.replace("http:", "ws:") + "/stream/" + id + "/view", { origin });
+  await once(ws, "error");
+  assert.equal(hits, 0);
+  headers.authorization = "Basic " + Buffer.from("operator:test-only").toString("base64");
+  assert.deepEqual(await (await fetch(origin + "/api/devices", { headers })).json(), rows);
+  assert.equal(hits, 1);
+});
 
 test("API rejects absent proof, foreign origins and unknown routes before Core", async t => {
   const origin = await serve(t, {});

@@ -48,10 +48,14 @@ async def main():
     runtime, app, tls = production()
     private = "127.0.0.1" if tls else "0.0.0.0"
     host = os.getenv("DROIDBOX_AGENT_LISTEN", private) if tls else private
-    servers = [Server(uvicorn.Config(service, host=bind, port=port, access_log=False,
+    socket_path = os.getenv("CORE_API_SOCKET")
+    if socket_path and not tls:
+        raise ValueError("CORE_API_SOCKET requires Agent mode")
+    management = {"uds": socket_path} if socket_path else {"host": private, "port": 9000}
+    servers = [Server(uvicorn.Config(service, access_log=False,
                                      proxy_headers=False, timeout_graceful_shutdown=5, **options))
-               for service, bind, port, options in ((http.build(runtime), private, 9000, {}),
-                                                    (app, host, 8000, tls))]
+               for service, options in ((http.build(runtime), management),
+                                        (app, dict(host=host, port=8000, **tls)))]
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)

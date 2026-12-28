@@ -15,7 +15,7 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
 ### Core（`backend/`）
 
 - **单共享 ADB 服务**：`start.sh` 启动 `adb -a -P 5037 nodaemon server`，供 Core 发现、Worker 执行与 Web 投屏共同复用，避免多 ADB 服务互相抢占设备。
-- **双监听端口**：`8000` 提供 MCP Streamable HTTP（映射到宿主机 `127.0.0.1`），`9000` 提供内部管理 HTTP API（仅 Compose 内网可达）。
+- **默认 ADB 模式**：`8000` 提供 MCP Streamable HTTP（映射到宿主机 `127.0.0.1`），`9000` 提供内部管理 HTTP API（仅 Compose 内网可达）。
 - **设备标识与持久化（`registry.py`、`adb.py`）**：
   - `Core.monitor()` 每 2 秒轮询 `adb devices -l` 并读取 `getprop`。
   - 真实物理设备若具备有效硬件序列号（`ro.boot.serialno` / `ro.serialno`），USB 与 TCP 通道会合并到同一个稳定 `device_id`，并在重新验证通过前保持离线保护，防止错误绑定。
@@ -35,7 +35,7 @@ Browser ────HTTP/WS :8080──► web ─┼─► HTTP :9000 (管理 A
   - **受控切换、编辑器动作与恢复**：仅当目标精确命中 `DROIDBOX_IME_TARGETS` 时，Lane 在入队后按当前 `transport_id` 校验焦点编辑器、`install -R`（拒绝覆盖）并核对设备端 APK SHA-256 与 `versionCode:2`，临时切换为 DroidBox IME 并执行单次 `content call`（支持在写入验证通过后附带显式 `editor_action`），最后在 `finally`（及 `Core.close()`）通过原 `transport_id` 切回并停用；若恢复未完成则置 `restore_pending` 阻断后续请求。若传输已更换，需在设备上手动恢复原输入法后由管理员调用内部管理口 `POST /devices/{id}/recover-ime`（传当前 `transport_id`）只读核验解阻。测试签名仅限测试环境。
 
 - **可选 HTTPS Android Agent 传输（`agent/`、`backend/droidbox/agent*.py`）**：
-  - 设置 `DROIDBOX_AGENT_ORIGIN` 后，Core 的 8000 端口切换为 TLS（默认自签 EC P-256 证书位于 `./data/core/agent.crt`/`agent.key`，或通过 `DROIDBOX_TLS_CERT`/`DROIDBOX_TLS_KEY` 指定，并发上限 `96`），同时提供 `/agent/v1/{pair,session,poll,result,stop,revoke}` 与需 `Authorization: Bearer <mcp-token>` + 回环/网关来源校验的 `/mcp`；管理口 `9000` 收缩至 `127.0.0.1`。设置 `DROIDBOX_NO_ADB=1` 时 `start.sh` 跳过 `adb server` 启动且 Core 不执行 ADB 发现。
+  - 设置 `DROIDBOX_AGENT_ORIGIN` 后，Core 的 8000 端口切换为 TLS（默认自签 EC P-256 证书位于 `./data/core/agent.crt`/`agent.key`，或通过 `DROIDBOX_TLS_CERT`/`DROIDBOX_TLS_KEY` 指定，并发上限 `96`），同时提供 `/agent/v1/{pair,session,poll,result,stop,revoke}` 与需 `Authorization: Bearer <mcp-token>`、回环 Host 及回环/网关来源校验的 `/mcp`。原生管理口仅监听 `127.0.0.1:9000`。Agent Compose 使用 `web-api` 卷上的 `/run/droidbox/core.sock`，不监听 TCP 9000。可选 Web 要求独立密码。设置 `DROIDBOX_NO_ADB=1` 时 `start.sh` 跳过 `adb server` 启动且 Core 不执行 ADB 发现。
   - 配对链接（有效期 `120s`、单次消费）、设备令牌与 MCP 令牌均仅通过本地 CLI（`python -m droidbox.agent_cli`）显式签发/撤销，数据库仅存 SHA-256 摘要。
   - 每个在线 Agent 会话（单设备单会话，全局最多 `32` 个并发会话）对应一个 `AgentSession`/`AgentDriver`，复用既有 UI 树/快照引擎；对 `tap`/`swipe`/`input` 强绑定 `expected={package,width,height,rotation}` 并在 Android 端与 Core 端双重拦截受保护页面，无自动回退至 ADB。详细接入与能力对比见 [Android Agent 模式](agent-mode.md)。
 

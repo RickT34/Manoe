@@ -56,7 +56,19 @@ docker compose -f compose.yaml -f compose.agent.yaml -f compose.override.yaml up
 ```
 
 - 并存模式下，ADB 设备 ID 为 32 位十六进制，Agent 设备 ID 为 `agent_<32位十六进制>`；**除 `device_list` 外，所有 MCP 调用必须显式传入 `device_id`**，且 Agent 不会自动回退到 ADB。
-- **管理口与 Web 说明**：启用 Agent/TLS 后，Core 将内部管理端口 `9000` 收缩为仅监听 `127.0.0.1`（不向局域网或桥接网络开放）。如需在 Agent 模式下使用 Web 控制台，请让 Web 与 Core 处于同一网络命名空间（或在原生模式本机回环运行）。
+
+### 可选 Web 控制台
+
+在上述启动命令的 `up` 前加入 `--profile web`。后续命令沿用相同的项目名和 `-f` 文件列表。以下示例使用预构建镜像。
+
+```sh
+docker compose -f compose.yaml -f compose.agent.yaml --profile web up -d
+docker compose -f compose.yaml -f compose.agent.yaml --profile web exec web cat /tmp/droidbox-web-password
+```
+
+在本机访问 `http://127.0.0.1:8080`（可调整 `WEB_PORT`），用户名为 `operator`。密码仅供 Web 使用，每次 Web 进程启动时重新生成，请勿记录或分享。远程访问须通过可信 HTTPS 代理，保留 Authorization、Host 和 WebSocket 升级头，并设置 `WEB_ORIGIN`。关闭已启动的 Web 请执行同一组参数的 `stop web`。
+
+Agent Compose 仅通过私有卷中的 Unix 套接字连接管理 API，Web 以只读方式挂载该卷。Core 不监听 TCP 9000。未启用 Web 时不发布 8080。原生 Agent 模式管理 API 仍在 `127.0.0.1:9000`。默认 ADB Compose 继续使用内部 `core:9000` 和 `core:5037`，不启用上述 Web 密码。
 
 ### 原生运行（不经 Docker）
 
@@ -79,7 +91,7 @@ uv run --directory backend --locked python app.py
 
 ```bash
 # Docker 模式（原生模式在 backend/ 下用相同 DROIDBOX_DATA 与 DROIDBOX_AGENT_ORIGIN 运行）
-docker compose exec core python -m droidbox.agent_cli pair
+docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli pair
 ```
 
 1. 命令输出一条 **2 分钟内有效、单次使用**的 `droidbox://pair?url=...&pin=...&code=...` 链接。**切勿转发、截图或写入日志**。
@@ -91,7 +103,7 @@ docker compose exec core python -m droidbox.agent_cli pair
 启用 Agent 模式后，MCP 端点升级为 **HTTPS + Bearer 认证**，且与设备令牌完全隔离（不可互换）：
 
 ```bash
-docker compose exec core python -m droidbox.agent_cli mcp-token
+docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli mcp-token
 ```
 
 本机 MCP 客户端连接 `https://127.0.0.1:${MCP_PORT:-8000}/mcp` 时需同时满足：
@@ -108,7 +120,7 @@ docker compose exec core python -m droidbox.agent_cli mcp-token
    - 手机端：停止会话后点击**解除配对**（删除本机凭据并通知 Core）。
    - 主机端（手机离线或远程撤销失败时）：
      ```bash
-     docker compose exec core python -m droidbox.agent_cli revoke <agent_device_id>
+     docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli revoke "$AGENT_DEVICE_ID"
      ```
 
 ## 5. 功能对比：Agent 模式 vs 可选 ADB 模式

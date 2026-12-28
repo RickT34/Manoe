@@ -19,7 +19,7 @@ function AgentGuide({ id, close }) {
     <p>{id
       ? "可先在手机 Agent 点击「解除配对」；若手机离线，在 Core 主机执行以下命令撤销（撤销后需重新配对）："
       : "先使用 compose.agent.yaml 启用 Agent 模式，再在 Core 主机生成一次性配对链接："}</p>
-    <code className="command">docker compose exec core python -m droidbox.agent_cli {id ? "revoke " + id : "pair"}</code>
+    <code className="command">docker compose -f compose.yaml -f compose.agent.yaml exec core python -m droidbox.agent_cli {id ? "revoke " + id : "pair"}</code>
     {!id && <p>两分钟内在手机的 DroidBox Agent 中粘贴链接，核对地址与证书指纹后确认配对；配对后需在手机手动开启无障碍服务与会话通知并点击「开始远程会话」。请勿分享链接或截图。</p>}
     <footer><button onClick={close}>关闭</button></footer>
   </>;

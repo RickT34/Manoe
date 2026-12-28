@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import { pathToFileURL } from "node:url";
 import { WebSocketServer } from "ws";
 import { coreClient, proxy } from "./core.mjs";
@@ -27,13 +28,22 @@ const assets = new Map([
   ["/app.css", ["app.css", "text/css"]],
 ]);
 
-export function dashboard(core, open) {
+export function dashboard(core, open, password) {
+  const expected = password && Buffer.from("Basic " + Buffer.from("operator:" + password).toString("base64"));
+  function authorized(req) {
+    if (!expected) return true;
+    const value = Buffer.from(req.headers.authorization ?? "");
+    return value.length === expected.length && timingSafeEqual(value, expected);
+  }
   const server = createServer(async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     res.setHeader("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
     try {
+      if (!authorized(req)) {
+        return res.writeHead(401, { "WWW-Authenticate": 'Basic realm="DroidBox Web"' }).end();
+      }
       const asset = assets.get(req.url);
       if (asset && req.method === "GET") {
         const data = await readFile(new URL("./dist/" + asset[0], import.meta.url));
@@ -48,7 +58,7 @@ export function dashboard(core, open) {
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 512 });
   server.on("upgrade", (req, socket, head) => {
     const match = /^\/stream\/([a-f0-9]{32})\/(view|control)$/.exec(req.url);
-    if (!match || !trusted(req, true)) return socket.destroy();
+    if (!match || !authorized(req) || !trusted(req, true)) return socket.destroy();
     sockets.handleUpgrade(req, socket, head, ws => {
       streamSession(ws, match[1], match[2] === "control", core, open);
     });
@@ -63,10 +73,15 @@ export async function start() {
   } catch {
     console.warn("scrcpy-server 3.3.3 missing or invalid. Run npm run build before streaming.");
   }
+  let password;
+  if (process.env.CORE_API_SOCKET) {
+    password = randomBytes(24).toString("base64url");
+    await writeFile("/tmp/droidbox-web-password", password + "\n", { mode: 0o600 });
+  }
   const { server, sockets } = dashboard(coreClient(), (binding, control, signal) => {
     if (!jar) throw new Error("missing-server");
     return openScreen(binding, control, signal, jar);
-  });
+  }, password);
   server.listen(8080, process.env.HOST ?? "127.0.0.1");
   function shutdown() {
     server.close();
