@@ -1,8 +1,10 @@
-# DroidBox Agent 0.1.0
+# DroidBox Agent 0.2.0
 
 A separate, opt-in Android client for the HTTPS listener described in [Agent v1](../backend/AGENT_PROTOCOL.md). It uses a user-enabled accessibility service. The IME remains a separate offline APK. No Android shell, automatic service activation, boot receiver, Web port or inbound listener is required.
 
 ## Build
+
+Camera2 supplies luminance frames to ZXing Core 3.5.4 on the device. The build verifies the Maven Central jar against `agent/zxing.lock` and includes its [Apache 2.0 license](assets/zxing-license.txt) in the APK. Scanning requires no Google service or network access. The JVM suite decodes synthetic pairing QR codes at four rotations, with inverted luminance and camera row padding.
 
 From the repository root on Linux with a JDK 21, Bash, curl, unzip, sha256sum and Python 3, run `bash agent/build.sh`. The script uses the version and SHA-256 pins in `ime/toolchain.lock`. ARM64 needs native aapt2 at `/usr/lib/android-sdk/build-tools/debian/aapt2` or an explicit `AAPT2`. On x86-64 it uses the locked Google tool. The JVM tests exercise link validation, pin comparison, deadlines and replay, stale display and foreground checks, protected labels and text selection.
 
@@ -23,10 +25,12 @@ All four keys are mandatory with exact types. No default or substitution from th
 ## QA on a dedicated test system
 
 1. Use an isolated test network. Follow the [Core instructions](../backend/AGENT_PROTOCOL.md) to set an HTTPS origin matching the certificate SAN. For a new native test Core use a private data directory, `DROIDBOX_NO_ADB=1`, and set `DROIDBOX_AGENT_LISTEN` to the lab interface. Use the same data directory and origin for the CLI.
-2. Install the signed APK manually on an authorized Android 14+ test device. From `backend/`, run `python -m droidbox.agent_cli pair`. Keep the two-minute one-use link private. Paste it into **配对链接**, enter a recognizable name, tap **核对服务器和证书**, and compare the origin and full DER SHA-256 via a trusted channel. Confirm only if both match. Do not store links, tokens, app content or screenshots in test logs.
+2. Install the signed APK manually on an authorized Android 14+ test device. Open **添加设备** on the trusted Web dashboard or run `python -m droidbox.agent_cli pair` from `backend/`. Keep the one-use QR and link private. Tap **扫码配对** to request camera access, or **粘贴配对链接** for manual pairing. A `droidbox://pair?url=…&pin=…&code=…` VIEW link opens the same review. Use only trusted handlers for custom schemes. Check the origin and full fingerprint independently before confirming. Avoid putting live codes in command lines, captures or logs.
 3. Check that pairing alone leaves the device offline. Enable the accessibility service and session notification manually from the app. Honor OS restrictions. Tap **开始远程会话** and confirm. Verify the persistent notification names the server and offers **立即停止**. The previous screen returns. Open an ordinary disposable test app locally.
 4. From an authenticated local MCP client on the same listener, check `device_list` and pass that explicit Agent ID to every call. Check native dimensions, foreground, tree bounds, PNG and app list. On a disposable field, test clear and insertion into a selection. Check one harmless tap, swipe, Back, launch and observe the resulting UI independently.
 5. In a lab Core integration harness omit each expected field and vary package, width, height or rotation after the original observation. No action should reach Android. Exercise secure windows, password fields, permission dialogs and the lock screen with synthetic data. Check error-only replies. Rotate between observation and dispatch. Send a duplicate ID and an expired request. Confirm no replay.
 6. Try a wrong pin, hostname mismatch, HTTP link and a redirect in the lab. Verify no credential reaches a different host. Test notification Stop during polling, notification loss, accessibility disable, lock, network loss and process restart. None may resume without another local Start. Unpair with **解除配对**. On a failed remote revoke, separately invalidate the displayed device ID via `python -m droidbox.agent_cli revoke DEVICE_ID`.
+
+7. Check camera denial, missing hardware, backgrounding, rotation, dark and light QR images and a non-pairing QR. Check VIEW delivery both cold and warm. Cancel the confirmation and verify no request is made. While paired, a new link must leave the current pairing and session unchanged.
 
 These Android and Core integration checks require a separate authorized live QA run.

@@ -51,9 +51,11 @@ internal class Invite(val target: Target, val code: String) {
     companion object {
         fun parse(raw: String): Invite {
             require(raw.length in 1..2048 && raw.startsWith("droidbox://pair?"))
+            require(raw.all { it in '!'..'~' } && '#' !in raw && raw.count { it == '?' } == 1)
             val parts = raw.substringAfter('?').split('&')
             require(parts.size == 3)
             val fields = parts.associate { it.substringBefore('=') to it.substringAfter('=', "") }
+            require(fields.keys == setOf("url", "pin", "code"))
             val code = fields.getValue("code")
             require(secretPattern.matches(code))
             val url = URLDecoder.decode(fields.getValue("url"), "UTF-8")

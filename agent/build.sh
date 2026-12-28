@@ -16,8 +16,12 @@ while read -r hash url; do
         mv "$part" "$file"
     fi
     echo "$hash  $file" | sha256sum --check --status || { echo "Checksum failed: $file" >&2; exit 1; }
-    if [[ $file == *.jar ]]; then cp="$cp${cp:+:}$file"; fi
-done < ../ime/toolchain.lock
+    if [[ $file == */core-*.jar ]]; then
+        zxing="$file"
+    elif [[ $file == *.jar ]]; then
+        cp="$cp${cp:+:}$file"
+    fi
+done < <(cat ../ime/toolchain.lock zxing.lock)
 
 tools="$cache/build-tools_r36_linux.zip"
 unzip -qj "$cache/platform-34-ext7_r03.zip" '*/android.jar' -d "$out"
@@ -31,15 +35,15 @@ aapt="${AAPT2:-/usr/lib/android-sdk/build-tools/debian/aapt2}"
 stdlib="$cache/kotlin-stdlib-2.1.21.jar"
 compile() {
     java -Xmx768m -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-        -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar" "$@"
+        -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar:$zxing" "$@"
 }
-compile src/Policy.kt test/*.kt -d "$out/tests.jar"
-java -cp "$out/tests.jar:$stdlib" io.droidbox.agent.TestsKt
+compile src/Policy.kt src/Qr.kt test/*.kt -d "$out/tests.jar"
+java -cp "$out/tests.jar:$stdlib:$zxing" io.droidbox.agent.TestsKt
 compile src/*.kt -d "$out/app.jar"
-java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 26 \
-    --lib "$out/android.jar" --output "$out" "$out/app.jar" "$stdlib"
+java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 30 \
+    --lib "$out/android.jar" --output "$out" "$out/app.jar" "$stdlib" "$zxing"
 "$aapt" compile --dir res -o "$out/res.zip"
-"$aapt" link --manifest AndroidManifest.xml -I "$out/android.jar" -o "$out/base.apk" "$out/res.zip"
+"$aapt" link --manifest AndroidManifest.xml -A assets -I "$out/android.jar" -o "$out/base.apk" "$out/res.zip"
 
 # Stored entries need four-byte alignment on Android 11+. Avoid a native zipalign dependency.
 python3 - "$out" <<'PY'

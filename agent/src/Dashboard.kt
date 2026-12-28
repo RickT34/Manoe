@@ -3,6 +3,7 @@ package io.droidbox.agent
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
@@ -24,7 +25,11 @@ class Dashboard : Activity() {
     private val white = 0xffffffff.toInt()
     private lateinit var column: LinearLayout
     private lateinit var link: EditText
-    private lateinit var device: EditText
+    private var scanner: Scanner? = null
+    private var scanning = false
+    private var awaitingCamera = false
+    private var reviewing: AlertDialog? = null
+    private var feedback = ""
     private val update = { render() }
     private val sharing get() = if (Build.VERSION.SDK_INT >= 34)
         "屏幕、界面文本、设备信息和可启动应用列表将发送给服务器。对方可以点击、滑动、输入文字、按系统键并打开应用。"
@@ -54,18 +59,56 @@ class Dashboard : Activity() {
         link = field("粘贴 droidbox://pair 链接", 2048).apply {
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        device = field("设备名称", 80).apply { setText(Build.MODEL.take(80)) }
+        scanning = lastNonConfigurationInstance == true
+        receive(intent, state == null)
     }
+
+    override fun onNewIntent(incoming: Intent) {
+        super.onNewIntent(incoming)
+        receive(incoming, true)
+    }
+
+    private fun receive(incoming: Intent, fresh: Boolean) {
+        // Never forward, persist or return a link, including a launch from history.
+        setIntent(Intent(this, Dashboard::class.java))
+        if (incoming.action != Intent.ACTION_VIEW || !fresh ||
+            incoming.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val raw = incoming.dataString
+        incoming.data = null
+        if (!available()) return
+        scanning = false
+        scanner?.close()
+        scanner = null
+        review(raw.orEmpty())
+    }
+
+    private fun available() = agent.credential == null && !agent.running && !agent.stopping &&
+        !agent.busy && reviewing == null && !awaitingCamera && !isFinishing && !isDestroyed
+
+    override fun onRetainNonConfigurationInstance(): Any = scanning
 
     override fun onResume() {
         super.onResume()
         agent.changed = update
         render()
+        if (scanning) openCamera()
     }
 
     override fun onPause() {
         agent.changed = null
+        scanner?.close()
+        scanner = null
         super.onPause()
+    }
+
+    override fun onStop() {
+        if (!isChangingConfigurations) scanning = false
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        reviewing?.dismiss()
+        super.onDestroy()
     }
 
     private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
@@ -121,29 +164,104 @@ class Dashboard : Activity() {
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
     }
 
-    private fun review() {
-        val parsed = runCatching { Invite.parse(link.text.toString().trim()) }
-        val invite = parsed.getOrNull()
+    private fun paste() {
+        if (!available()) return
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val text = runCatching {
+            val clip = getSystemService(ClipboardManager::class.java).primaryClip
+            if (clip?.itemCount == 1) clip.getItemAt(0).text?.toString()?.trim() else null
+        }.getOrNull()
+        if (!text.isNullOrEmpty() && text.startsWith("droidbox://pair?")) review(text)
+        else manual("请在下方输入或粘贴配对链接。")
+    }
+
+    private fun manual(message: String) {
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        feedback = message
+        entering = true
+        render()
+    }
+
+    private fun review(raw: String) {
+        if (!available()) return
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         link.text.clear()
-        if (invite == null) {
-            link.error = when (parsed.exceptionOrNull()) {
-                is IllegalArgumentException -> "配对链接格式无效，请检查地址、证书指纹和配对码"
-                is NoSuchElementException -> "链接缺少必填项，请重新复制"
-                else -> "当前系统无法解析配对链接"
-            }
-            return
+        val invite = runCatching { Invite.parse(raw) }.getOrNull() ?: run {
+            return manual("无效的配对码。请重新扫码或粘贴完整链接。")
         }
-        val name = device.text.toString().trim()
-        if (name.isBlank() || name.any { it.isISOControl() }) {
-            device.error = "请输入有效名称"
-            return
-        }
+        feedback = ""
         val target = invite.target
-        confirm("确认服务器身份", "设备名称\n$name\n\n服务器\n${target.origin}\n\n证书 SHA-256\n" +
-            target.pin.chunked(16).joinToString("\n") +
-            "\n\n请通过可信渠道核对地址与完整指纹。配对后仍需手动开始会话。", "确认配对") {
-            agent.pair(invite, name)
+        val name = field("设备名称", 80).apply {
+            setText(Build.MODEL.trim().take(80).ifBlank { "Android" })
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
         }
+        val dialog = AlertDialog.Builder(this).setTitle("确认服务器身份")
+            .setMessage("服务器\n${target.origin}\n\n证书 SHA-256\n" +
+                target.pin.chunked(16).joinToString("\n") +
+                "\n\n请核对完整指纹。配对后仍需手动开始共享。\n\n设备名称")
+            .setView(FrameLayout(this).apply {
+                setPadding(dp(22), 0, dp(22), dp(8))
+                addView(name, FrameLayout.LayoutParams(-1, -2))
+            })
+            .setNegativeButton("取消", null).setPositiveButton("确认配对", null).create()
+        reviewing = dialog
+        dialog.setOnDismissListener { if (reviewing === dialog) reviewing = null }
+        dialog.window?.apply {
+            addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        }
+        dialog.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).apply {
+            filterTouchesWhenObscured = true
+            setOnClickListener {
+                val label = name.text.toString().trim()
+                if (label.isBlank() || label.any { it.isISOControl() }) {
+                    name.error = "请输入有效名称"
+                    return@setOnClickListener
+                }
+                if (reviewing !== dialog || isFinishing || isDestroyed) return@setOnClickListener
+                isEnabled = false
+                dialog.dismiss()
+                agent.pair(invite, label)
+            }
+        }
+    }
+
+    private fun scan() {
+        if (!available()) return
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY))
+            return manual("未检测到相机，请粘贴配对链接。")
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            awaitingCamera = true
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), 2)
+        } else openCamera()
+    }
+
+    override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
+        super.onRequestPermissionsResult(code, permissions, results)
+        if (code != 2) return
+        awaitingCamera = false
+        if (!available()) return
+        if (results.firstOrNull() != PackageManager.PERMISSION_GRANTED)
+            return manual("未获得相机权限，仍可粘贴链接配对。")
+        scanning = true
+        if (agent.changed === update) openCamera()
+    }
+
+    private fun openCamera() {
+        if (scanner != null || !available()) return
+        scanning = true
+        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        scanner = Scanner(this) { value, error ->
+            scanner = null
+            scanning = false
+            when {
+                value != null -> review(value)
+                error == "" -> paste()
+                error != null -> manual(error)
+            }
+        }
+        scanner?.show()
     }
 
     private fun settings(intent: Intent) {
@@ -176,20 +294,15 @@ class Dashboard : Activity() {
         if (active) button("立即停止", danger) { agent.stop() }
         if (agent.message.isNotBlank()) line(agent.message, 15, ink, 12)
         if (agent.stopping) return
-        if (cred == null && !entering) {
-            line("尚未配对。只有您确认服务器身份、授予权限并手动开始会话后，才会共享设备。", top=16)
-            button("输入配对链接", green) {
-                window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                entering = true
-                render()
+        if (cred == null) {
+            line("配对后不会自动共享。请只连接您信任的服务器。", top=16)
+            button("扫码配对", green) { scan() }
+            button("粘贴配对链接") { paste() }
+            if (entering) {
+                if (feedback.isNotBlank()) line(feedback, 14, ink, 16)
+                add(link, 8)
+                button("核对服务器和证书") { review(link.text.toString().trim()) }
             }
-        } else if (cred == null) {
-            line("请从可信的 DroidBox 服务器获取一次性链接。链接有效期为两分钟。", top=12)
-            line("设备名称", 14, ink, 22, true)
-            add(device, 6)
-            line("配对链接", 14, ink, 16, true)
-            add(link, 6)
-            button("核对服务器和证书", green) { review() }
         } else {
             line(cred.name, 18, ink, 22, true)
             line(cred.target.origin, 15, green, 3)
