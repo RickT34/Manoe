@@ -9,16 +9,16 @@ import uvicorn
 
 from droidbox import http, mcp as tools
 from droidbox.core import Core
-from droidbox.public import origin as configured_origin, port
+from droidbox.public import listen_port, origin as configured_origin, port
 from droidbox.router import router
 
 # Imports (including test clients) never initiate ADB discovery.
 def production():
     os.umask(0o077)
     directory = Path(os.getenv("DROIDBOX_DATA", "/data"))
-    directory.mkdir(parents=True, exist_ok=True)
     origin = configured_origin(os.environ)
     port(os.environ)
+    directory.mkdir(parents=True, exist_ok=True)
     pinned = bool(os.getenv("DROIDBOX_AGENT_ORIGIN"))
     cert = key = None
     if os.getenv("DROIDBOX_NO_ADB", "0") not in ("0", "1"):
@@ -64,12 +64,13 @@ async def main():
     if socket_path and not tls:
         raise ValueError("CORE_API_SOCKET requires Agent mode")
     management = {"uds": socket_path} if socket_path else {"host": private, "port": 9000}
+    listen = listen_port(os.environ)
     pairing = (configured_origin(os.environ), *(Path(tls[k]) if k in tls else None
                for k in ("ssl_certfile", "ssl_keyfile"))) if socket_path else None
     servers = [Server(uvicorn.Config(service, access_log=False,
                                      proxy_headers=False, timeout_graceful_shutdown=5, **options))
                for service, options in ((http.build(runtime, pairing=pairing), management),
-                                        (app, dict(host=host, port=int(os.getenv("DROIDBOX_LISTEN_PORT", "8000")), **tls)))]
+                                        (app, dict(host=host, port=listen, **tls)))]
     stop = asyncio.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         asyncio.get_running_loop().add_signal_handler(sig, stop.set)

@@ -30,10 +30,13 @@ def test_safe_selection_and_ambiguity(launcher, monkeypatch):
 
 def test_explicit_options_and_adb_preserved(launcher):
     options = launcher["options"]
-    env = {"DROIDBOX_AGENT_BIND": "192.168.1.4", "DROIDBOX_AGENT_ORIGIN": "https://example.org",
+    env = {"DROIDBOX_AGENT_BIND": "192.168.1.4", "DROIDBOX_AGENT_ORIGIN": "https://example.org:8000",
            "DROIDBOX_MCP_GATEWAY": "172.19.0.1", "DROIDBOX_NO_ADB": "0"}
     legacy = options(env, None, False)
-    assert legacy["DROIDBOX_AGENT_ORIGIN"] == "https://example.org"
+    assert legacy["DROIDBOX_AGENT_ORIGIN"] == "https://example.org:8000"
+    assert legacy["DROIDBOX_PORT"] == "8000"
+    with pytest.raises(SystemExit, match="DROIDBOX_PORT=8000"):
+        options(dict(env, DROIDBOX_PORT="8080"), None, False)
     assert "DROIDBOX_NO_ADB" not in legacy
     assert "DROIDBOX_NO_ADB" not in options({"ADB_ADDRESSES": "test:5555"}, "10.1.1.1", False)
     assert "DROIDBOX_NO_ADB" not in options({}, "10.1.1.1", True)

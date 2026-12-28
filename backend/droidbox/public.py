@@ -16,10 +16,21 @@ PRIVATE = tuple(map(ipaddress.ip_network, ("10.0.0.0/8", "172.16.0.0/12", "192.1
 
 
 def port(values):
-    value = values.get("DROIDBOX_PORT") or values.get("MCP_PORT") or values.get("WEB_PORT") or "8080"
+    fallback = values.get("DROIDBOX_LISTEN_PORT") or "8000" if values.get("DROIDBOX_AGENT_ORIGIN") else "8080"
+    value = (values.get("DROIDBOX_PORT") or values.get("MCP_PORT") or values.get("WEB_PORT")
+             or fallback)
     if not re.fullmatch("[1-9][0-9]{0,4}", value) or int(value) > 65535 or int(value) in BLOCKED:
         raise ValueError("Invalid or browser-blocked port. Set DROIDBOX_PORT=8080 or another allowed port.")
     return value
+
+
+def listen_port(values):
+    # Compose maps the selected public port onto a fixed internal socket.
+    if values.get("DROIDBOX_COMPOSE") == "1":
+        return 8000
+    if values.get("DROIDBOX_AGENT_ORIGIN"):
+        return int(port(values))
+    return int(values.get("DROIDBOX_LISTEN_PORT", "8000"))
 
 
 def local_ip(value):
@@ -55,6 +66,16 @@ def origin(values):
         raise ValueError("Bind one private LAN IPv4 or loopback address")
     if legacy or external:
         result = https_origin(legacy or external)
+        if legacy:
+            advertised = urlsplit(result).port or 443
+            published = port(values)
+            if advertised != int(published):
+                raise ValueError(
+                    f"DROIDBOX_AGENT_ORIGIN port {advertised} differs from published port {published}. "
+                    f"Set DROIDBOX_PORT={advertised} or correct DROIDBOX_AGENT_ORIGIN. "
+                    "For external HTTPS termination use DROIDBOX_PUBLIC_URL only.")
+            if values.get("DROIDBOX_LISTEN_PORT") and values["DROIDBOX_LISTEN_PORT"] != published:
+                raise ValueError("Native DROIDBOX_LISTEN_PORT must match DROIDBOX_PORT for pinned TLS")
     elif values.get("DROIDBOX_AGENT_MODE") == "1":
         p = port(values)
         result = f"http://{bind}" + ("" if p == "80" else ":" + p)

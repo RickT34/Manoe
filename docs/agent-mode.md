@@ -145,6 +145,8 @@ server {
 
 ### 旧版内置固定证书模式（`DROIDBOX_AGENT_ORIGIN`）
 
+直连固定证书时，对外端口必须与地址中的端口一致（HTTPS 未写端口时为 443）。旧地址若为 `https://192.168.1.10:8000`，请明确设置 `DROIDBOX_PORT=8000`。启动器和原生 Core 在旧模式下保留原来的隐式 8000。直接使用 Compose 时仍默认发布 8080，端口冲突会在启动时被拒绝。反向代理使用 `DROIDBOX_PUBLIC_URL`，其外部 HTTPS 端口可以与上游端口不同。
+
 - 仅用于保留已配对的旧固定证书设备；不可与 `DROIDBOX_PUBLIC_URL` 同时设置；使用 HTTP 或反代 HTTPS 时须将 `DROIDBOX_AGENT_ORIGIN`、`DROIDBOX_TLS_CERT`、`DROIDBOX_TLS_KEY` 全部留空。
 - **迁出旧版固定模式**：Core 会在数据库 `agent_tls` 检查是否仍有旧固定设备，存在时阻止直接切到 HTTP/反代模式（`Existing pinned devices`）。请先撤销所有旧固定设备，再移除上述三项变量并重启重新配对。
 

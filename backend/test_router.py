@@ -9,7 +9,7 @@ from websockets.asyncio.server import serve
 
 from app import production
 from droidbox import http
-from droidbox.public import origin, port
+from droidbox.public import listen_port, origin, port
 from droidbox.router import router
 
 
@@ -89,7 +89,35 @@ def test_invalid_modes(bad):
         origin({"DROIDBOX_AGENT_MODE":"1", **bad})
 
 
-async def test_prefix_proxy_and_redirect():
+@pytest.mark.parametrize("values,expected", [
+    ({}, "8000"),
+    ({"WEB_PORT": "8123"}, "8123"),
+    ({"MCP_PORT": "18000", "WEB_PORT": "10080"}, "18000"),
+    ({"DROIDBOX_PORT": "9443", "MCP_PORT": "18000", "WEB_PORT": "10080"}, "9443"),
+    ({"DROIDBOX_LISTEN_PORT": "8443"}, "8443"),
+])
+def test_direct_pinned_port_resolution(values, expected):
+    url = "https://desk.example:" + expected
+    config = dict(values, DROIDBOX_AGENT_ORIGIN=url)
+    assert origin(config) == url and listen_port(config) == int(expected)
+    assert listen_port(dict(config, DROIDBOX_COMPOSE="1")) == 8000
+    with pytest.raises(ValueError, match="DROIDBOX_PORT=" + expected):
+        origin(dict(config, DROIDBOX_PORT="8080"))
+
+
+def test_https_default_and_external_proxy_ports():
+    assert origin({"DROIDBOX_AGENT_ORIGIN": "https://desk.example", "MCP_PORT": "443"}) == "https://desk.example"
+    with pytest.raises(ValueError, match="DROIDBOX_PORT=443"):
+        origin({"DROIDBOX_AGENT_ORIGIN": "https://desk.example", "DROIDBOX_PORT": "8080"})
+    with pytest.raises(ValueError, match="DROIDBOX_LISTEN_PORT"):
+        origin({"DROIDBOX_AGENT_ORIGIN": "https://desk.example:8000", "MCP_PORT": "8000",
+                "DROIDBOX_LISTEN_PORT": "8080"})
+    assert origin({"DROIDBOX_PUBLIC_URL": "https://desk.example:9443",
+                   "DROIDBOX_PORT": "18000"}) == "https://desk.example:9443"
+
+
+@pytest.mark.parametrize("public", ["https://desk.example", "https://desk.example:8000"])
+async def test_prefix_proxy_and_redirect(public):
     requests = []
 
     async def backend(reader, writer):
@@ -101,9 +129,9 @@ async def test_prefix_proxy_and_redirect():
 
     async with await asyncio.start_server(backend, "127.0.0.1", 0) as server:
         upstream = server.sockets[0].getsockname()[1]
-        app = router(None, origin="https://desk.example", web=True, port=upstream)
+        app = router(None, origin=public, web=True, port=upstream)
         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
-                                     base_url="http://desk.example") as client:
+                                     base_url=public) as client:
             r = await client.get("/ui?hello=1%202&lang=zh")
             assert r.status_code == 308 and r.headers["location"] == "/ui/?hello=1%202&lang=zh"
             for path in ["/", "/app.js", "/api/devices", "/stream/123", "/ui/unknown",

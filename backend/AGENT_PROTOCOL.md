@@ -16,6 +16,8 @@ Explicit `DROIDBOX_AGENT_ORIGIN=https://...` selects legacy pinned TLS. Keep the
 
 ## Wire contract
 
+Direct pinned HTTPS requires the advertised port to match the published port (443 if omitted in the URL). For old `:8000` origins set `DROIDBOX_PORT=8000` explicitly in Compose. The launcher and native pinned mode retain the implicit 8000, while manual Compose defaults to 8080 and rejects mismatches. Only external `DROIDBOX_PUBLIC_URL` may advertise a different HTTPS port.
+
 New links: `droidbox://pair?url=<urlencoded origin>&code=<base64url>`. For HTTP require a trusted private LAN and explicit user confirmation. For HTTPS without a pin require standard CA and hostname verification. Legacy links remain `droidbox://pair?url=<urlencoded HTTPS origin>&pin=<64 lowercase hex SHA256 of leaf DER>&code=<base64url>`. Verify the pin, validity and hostname before sending anything. Reject invalid pins without fallback.
 
 Never follow redirects or downgrade. Store tokens in private protected storage. POST JSON only under `/agent/v1/`, no query strings. Success is HTTP 200. All except pair require `Authorization: Bearer <device token>`.

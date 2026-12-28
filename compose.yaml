@@ -6,6 +6,7 @@ services:
     environment:
       DROIDBOX_PORT: "${DROIDBOX_PORT:-${MCP_PORT:-${WEB_PORT:-8080}}}"
       DROIDBOX_AGENT_LISTEN: 0.0.0.0
+      DROIDBOX_COMPOSE: "1"
       DROIDBOX_WEB_PROXY: "1"
       DROIDBOX_NO_ADB: "${DROIDBOX_NO_ADB:-0}"
       ADB_ADDRESSES: "${ADB_ADDRESSES:-}"

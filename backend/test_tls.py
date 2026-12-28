@@ -23,6 +23,14 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.delenv("DROIDBOX_TLS_KEY", raising=False)
 
 
+def test_compose_pinned_default_mismatch_fails_before_provisioning(tmp_path, monkeypatch):
+    monkeypatch.setenv("DROIDBOX_COMPOSE", "1")
+    monkeypatch.setenv("DROIDBOX_PORT", "8080")
+    with pytest.raises(ValueError, match="DROIDBOX_PORT=8000"):
+        production()
+    assert not list(tmp_path.iterdir())
+
+
 async def test_reuse_and_changed_ip_preserve_credentials(tmp_path, monkeypatch):
     core, _, tls = production()
     cert, key = tmp_path / "agent.crt", tmp_path / "agent.key"
@@ -92,6 +100,7 @@ def test_custom_dns_and_ip_types_and_key(tmp_path, monkeypatch):
 async def test_replaced_leaf_rejected_on_refresh(tmp_path, monkeypatch):
     origin = "https://test.example.org"
     monkeypatch.setenv("DROIDBOX_AGENT_ORIGIN", origin)
+    monkeypatch.setenv("DROIDBOX_PORT", "443")
     names = [x509.DNSName("test.example.org")]
     cert, key = custom(tmp_path, monkeypatch, names)
     core, _, _ = production()

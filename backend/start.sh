@@ -1,5 +1,8 @@
 #!/bin/bash
 set -eu
+if [[ -n "${DROIDBOX_AGENT_ORIGIN:-}" ]]; then
+    python -c 'import os; from droidbox.public import origin; origin(os.environ)'
+fi
 if [[ "${DROIDBOX_NO_ADB:-0}" == 1 ]]; then
     exec python app.py
 fi
