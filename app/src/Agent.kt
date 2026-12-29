@@ -66,6 +66,10 @@ class Agent : Application() {
     @Volatile private var activeHarness: MiniHarness? = null
     @Volatile internal var harnessRunning: Boolean = false
         private set
+    @Volatile internal var harnessWaitingUser: Boolean = false
+        private set
+    @Volatile internal var harnessHandoverPrompt: String = ""
+        private set
     @Volatile internal var harnessStatus: String = ""
         private set
     @Volatile internal var lastHarnessGoal: String = ""
@@ -177,6 +181,47 @@ class Agent : Application() {
     private fun onHarnessThought(step: Int, snippet: String) {
         if (snippet.isBlank()) return
         bridge?.hud?.onAiThought(step, snippet)
+    }
+
+    private fun onHarnessPaused(step: Int, prompt: String, fromAskUser: Boolean, resume: (String) -> Unit) {
+        harnessWaitingUser = true
+        harnessHandoverPrompt = prompt
+        harnessStatus = if (fromAskUser) "等待你操作：$prompt" else "已暂停：$prompt"
+        val wrappedResume: (String) -> Unit = { reply ->
+            harnessWaitingUser = false
+            harnessHandoverPrompt = ""
+            handler.post {
+                if (running) nm.notify(NOTICE, buildNotification())
+                changed?.invoke()
+            }
+            resume(reply)
+        }
+        bridge?.hud?.onAiPaused(step, prompt, fromAskUser, wrappedResume)
+        handler.post {
+            if (running) nm.notify(NOTICE, buildNotification())
+            changed?.invoke()
+        }
+    }
+
+    internal fun pauseHarness() {
+        val h = activeHarness ?: return
+        if (!harnessRunning || harnessWaitingUser) return
+        h.requestPause()
+        harnessStatus = "正在暂停任务…"
+        handler.post {
+            if (running) nm.notify(NOTICE, buildNotification())
+            changed?.invoke()
+        }
+    }
+
+    internal fun resumeHarnessHandover(userReply: String = "") {
+        if (!harnessWaitingUser) return
+        harnessWaitingUser = false
+        harnessHandoverPrompt = ""
+        bridge?.hud?.onAiResumed()
+        activeHarness?.resume(userReply)
+        if (running) nm.notify(NOTICE, buildNotification())
+        changed?.invoke()
     }
 
     private fun onVisualEvent(event: VisualEvent) {
@@ -448,10 +493,13 @@ class Agent : Application() {
             engine = mcpEngine,
             config = llmConfig,
             onProgress = ::recordHarnessStep,
-            onThought = ::onHarnessThought
+            onThought = ::onHarnessThought,
+            onPauseState = ::onHarnessPaused
         )
         activeHarness = harness
         harnessRunning = true
+        harnessWaitingUser = false
+        harnessHandoverPrompt = ""
         lastHarnessGoal = goal.trim()
         lastHarnessResult = null
         currentHarnessStep = 0
@@ -468,6 +516,8 @@ class Agent : Application() {
                     activeHarness = null
                     harnessRunning = false
                 }
+                harnessWaitingUser = false
+                harnessHandoverPrompt = ""
                 lastHarnessResult = result
                 currentHarnessStep = result.stepsUsed
                 harnessStatus = result.finalText
@@ -482,6 +532,8 @@ class Agent : Application() {
 
     internal fun stopHarness() {
         val h = activeHarness ?: return
+        harnessWaitingUser = false
+        harnessHandoverPrompt = ""
         h.cancel()
         harnessStatus = "正在停止任务…"
         changed?.invoke()

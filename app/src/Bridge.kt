@@ -3,6 +3,7 @@ package io.manoe.agent
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.*
 import android.hardware.display.DisplayManager
 import android.os.*
@@ -71,7 +72,11 @@ class Bridge : AccessibilityService() {
 
     override fun onServiceConnected() {
         hud?.detach()
-        hud = OverlayHud(this) { agent.stopFromOverlay() }.apply {
+        hud = OverlayHud(
+            service = this,
+            onStopRequested = { agent.stopFromOverlay() },
+            onPauseRequested = { agent.pauseHarness() }
+        ).apply {
             setEnabled(agent.overlayEnabled)
         }
         agent.bridge = this
@@ -84,6 +89,12 @@ class Bridge : AccessibilityService() {
         if (pkg == packageName && !agent.dashboardFocused) {
             return
         }
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+            pkg == null &&
+            hud?.isSuppressingWindowEvents() == true
+        ) {
+            return
+        }
         generation++
         if (!agent.running) {
             foreground = null
@@ -92,6 +103,11 @@ class Bridge : AccessibilityService() {
             val activity = event.className?.toString() ?: ""
             foreground = eventPkg to activity.take(512)
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        hud?.onConfigurationChanged()
     }
 
     override fun onInterrupt() = agent.onBridgeLost("无障碍服务中断，会话已暂停。")
@@ -581,6 +597,25 @@ class Bridge : AccessibilityService() {
             return json("ok" to true)
         }
         val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
+        if (op == "tap" || op == "swipe") {
+            val activeHud = hud
+            if (activeHud != null) {
+                return activeHud.withCardHiddenForGesture {
+                    executeWithSurface(op, args, target, policy, deadline, live)
+                }
+            }
+        }
+        return executeWithSurface(op, args, target, policy, deadline, live)
+    }
+
+    private fun executeWithSurface(
+        op: String,
+        args: JSONObject,
+        target: TargetScreen?,
+        policy: SecurityPolicy,
+        deadline: Long,
+        live: () -> Unit
+    ): JSONObject {
         val s = surface(op = op)
         val screen = s.screen
         if (target != null) requireSafe(screen.matches(target), "display_changed", "expected_mismatch")

@@ -47,7 +47,7 @@
     <text x="74" y="40" fill="#F4F5F7" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', sans-serif" font-size="42" font-weight="800" letter-spacing="-1.2">Manoe</text>
 
     <rect x="218" y="15" width="76" height="26" rx="13" fill="#0D2627" stroke="#0EA5A4" stroke-opacity="0.65"/>
-    <text x="256" y="32" text-anchor="middle" fill="#5EEAD4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">v0.7.0</text>
+    <text x="256" y="32" text-anchor="middle" fill="#5EEAD4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">v0.7.1</text>
 
     <text x="0" y="102" fill="#F4F5F7" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="25" font-weight="700">Agent 自主操控 Android 手机，内置开放 MCP 内核</text>
     <text x="0" y="136" fill="#9AA6B2" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5">~2.4 MB 零依赖单 APK · 免电脑 / 免 ADB / 免 Root · 屏幕动作实时可视化</text>

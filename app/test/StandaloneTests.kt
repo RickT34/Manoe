@@ -485,5 +485,124 @@ internal fun checkStandaloneMcp() {
         runCatching { sseServer.close() }
     }
 
+    // 9. ContextCompactor threshold-triggered (KV-cache friendly) tests
+    val ctxMsgs = ArrayList<JObj>()
+    ctxMsgs.add(jObj("role" to "system", "content" to "sys"))
+    ctxMsgs.add(jObj("role" to "user", "content" to "goal"))
+    for (i in 1..5) {
+        ctxMsgs.add(jObj("role" to "assistant", "content" to null, "tool_calls" to jArr(jObj("id" to "tc_$i", "type" to "function", "function" to jObj("name" to "ui_tree", "arguments" to "{}")))))
+        ctxMsgs.add(jObj("role" to "tool", "tool_call_id" to "tc_$i", "content" to "x".repeat(500)))
+        ctxMsgs.add(jObj("role" to "user", "content" to jArr(jObj("type" to "image_url", "image_url" to jObj("url" to "data:image/jpeg;base64,AAA")))))
+    }
+    // Below threshold (5 images <= 6, chars < 96_000, size < 48): MUST NOT mutate messages (preserves prefix KV cache!)
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs))
+    check(ContextCompactor.countInlineImages(ctxMsgs) == 5)
+    // Add 2 more image turns (now 7 images > 6): triggers ONE sweep down to latest 2 images & compacts old tool outputs
+    for (i in 6..7) {
+        ctxMsgs.add(jObj("role" to "assistant", "content" to null, "tool_calls" to jArr(jObj("id" to "tc_$i", "type" to "function", "function" to jObj("name" to "ui_tree", "arguments" to "{}")))))
+        ctxMsgs.add(jObj("role" to "tool", "tool_call_id" to "tc_$i", "content" to "y".repeat(500)))
+        ctxMsgs.add(jObj("role" to "user", "content" to jArr(jObj("type" to "image_url", "image_url" to jObj("url" to "data:image/jpeg;base64,BBB")))))
+    }
+    check(ContextCompactor.compactIfNeeded(ctxMsgs))
+    check(ContextCompactor.countInlineImages(ctxMsgs) == ContextCompactor.KEEP_LATEST_IMAGES)
+    val compactedFirstTool = ctxMsgs.first { it.strOrNull("role") == "tool" }.strOrNull("content").orEmpty()
+    check(compactedFirstTool.startsWith("[Compacted tool output"))
+    // Immediately after sweep, must be below threshold again so subsequent turns stay cache-hot!
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs))
+
+    // 10. MiniHarness: preflight context + HTTP 429 retry + ask_user handover w/ reply + user anytime pause w/ steering reply
+    val advReqs = ArrayList<String>()
+    val advTurn = AtomicInteger(0)
+    val advServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val advThread = Thread {
+        repeat(4) {
+            val sock = advServer.accept()
+            sock.use { s ->
+                val inp = BufferedInputStream(s.getInputStream())
+                val headerBuf = ByteArrayOutputStream()
+                var len = 0
+                while (true) {
+                    val b = inp.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    val cur = headerBuf.toString("ISO-8859-1")
+                    if (cur.endsWith("\r\n\r\n")) {
+                        for (line in cur.split("\r\n")) {
+                            if (line.lowercase().startsWith("content-length:")) {
+                                len = line.substringAfter(':').trim().toInt()
+                            }
+                        }
+                        break
+                    }
+                }
+                val reqBytes = ByteArray(len)
+                var off = 0
+                while (off < len) {
+                    val n = inp.read(reqBytes, off, len - off)
+                    if (n < 0) break
+                    off += n
+                }
+                val reqStr = String(reqBytes, Charsets.UTF_8)
+                advReqs.add(reqStr)
+                val callNo = advTurn.incrementAndGet()
+                val (statusLine, bodyStr) = when (callNo) {
+                    1 -> "HTTP/1.1 429 Too Many Requests" to """{"error":{"message":"rate limited"}}"""
+                    2 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_ask","type":"function","function":{"name":"ask_user","arguments":"{\"message\":\"请输入验证码\"}"}}]}}]}"""
+                    3 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_skip","type":"function","function":{"name":"click","arguments":"{\"selector\":{\"label\":\"安装\"}}"}}]}}]}"""
+                    else -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":"已按你的补充指令直接结束。"}}]}"""
+                }
+                val bytes = bodyStr.toByteArray(Charsets.UTF_8)
+                val hdr = "$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                s.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+                s.getOutputStream().write(bytes)
+                s.getOutputStream().flush()
+            }
+        }
+    }.apply { isDaemon = true }
+    advThread.start()
+    try {
+        lateinit var advHarness: MiniHarness
+        val pauseEvents = ArrayList<Pair<Boolean, String>>()
+        val tapCountBefore = backend.recorded.count { it.startsWith("tap:") }
+        advHarness = MiniHarness(
+            engine = engine,
+            config = LlmConfig(
+                baseUrl = "http://127.0.0.1:${advServer.localPort}/v1",
+                apiKey = "sk-adv",
+                model = "mock-adv",
+                vision = false,
+                maxSteps = 0
+            ),
+            onProgress = { entry ->
+                if (entry.step == 2 && entry.kind == "think") {
+                    advHarness.requestPause()
+                }
+            },
+            onPauseState = { _, msg, fromAskUser, resume ->
+                pauseEvents.add(fromAskUser to msg)
+                if (fromAskUser) {
+                    resume("验证码 8842 已输入")
+                } else {
+                    resume("别点安装，直接结束")
+                }
+            },
+            sleeper = {}
+        )
+        val advRes = advHarness.run("登录并安装")
+        check(advRes.ok && advRes.finalText.contains("直接结束"))
+        // Verify preflight context injected on Turn 1
+        check(advReqs[0].contains("[Device state: 1080x2400, policy=${backend.policy.wire},"))
+        // Verify 429 was retried automatically (4 HTTP calls total: 429 + ask_user + paused click + done)
+        check(advReqs.size == 4)
+        // Verify ask_user user_reply passed back to LLM
+        check(advReqs[2].contains("验证码 8842 已输入"))
+        // Verify user pause halted BEFORE click executed and forwarded steering reply!
+        check(backend.recorded.count { it.startsWith("tap:") } == tapCountBefore)
+        check(advReqs[3].contains("paused_by_user") && advReqs[3].contains("别点安装，直接结束"))
+        check(pauseEvents.size == 2 && pauseEvents[0].first && !pauseEvents[1].first)
+    } finally {
+        runCatching { advServer.close() }
+    }
+
     println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")
 }

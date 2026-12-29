@@ -21,7 +21,7 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
    ```bash
    curl http://<手机IP>:18080/health
    ```
-   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.7.0","accessibility_ready":true,...}`。
+   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.7.1","accessibility_ready":true,...}`。
 
 ## 4. 如何在不同网络 / 跨公网下安全远程接入？（Tailscale 指南）
 

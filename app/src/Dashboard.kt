@@ -453,7 +453,7 @@ class Dashboard : Activity() {
         }
 
         val stamp = listOf(
-            showingOnboarding, activeTab, perms, policy, cfg, llm, active, aiRunning, agent.overlayEnabled,
+            showingOnboarding, activeTab, perms, policy, cfg, llm, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
             agent.harnessStatus, agent.lastHarnessResult, keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
             showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.message
@@ -525,7 +525,12 @@ class Dashboard : Activity() {
         taskPrimarySlot.removeAllViews()
         val canRun = perms.accessibility && llm.isConfigured && !aiRunning
         val runBtn = when {
-            aiRunning -> kit.button("任务正在执行中…", Palette.SURFACE_ALT, Palette.TEXT_MUTED, "ic_sparkles", Palette.BORDER, 50, false) {}
+            aiRunning && agent.harnessWaitingUser -> kit.button("继续 AI 任务（可附加回复）", Palette.EMERALD, Palette.EMERALD_INK, "ic_play", 0, 50, true) {
+                showResumeReplyDialog()
+            }
+            aiRunning -> kit.button("暂停 AI 任务", Palette.AMBER_BG, Palette.AMBER, "ic_sparkles", Palette.AMBER, 50, true) {
+                agent.pauseHarness()
+            }
             !llm.isConfigured -> kit.button("先配置模型 API", Palette.EMERALD, Palette.EMERALD_INK, "ic_cpu", 0, 50, true) {
                 showLlmConfigDialog()
             }
@@ -1548,6 +1553,29 @@ class Dashboard : Activity() {
                 "· 放行范围：跳过包名黑名单、敏感词与叠加窗拦截，放行全部系统按键，并允许在 Manoe 界面截屏\n" +
                 "· 仍保留底线：锁屏校验、密码字段脱敏遮黑，以及禁止点击/读取 Manoe 自身设置与密钥弹窗"
             )
+    }
+
+    private fun showResumeReplyDialog() {
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(20), kit.dp(12), kit.dp(20), kit.dp(6))
+        }
+        val prompt = agent.harnessHandoverPrompt.ifBlank { "AI 任务已暂停，可附加补充说明或下一步指令后继续。" }
+        body.addView(kit.text(prompt, 13f, Palette.TEXT_SECONDARY))
+        val input = kit.inputField("可选：例如「已输入验证码，请点击登录」", 500, singleLine = false)
+        body.addView(input, kit.lpMatchWrap(12))
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("继续 AI 任务")
+            .setView(body)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("继续执行") { _, _ ->
+                val reply = input.text.toString().trim()
+                agent.resumeHarnessHandover(reply)
+                moveTaskToBack(true)
+            }
+            .create()
+        dlg.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dlg.show()
     }
 
     private fun selectPolicy(next: SecurityPolicy) {

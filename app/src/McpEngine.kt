@@ -191,7 +191,7 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.7.0"
+        const val VERSION = "0.7.1"
         const val DEVICE_ID = "local"
         private val KEY_PATTERN = Regex("^[a-z0-9_]{1,48}$")
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
