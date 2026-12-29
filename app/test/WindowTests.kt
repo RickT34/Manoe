@@ -26,34 +26,36 @@ internal fun checkWindowGuards() {
     check(proof.reusable("target", key, 110))
     for (op in listOf("info", "tree", "tap", "swipe", "input", "key")) check(!proof.reusable(op, key, 110))
     for (sdk in 30..36) {
-        check(captureWait(sdk, 1000, 1100, 2000, false) == if (sdk >= 34) 0L else 100L)
-        check(captureWait(sdk, 0, 10, 1000, false) == 0L)
-        check(captureWait(sdk, 1000, 1100, 2000, true) == 400L)
-        check(captureWait(sdk, 1000, 1100, 1550, true) == null)
-        check(captureWait(sdk, 1000, 1900, 2000, false) == 0L)
+        val mode = DeviceProfile("test", sdk).captureMode
+        check(mode.waitMs(1000, 1100, 2000, false) == if (sdk >= 34) 0L else 100L)
+        check(mode.waitMs(0, 10, 1000, false) == 0L)
+        check(mode.waitMs(1000, 1100, 2000, true) == 400L)
+        check(mode.waitMs(1000, 1100, 1550, true) == null)
+        check(mode.waitMs(1000, 1900, 2000, false) == 0L)
     }
 
     fun visible(pixel: (Int, Int) -> Int?) = visibleInterior(0, 0, 1080, 2400, pixel)
     val black = 0xff000000.toInt()
     val dark = { x: Int, y: Int -> if (x in 250..700 && y in 710..750) 0xff141414.toInt() else 0xff090909.toInt() }
     for (sdk in listOf(30, 31, 33, 34, 35)) for (pixels in listOf(true, false)) {
-        fun frame(pixel: (Int, Int) -> Int) = visibleCapture(sdk, pixels, key, 1080, 2400, pixel)
+        val mode = DeviceProfile("test", sdk).captureMode
+        fun frame(pixel: (Int, Int) -> Int) = visibleCapture(mode, pixels, key, 1080, 2400, pixel)
         check(!frame { _, _ -> black })
         check(!frame { _, _ -> 0 })
         check(!frame { x, y -> if (x == 108 && y == 266) -1 else black })
         check(frame(dark))
         val keyboard = key.copy(ime = Frame(0, 1200, 1080, 2400))
-        check(!visibleCapture(sdk, pixels, keyboard, 1080, 2400) { _, y -> if (y > 1200) -1 else black })
-        check(!visibleCapture(sdk, pixels, key, 1080, 2260) { _, _ -> black })
-        check(visibleCapture(sdk, pixels, key, 1080, 2260, dark) == (sdk >= 34 && !pixels))
-        check(!visibleCapture(sdk, pixels, key, 1080, 2259, dark))
+        check(!visibleCapture(mode, pixels, keyboard, 1080, 2400) { _, y -> if (y > 1200) -1 else black })
+        check(!visibleCapture(mode, pixels, key, 1080, 2260) { _, _ -> black })
+        check(visibleCapture(mode, pixels, key, 1080, 2260, dark) == (sdk >= 34 && !pixels))
+        check(!visibleCapture(mode, pixels, key, 1080, 2259, dark))
         for (window in listOf(key, keyboard)) for (height in listOf(2400, 2260, 2259)) {
             var reads = 0
-            val batched = visibleCaptureRows(sdk, pixels, window, 1080, height) { row, y ->
+            val batched = visibleCaptureRows(mode, pixels, window, 1080, height) { row, y ->
                 reads++
                 for (x in row.indices) row[x] = dark(x, y)
             }
-            check(batched == visibleCapture(sdk, pixels, window, 1080, height, dark))
+            check(batched == visibleCapture(mode, pixels, window, 1080, height, dark))
             check(reads <= 64 && (window.ime == null || reads < 64))
         }
     }
@@ -185,13 +187,13 @@ internal fun checkWindowGuards() {
     // Permission status & available MCP tools evaluation
     val missingBoth = PermissionStatus(accessibility = false, notifications = false, batteryUnrestricted = false)
     check(!missingBoth.coreReady && missingBoth.missingCore == listOf("无障碍服务", "前台通知"))
-    val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.BALANCED, 31)
+    val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.BALANCED, sessionCapabilities(31))
     check(toolsMissing.size == 7 && toolsMissing.none { it.available })
     check(toolsMissing.all { "无障碍服务" in it.requirement && "前台通知" in it.requirement })
 
     val readyPerms = PermissionStatus(accessibility = true, notifications = true, batteryUnrestricted = true)
     check(readyPerms.coreReady && readyPerms.missingCore.isEmpty())
-    val toolsReady = evaluateTools(readyPerms, SecurityPolicy.BALANCED, 31)
+    val toolsReady = evaluateTools(readyPerms, SecurityPolicy.BALANCED, sessionCapabilities(31))
     check(toolsReady.size == 7 && toolsReady.all { it.available && it.requirement == "已就绪" })
     check(toolsReady.any { it.name == "key" && "home/back" in it.summary })
 
@@ -327,4 +329,46 @@ internal fun checkWindowGuards() {
     // Empty op is rejected on com.android.systemui in balanced mode (verifying Bridge must
     // always forward op to secondary surface/capture calls).
     check(!acceptsWindow("com.android.systemui", "", false, SecurityPolicy.BALANCED))
+
+    // Self-HUD TYPE_WINDOWS_CHANGED (windowId == -1) must not invalidate an unchanged active window,
+    // while any simultaneous foreign overlay, focus switch, bounds shift, or IME change must invalidate.
+    val hudWin = WindowInfoData(99, WIN_ACCESSIBILITY_OVERLAY, 40, false, false, 0, false,
+        Frame(20, 100, 700, 320), selfOverlay = true)
+    val activeKey = WindowKey(screen, appWin.id, 1L, Frame(0, 80, 1080, 2400), null, full)
+    val normalWindows = listOf(appWin, statusBar, hudWin)
+    check(activeWindowUnchanged(activeKey, appWin.id, screen.pkg, full, normalWindows, SecurityPolicy.BALANCED))
+    check(!activeWindowUnchanged(activeKey, appWin.id, screen.pkg, full, normalWindows + bigOverlay, SecurityPolicy.BALANCED))
+    check(!activeWindowUnchanged(activeKey, appWin.id, "other.app", full, normalWindows, SecurityPolicy.BALANCED))
+    check(!activeWindowUnchanged(activeKey, 777, screen.pkg, full, normalWindows, SecurityPolicy.BALANCED))
+    val imeWin = WindowInfoData(7, WIN_INPUT_METHOD, 35, false, false, 0, false, Frame(0, 1500, 1080, 2400))
+    check(!activeWindowUnchanged(activeKey, appWin.id, screen.pkg, full, normalWindows + imeWin, SecurityPolicy.BALANCED))
+
+    // HUD dodge placement: prefer moving to a non-overlapping edge slot, fall back to null (temporary hide)
+    // when no slot avoids the gesture target.
+    val portraitTopTap = findHudDodgePosition(
+        currentX = 36, currentY = 90, cardW = 1008, cardH = 220,
+        minX = 36, maxX = 36, minY = 90, maxY = 2120,
+        avoid = Frame(480, 120, 600, 240)
+    )
+    check(portraitTopTap == (36 to 2120))
+    val portraitBottomTap = findHudDodgePosition(
+        currentX = 36, currentY = 2120, cardW = 1008, cardH = 220,
+        minX = 36, maxX = 36, minY = 90, maxY = 2120,
+        avoid = Frame(480, 2100, 600, 2260)
+    )
+    check(portraitBottomTap == (36 to 90))
+    val fullHeightSwipe = findHudDodgePosition(
+        currentX = 36, currentY = 90, cardW = 1008, cardH = 220,
+        minX = 36, maxX = 36, minY = 90, maxY = 2120,
+        avoid = Frame(500, 200, 580, 2200)
+    )
+    check(fullHeightSwipe == null)
+    val landscapeTopCenterTap = findHudDodgePosition(
+        currentX = 720, currentY = 60, cardW = 960, cardH = 200,
+        minX = 36, maxX = 1404, minY = 60, maxY = 820,
+        avoid = Frame(1000, 80, 1200, 220)
+    )
+    check(landscapeTopCenterTap != null)
+    val (lx, ly) = landscapeTopCenterTap!!
+    check(Frame(lx, ly, lx + 960, ly + 200).intersect(Frame(1000, 80, 1200, 220)) == null)
 }

@@ -13,8 +13,10 @@ import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.PowerManager
 import android.provider.Settings
+import java.io.File
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -40,6 +42,7 @@ class Dashboard : Activity() {
         const val EXTRA_OPEN_TASK_ID = "open_task_id"
         private const val TASK_PAGE_SIZE = 5
         private const val TASK_PAGE_STEP = 10
+        private const val REQ_EXPORT_DEBUG_TRACE = 1042
     }
 
     private val agent get() = application as Agent
@@ -64,6 +67,8 @@ class Dashboard : Activity() {
     private var taskVisibleLimit = TASK_PAGE_SIZE
     private var selectedTaskId: String? = null
     private val expandedStepIndices = LinkedHashSet<Int>()
+    private var pendingExportTaskId: String? = null
+    private var pendingExportName: String? = null
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
@@ -240,6 +245,87 @@ class Dashboard : Activity() {
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
         refreshUi(force = true)
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_EXPORT_DEBUG_TRACE) return
+        val taskId = pendingExportTaskId
+        val fileName = pendingExportName ?: "manoe-debug.zip"
+        pendingExportTaskId = null
+        pendingExportName = null
+        val uri = data?.data
+        if (resultCode != RESULT_OK || uri == null || taskId == null) return
+        Thread {
+            val saved = runCatching {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    agent.writeDebugBundleZip(taskId, out) ?: error("未找到任务记录")
+                } ?: error("无法打开目标文件")
+            }
+            runOnUiThread {
+                val stats = saved.getOrNull()
+                if (stats != null) {
+                    val kb = maxOf(1L, (stats.bytesWritten + 512L) / 1024L)
+                    Toast.makeText(
+                        this,
+                        "已导出调试包：$fileName（${stats.frameCount} 张截图 · ${stats.gestureCount} 次手势 · ${kb}KB）",
+                        Toast.LENGTH_LONG
+                    ).show()
+                } else {
+                    Toast.makeText(this, "导出失败：${saved.exceptionOrNull()?.message ?: "写入异常"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
+    private fun exportDebugTrace(taskId: String) {
+        val fileName = agent.suggestedDebugZipName(taskId)
+        if (fileName == null) {
+            Toast.makeText(this, "未找到该任务记录", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "application/zip"
+            putExtra(Intent.EXTRA_TITLE, fileName)
+        }
+        pendingExportTaskId = taskId
+        pendingExportName = fileName
+        val launched = runCatching {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, REQ_EXPORT_DEBUG_TRACE)
+            true
+        }.getOrDefault(false)
+        if (!launched) {
+            pendingExportTaskId = null
+            pendingExportName = null
+            Thread {
+                val saved = runCatching {
+                    val dir = getExternalFilesDir(Environment.DIRECTORY_DOCUMENTS) ?: filesDir
+                    dir.mkdirs()
+                    val outFile = File(dir, fileName)
+                    val stats = outFile.outputStream().use { out ->
+                        agent.writeDebugBundleZip(taskId, out) ?: error("未找到任务记录")
+                    }
+                    outFile.absolutePath to stats
+                }
+                runOnUiThread {
+                    val ok = saved.getOrNull()
+                    if (ok != null) {
+                        val (path, stats) = ok
+                        Toast.makeText(
+                            this,
+                            "已保存调试包（${stats.frameCount} 张截图）：$path",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    } else {
+                        Toast.makeText(this, "导出失败：${saved.exceptionOrNull()?.message ?: "写入异常"}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }.start()
+        }
     }
 
     private fun buildChrome() {
@@ -1073,19 +1159,31 @@ class Dashboard : Activity() {
         val traceCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
         val expandableIndices = rec.steps.mapIndexedNotNull { i, s -> if (s.detail.isNotBlank()) i else null }
         val allExpanded = expandableIndices.isNotEmpty() && expandableIndices.all { it in expandedStepIndices }
-        val toggleAllBtn = if (expandableIndices.isNotEmpty()) {
-            kit.compactChipButton(
-                if (allExpanded) "全部收起" else "全部展开",
-                null,
-                Palette.SURFACE_ALT,
-                Palette.TEXT_SECONDARY,
-                Palette.BORDER_BRIGHT
-            ) {
-                if (allExpanded) expandedStepIndices.clear() else expandedStepIndices.addAll(expandableIndices)
-                refreshUi(force = true)
+        val traceActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(
+                kit.compactChipButton("导出调试", null, Palette.AI_BLUE_BG, Palette.AI_BLUE, Palette.AI_BLUE) {
+                    exportDebugTrace(rec.id)
+                }
+            )
+            if (expandableIndices.isNotEmpty()) {
+                addView(
+                    kit.compactChipButton(
+                        if (allExpanded) "全部收起" else "全部展开",
+                        null,
+                        Palette.SURFACE_ALT,
+                        Palette.TEXT_SECONDARY,
+                        Palette.BORDER_BRIGHT
+                    ) {
+                        if (allExpanded) expandedStepIndices.clear() else expandedStepIndices.addAll(expandableIndices)
+                        refreshUi(force = true)
+                    },
+                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) }
+                )
             }
-        } else null
-        traceCard.addView(kit.sectionHeader("执行轨迹（${rec.steps.size} 条记录）", toggleAllBtn))
+        }
+        traceCard.addView(kit.sectionHeader("执行轨迹（${rec.steps.size} 条记录）", traceActions))
 
         if (rec.steps.isEmpty()) {
             traceCard.addView(
@@ -1740,7 +1838,7 @@ class Dashboard : Activity() {
 
         // Card 4: Tools & Guide
         val extraCard = kit.card()
-        val tools = evaluateTools(perms, policy, Build.VERSION.SDK_INT)
+        val tools = evaluateTools(perms, policy, agent.device.profile.capabilities)
         val readyGroups = tools.count { it.available }
         extraCard.addView(
             kit.actionRow(
@@ -1782,7 +1880,7 @@ class Dashboard : Activity() {
                 iconTint = Palette.EMERALD,
                 iconBg = Palette.EMERALD_BG,
                 title = "新手使用引导",
-                subtitle = "重新查看权限配置向导与小米/Android 13+ 受限设置图解",
+                subtitle = "重新查看权限配置向导与受限设置图解",
                 showChevron = true
             ) {
                 showingOnboarding = true
@@ -1888,7 +1986,7 @@ class Dashboard : Activity() {
             )
             if (showRestrictedDiagram) {
                 val diag = kit.card(Palette.TERMINAL_BG, Palette.AMBER, 14, 12, 12)
-                diag.addView(kit.text("Android 13+ / 小米 / 澎湃 OS 解除受限设置", 13f, Palette.AMBER, bold = true))
+                diag.addView(kit.text(agent.device.profile.restrictedSettingsTitle, 13f, Palette.AMBER, bold = true))
                 diag.addView(
                     kit.text(
                         "① 点击下方「打开应用详情」进入 Manoe 应用信息页\n" +

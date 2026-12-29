@@ -5,36 +5,16 @@ import android.accessibilityservice.GestureDescription
 import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.*
-import android.hardware.display.DisplayManager
 import android.os.*
-import android.util.Base64
 import android.util.Xml
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo as Node
 import android.view.accessibility.AccessibilityWindowInfo as Window
 import android.view.inputmethod.EditorInfo
-import org.json.JSONArray
-import org.json.JSONObject
-import java.io.ByteArrayOutputStream
 import java.io.StringWriter
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-
-private fun JSONObject.num(key: String) = opt(key) as? Int ?: throw IllegalArgumentException()
-private fun JSONObject.string(key: String) = opt(key) as? String ?: throw IllegalArgumentException()
-private fun JSONObject.screen(): TargetScreen {
-    val obj = optJSONObject("expected") ?: throw IllegalArgumentException()
-    return expected(obj.keys().asSequence().associateWith { obj.get(it) })
-}
-
-internal fun json(vararg fields: Pair<String, Any>) = JSONObject().also { value ->
-    for ((name, item) in fields) value.put(name, item)
-}
-
-internal fun JSONObject.exact(vararg fields: String) {
-    require(length() == fields.size && fields.all(::has))
-}
 
 private fun Rect.frame() = Frame(left, top, right, bottom)
 private fun Frame.rect() = Rect(left, top, right, bottom)
@@ -64,10 +44,12 @@ private fun Node.isSensitiveInput(policy: SecurityPolicy): Boolean = isSensitive
 
 class Bridge : AccessibilityService() {
     private val agent get() = application as Agent
+    private val profile get() = agent.device.profile
     @Volatile private var foreground: Pair<String, String>? = null
     private val proofs = WindowProofs()
     @Volatile internal var hud: OverlayHud? = null
         private set
+    @Volatile internal var onGestureDebug: ((GestureDebugEvent) -> Unit)? = null
     private var lastCapture = 0L
     private val toolPermit = ThreadLocal<ReviewTarget>()
     private data class CatalogEntry(val pkg: String, val label: String, val intent: Intent)
@@ -100,9 +82,7 @@ class Bridge : AccessibilityService() {
         val pkg = event.packageName?.toString()
         if (!invalidatesWindow(event.eventType, pkg, event.windowId, proofs.active)) return
         // A simultaneous foreign overlay must still invalidate an active HUD transition.
-        if ((pkg == packageName && !agent.dashboardFocused ||
-                pkg == null && hud?.isSuppressingWindowEvents() == true) &&
-            windows.any { it.id == event.windowId && isSelfOverlayWindow(it) }) return
+        if (isSelfHudMutationEvent(event, pkg)) return
         invalidateWindow()
         if (!agent.running && !agent.harnessRunning) {
             foreground = null
@@ -111,6 +91,36 @@ class Bridge : AccessibilityService() {
             val activity = event.className?.toString() ?: ""
             foreground = eventPkg to activity.take(512)
         }
+    }
+
+    private fun isSelfHudMutationEvent(event: AccessibilityEvent, pkg: String?): Boolean {
+        val ownPkg = pkg == packageName && !agent.dashboardFocused
+        val hudWindowEvent = event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED &&
+            pkg == null && hud?.isSuppressingWindowEvents() == true
+        if (!ownPkg && !hudWindowEvent) return false
+        val list = windows
+        if (event.windowId >= 0 && list.any { it.id == event.windowId && isSelfOverlayWindow(it) }) {
+            return true
+        }
+        if (!hudWindowEvent) return false
+        val cur = proofs.active ?: return true
+        val root = rootInActiveWindow ?: return false
+        val snapshots = list.map { w ->
+            WindowInfoData(
+                id = w.id,
+                type = w.type,
+                layer = w.layer,
+                active = w.isActive,
+                focused = w.isFocused,
+                displayId = w.displayId,
+                pip = w.isInPictureInPictureMode,
+                frame = Rect().also(w::getBoundsInScreen).frame(),
+                selfOverlay = isSelfOverlayWindow(w)
+            )
+        }
+        return activeWindowUnchanged(
+            cur, root.windowId, root.packageName?.toString(), root.rect().frame(), snapshots, agent.policy
+        )
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -148,19 +158,7 @@ class Bridge : AccessibilityService() {
         super.onDestroy()
     }
 
-    @Suppress("DEPRECATION")
-    private fun geometry(pkg: String): TargetScreen {
-        val display = getSystemService(DisplayManager::class.java).getDisplay(Display.DEFAULT_DISPLAY)
-        val size = Point().also(display::getRealSize)
-        return TargetScreen(pkg, size.x, size.y, display.rotation)
-    }
-
-    internal fun metadata(): JSONObject {
-        val display = geometry(packageName)
-        return json("model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
-            "width" to display.width, "height" to display.height)
-    }
-
+    private fun geometry(pkg: String) = agent.device.geometry(this, pkg)
     // Probe outside McpEngine's execution lock and deadlines. Never replay a partially
     // dispatched gesture or batch after waiting for consent.
     internal fun withWindowReview(
@@ -397,7 +395,7 @@ class Bridge : AccessibilityService() {
             try {
                 if (policy != SecurityPolicy.FULL_ACCESS) {
                     val width = bmp.width
-                    val visible = visibleCaptureRows(Build.VERSION.SDK_INT, pixels, s.key, width, bmp.height) { row, y ->
+                    val visible = visibleCaptureRows(profile.captureMode, pixels, s.key, width, bmp.height) { row, y ->
                         bmp.getPixels(row, 0, width, 0, y, width, 1)
                     }
                     requireSafe(visible, "secure_surface", "blank_or_secure_capture")
@@ -413,7 +411,7 @@ class Bridge : AccessibilityService() {
     }
 
     private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean, op: String): Bitmap {
-        val delay = captureWait(Build.VERSION.SDK_INT, lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
+        val delay = profile.captureMode.waitMs(lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
             ?: throw Rejected("timeout")
         if (delay > 0) Thread.sleep(delay)
         live()
@@ -444,7 +442,7 @@ class Bridge : AccessibilityService() {
         }
         lastCapture = SystemClock.elapsedRealtime()
         val take = {
-            if (Build.VERSION.SDK_INT >= 34) {
+            if (profile.captureMode == CaptureMode.WINDOW) {
                 takeScreenshotOfWindow(s.root.windowId, mainExecutor, callback)
             } else {
                 takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
@@ -463,24 +461,13 @@ class Bridge : AccessibilityService() {
         }
     }
 
-    private fun surfaceInfo(s: Surface): JSONObject {
-        val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
-        val obj = json(
-            "model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
-            "width" to s.screen.width, "height" to s.screen.height, "rotation" to s.screen.rotation,
-            "screenOn" to true, "package" to s.screen.pkg, "activity" to activity,
-            "policy" to agent.policy.wire,
-            "keyboard" to (s.ime != null)
-        )
-        s.ime?.let { ime ->
-            obj.put("imeBounds", JSONArray().apply {
-                put(ime.left); put(ime.top); put(ime.right); put(ime.bottom)
-            })
-        }
-        return obj
-    }
+    private fun surfaceInfo(s: Surface, screenOn: Boolean = true): DeviceInfoSnapshot =
+        profile.snapshot(s.screen, agent.policy, screenOn, s.screen.pkg,
+            activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty(),
+            keyboard = s.ime != null,
+            imeBounds = s.ime?.let { Box(it.left, it.top, it.right, it.bottom) })
 
-    internal fun capturePixelImage(deadline: Long, withTree: Boolean, live: () -> Unit): Triple<PixelImage, JSONObject, String?> {
+    internal fun captureFrame(deadline: Long, withTree: Boolean, live: () -> Unit): CapturedFrame {
         live()
         val policy = agent.policy
         val s = surface(op = "screenshot")
@@ -508,36 +495,7 @@ class Bridge : AccessibilityService() {
             val pixels = IntArray(bmp.width * bmp.height)
             bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
             val finalSurface = surface(s, op = "screenshot")
-            return Triple(PixelImage(bmp.width, bmp.height, pixels), surfaceInfo(finalSurface), inspected.xml.takeIf { xml })
-        } finally { bmp.recycle() }
-    }
-
-    private fun screenshot(s: Surface, deadline: Long, live: () -> Unit, preInspected: Inspection? = null): JSONObject {
-        val bmp = capture(s, deadline, live, true, op = "screenshot") ?: throw Rejected("not_ready", "empty_capture")
-        try {
-            live()
-            val current = surface(s, op = "screenshot")
-            requireSafe(current.screen.fits(bmp.width, bmp.height), "display_changed", "image_size_mismatch")
-            val inspected = preInspected ?: inspect(current, false)
-            // Never include system bars, keyboard suggestions, password fields or another window.
-            val area = s.bounds
-            val canvas = Canvas(bmp)
-            val black = Paint().apply { color = Color.BLACK }
-            canvas.save()
-            canvas.clipOutRect(area)
-            canvas.drawColor(Color.BLACK)
-            canvas.restore()
-            s.ime?.let { canvas.drawRect(it, black) }
-            for (mask in inspected.masks) canvas.drawRect(mask, black)
-            bmp.setHasAlpha(false)
-            val out = ByteArrayOutputStream()
-            if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out) || out.size() > 8 shl 20)
-                throw Rejected("unsupported")
-            val finalSurface = surface(s, op = "screenshot")
-            return json(
-                "png" to Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
-                "info" to surfaceInfo(finalSurface)
-            )
+            return CapturedFrame(PixelImage(bmp.width, bmp.height, pixels), surfaceInfo(finalSurface), inspected.xml.takeIf { xml })
         } finally { bmp.recycle() }
     }
 
@@ -593,22 +551,22 @@ class Bridge : AccessibilityService() {
     private fun catalogIntent(pkg: String): Intent? =
         catalogEntries().firstOrNull { it.pkg == pkg }?.intent
 
-    private fun diagnostics(op: String, deadline: Long, live: () -> Unit): JSONObject {
+    internal fun diagnostics(deadline: Long, live: () -> Unit, targetOnly: Boolean): DeviceInfoSnapshot {
+        live()
+        val op = if (targetOnly) "target" else "info"
         val policy = agent.policy
         val display = geometry(packageName)
         val unlocked = agent.unlocked()
-        val result = json("model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
-            "width" to display.width, "height" to display.height, "rotation" to display.rotation,
-            "screenOn" to unlocked, "package" to "", "activity" to "", "policy" to policy.wire)
-        var lastRejected: Rejected? = null
+        fun protected(reason: String, detail: String?, canOpen: Boolean) =
+            profile.snapshot(display, policy, unlocked).copy(
+                protectedReason = reason, protectedDetail = detail, canOpen = canOpen
+            )
         for (attempt in 0..1) {
             try {
                 val s = surface(op = "info")
                 if (s.screen.pkg == packageName) {
                     surface(s, "info")
-                    return result.put("canOpen", true)
-                        .put("protectedReason", "protected_package")
-                        .put("protectedDetail", "package=io.manoe.agent")
+                    return protected("protected_package", "package=io.manoe.agent", true)
                 }
                 if (policy != SecurityPolicy.FULL_ACCESS) {
                     // A target is internal geometry only. Inspect the live tree once at dispatch.
@@ -617,152 +575,100 @@ class Bridge : AccessibilityService() {
                         capture(s, deadline, live, false, op = "info")
                     }
                 }
-                val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
                 surface(s, "info")
                 requireSafe(display.copy(pkg = s.screen.pkg) == s.screen, "display_changed", "geometry_changed")
-                result.put("package", s.screen.pkg)
-                    .put("activity", activity)
-                    .put("keyboard", s.ime != null)
-                s.ime?.let { ime ->
-                    result.put("imeBounds", JSONArray().apply {
-                        put(ime.left); put(ime.top); put(ime.right); put(ime.bottom)
-                    })
-                }
-                return result
+                return surfaceInfo(s, unlocked)
             } catch (e: Rejected) {
                 proofs.clearProof()
-                lastRejected = e
                 if (attempt == 0 && e.code == "not_ready" &&
                     SystemClock.elapsedRealtime() + 250 < deadline) {
                     Thread.sleep(120)
                     live()
                     continue
                 }
-                break
+                return protected(e.code, e.detail,
+                    policy == SecurityPolicy.FULL_ACCESS && unlocked && e.code != "screen_locked")
             }
         }
-        lastRejected?.let { e ->
-            result.put("protectedReason", e.code)
-            e.detail?.let { result.put("protectedDetail", it) }
-            if (policy == SecurityPolicy.FULL_ACCESS && unlocked && e.code != "screen_locked") {
-                result.put("canOpen", true)
-            }
-        }
-        return result
+        error("unreachable")
     }
 
-    internal fun execute(op: String, args: JSONObject, deadline: Long,
-                         strokes: List<TouchStroke>? = null, live: () -> Unit): JSONObject {
+    internal fun listApps(live: () -> Unit): List<Pair<String, String>> {
         live()
-        val policy = agent.policy
-        if (op == "info" || op == "target") {
-            args.exact()
-            return diagnostics(op, deadline, live)
+        return catalogEntries().map { it.pkg to it.label }
+    }
+
+    internal fun launchApp(pkg: String, live: () -> Unit) {
+        live()
+        requireSafe(packagePattern.matches(pkg) && !protectedPackage(pkg, agent.policy), "protected_package")
+        val intent = catalogIntent(pkg) ?: throw Rejected("unsupported")
+        surface(op = "open")
+        live()
+        invalidateWindow()
+        startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
+    }
+
+    internal fun performKey(keyName: String, deadline: Long, live: () -> Unit) {
+        live()
+        val action = when (keyName) {
+            "home" -> GLOBAL_ACTION_HOME
+            "back" -> GLOBAL_ACTION_BACK
+            "recent" -> GLOBAL_ACTION_RECENTS
+            "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
+            "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
+            else -> throw Rejected("unsupported")
         }
-        if (op == "apps") {
-            args.exact()
-            val rows = JSONArray()
-            for (entry in catalogEntries()) {
-                rows.put(json("package" to entry.pkg, "name" to entry.label))
-            }
-            return json("apps" to rows)
-        }
-        if (op == "key") {
-            args.exact("key")
-            val keyName = args.string("key")
-            val escapeAction = when (keyName) {
-                "home" -> GLOBAL_ACTION_HOME
-                "back" -> GLOBAL_ACTION_BACK
-                "recent" -> GLOBAL_ACTION_RECENTS
-                "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
-                "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
-                else -> throw Rejected("unsupported")
-            }
-            if (isEscapeKey(keyName)) {
-                requireSafe(agent.unlocked(), "screen_locked")
-                live()
-                invalidateWindow()
-                if (!performGlobalAction(escapeAction)) throw Rejected("unsupported")
-                return json("ok" to true)
-            }
-        }
-        if (op == "open") {
-            args.exact("package")
-            val pkg = args.string("package")
-            requireSafe(packagePattern.matches(pkg) && !protectedPackage(pkg, policy), "protected_package")
-            val intent = catalogIntent(pkg) ?: throw Rejected("unsupported")
-            surface(op = "open")
+        if (isEscapeKey(keyName)) {
+            requireSafe(agent.unlocked(), "screen_locked")
             live()
             invalidateWindow()
-            startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
-            return json("ok" to true)
+            if (!performGlobalAction(action)) throw Rejected("unsupported")
+            return
         }
-        val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
-        val gestureRect = if (strokes != null) {
-            require(op == "swipe" && strokes.size in 1..GestureDescription.getMaxStrokeCount())
-            Rect().apply {
-                for (p in strokes) union(minOf(p.x, p.endX), minOf(p.y, p.endY),
-                    maxOf(p.x, p.endX) + 1, maxOf(p.y, p.endY) + 1)
-            }
-        } else when (op) {
-            "tap" -> runCatching {
-                val x = args.num("x"); val y = args.num("y")
-                Rect(x - 1, y - 1, x + 1, y + 1)
-            }.getOrNull()
-            "swipe" -> throw IllegalArgumentException("missing swipe path")
-            else -> null
+        withSurface("key", deadline, live) { _, checked, dispatch ->
+            checked()
+            dispatch()
+            if (!performGlobalAction(action)) throw Rejected("unsupported")
         }
-        val runOnce: () -> JSONObject = {
-            if (op == "tap" || op == "swipe") {
-                val activeHud = hud
-                if (activeHud != null) {
-                    activeHud.withGesturePassThrough(gestureRect) {
-                        executeWithSurface(op, args, target, policy, deadline, live, strokes)
-                    }
-                } else {
-                    executeWithSurface(op, args, target, policy, deadline, live, strokes)
-                }
-            } else {
-                executeWithSurface(op, args, target, policy, deadline, live)
-            }
-        }
-        for (attempt in 0..1) {
-            try {
-                return runOnce()
-            } catch (e: Rejected) {
-                val retryable = (e.code == "not_ready" &&
-                    e.detail in setOf("window_changed", "no_active_root", "node_recycled", "no_root_package")) ||
-                    (toolPermit.get() != null && op in setOf("tap", "swipe") &&
-                        e.code == "display_changed" && e.detail == "surface_changed")
-                if (attempt == 0 && retryable && SystemClock.elapsedRealtime() + 300 < deadline) {
+    }
+
+    private fun <T> withSurface(
+        op: String,
+        deadline: Long,
+        live: () -> Unit,
+        target: TargetScreen? = null,
+        gestureRect: Rect? = null,
+        onHudDebug: ((HudPassThroughDebug) -> Unit)? = null,
+        block: (Surface, () -> Surface, () -> Unit) -> T
+    ): T {
+        live()
+        val execute = {
+            runWithSurfaceRetry(op, deadline, { SystemClock.elapsedRealtime() },
+                { toolPermit.get() != null }, {
                     proofs.clearProof()
                     Thread.sleep(90)
                     live()
-                    continue
-                }
-                throw e
+                }) {
+                executeWithSurface(op, target, deadline, live, block)
             }
         }
-        return runOnce()
+        // A retry must not trigger another hide/show cycle and invalidate its own window proof.
+        val overlay = hud
+        return if (gestureRect != null && overlay != null) {
+            overlay.withGesturePassThrough(gestureRect, onHudDebug, execute)
+        } else execute()
     }
-
-    private fun executeWithSurface(
+    private fun <T> executeWithSurface(
         op: String,
-        args: JSONObject,
         target: TargetScreen?,
-        policy: SecurityPolicy,
         deadline: Long,
         live: () -> Unit,
-        strokes: List<TouchStroke>? = null
-    ): JSONObject {
+        block: (Surface, () -> Surface, () -> Unit) -> T
+    ): T {
+        val policy = agent.policy
         val s = surface(op = op)
         val screen = s.screen
         if (target != null) requireSafe(screen.matches(target), "display_changed", "expected_mismatch")
-        if (op == "screenshot") {
-            args.exact()
-            val pre = if (policy != SecurityPolicy.FULL_ACCESS) inspect(s, false) else null
-            return screenshot(s, deadline, live, pre)
-        }
         val proof = if (policy == SecurityPolicy.FULL_ACCESS) {
             null
         } else {
@@ -791,21 +697,43 @@ class Bridge : AccessibilityService() {
             }
             live()
         }
-        when (op) {
-            "tree" -> {
-                args.exact()
-                val current = surface(s, op)
-                val xml = inspect(current, true).xml
-                dispatch()
-                return json("xml" to xml, "info" to surfaceInfo(current))
-            }
-            "tap", "swipe" -> {
-                val paths = strokes ?: run {
-                    args.exact("expected", "x", "y", "duration_ms")
-                    val x = args.num("x")
-                    val y = args.num("y")
-                    listOf(TouchStroke(x, y, x, y, args.num("duration_ms")))
-                }
+        return block(s, ::checked, ::dispatch)
+    }
+
+    internal fun readTree(deadline: Long, live: () -> Unit) =
+        withSurface("tree", deadline, live) { _, checked, dispatch ->
+            val current = checked()
+            val xml = inspect(current, true).xml
+            dispatch()
+            xml to surfaceInfo(current)
+        }
+
+    internal fun performTouch(paths: List<TouchStroke>, target: TargetScreen, deadline: Long,
+                              live: () -> Unit, tap: Boolean) {
+        require(paths.size in 1..GestureDescription.getMaxStrokeCount())
+        val op = if (tap) "tap" else "swipe"
+        val startedWallMs = System.currentTimeMillis()
+        val startedElapsedMs = SystemClock.elapsedRealtime()
+        val gestureRect = if (tap) {
+            val p = paths.single()
+            Rect(p.x - 1, p.y - 1, p.x + 1, p.y + 1)
+        } else Rect().apply {
+            for (p in paths) union(minOf(p.x, p.endX), minOf(p.y, p.endY),
+                maxOf(p.x, p.endX) + 1, maxOf(p.y, p.endY) + 1)
+        }
+        var hudDebug: HudPassThroughDebug? = null
+        var surfaceBounds: Box? = null
+        var imeBounds: Box? = null
+        var screenUsed = target
+        var outcome = "completed"
+        var errCode = ""
+        var errDetail = ""
+        try {
+            withSurface(op, deadline, live, target, gestureRect, { hudDebug = it }) { s, checked, dispatch ->
+                val screen = s.screen
+                screenUsed = screen
+                surfaceBounds = Box(s.bounds.left, s.bounds.top, s.bounds.right, s.bounds.bottom)
+                imeBounds = s.ime?.let { Box(it.left, it.top, it.right, it.bottom) }
                 fun inside(a: Int, b: Int) = screen.contains(a, b) && s.bounds.contains(a, b) &&
                     s.ime?.contains(a, b) != true
                 val builder = GestureDescription.Builder()
@@ -840,95 +768,139 @@ class Bridge : AccessibilityService() {
                 val pending = PendingGesture()
                 val limit = gestureBudget(deadline, SystemClock.elapsedRealtime(), hold)
                 val expires = SystemClock.elapsedRealtime() + limit
+                val dispatchOutcome = java.util.concurrent.atomic.AtomicReference("completed")
                 mainExecutor.execute {
                     try {
                         try {
                             dispatch()
                         } catch (e: Rejected) {
+                            dispatchOutcome.set("rejected")
                             pending.rejectBeforeDispatch(e)
                             return@execute
                         }
                         val budget = gestureBudget(minOf(deadline, expires), SystemClock.elapsedRealtime(), hold)
                         agent.beginGesture(pending, budget)
                         val completion = object : GestureResultCallback() {
-                            override fun onCompleted(g: GestureDescription) = agent.endGesture(pending, true)
-                            override fun onCancelled(g: GestureDescription) = agent.endGesture(pending, false)
+                            override fun onCompleted(g: GestureDescription) {
+                                dispatchOutcome.set("completed")
+                                agent.endGesture(pending, true)
+                            }
+                            override fun onCancelled(g: GestureDescription) {
+                                dispatchOutcome.set("cancelled")
+                                agent.endGesture(pending, false)
+                            }
                         }
                         // Keep the same pointer and pending operation until ACTION_UP.
                         val callback = release?.let { finish ->
                             object : GestureResultCallback() {
                                 override fun onCompleted(g: GestureDescription) {
                                     val sent = runCatching { dispatchGesture(finish, completion, null) }.getOrDefault(false)
-                                    if (!sent) agent.endGesture(pending, false)
+                                    if (!sent) {
+                                        dispatchOutcome.set("dispatch_failed")
+                                        agent.endGesture(pending, false)
+                                    }
                                 }
-                                override fun onCancelled(g: GestureDescription) = agent.endGesture(pending, false)
+                                override fun onCancelled(g: GestureDescription) {
+                                    dispatchOutcome.set("cancelled")
+                                    agent.endGesture(pending, false)
+                                }
                             }
                         } ?: completion
-                        if (!dispatchGesture(gesture, callback, null)) agent.endGesture(pending, false)
+                        if (!dispatchGesture(gesture, callback, null)) {
+                            dispatchOutcome.set("dispatch_failed")
+                            agent.endGesture(pending, false)
+                        }
                     } catch (_: Exception) {
+                        dispatchOutcome.set("error")
                         agent.endGesture(pending, false)
                         pending.complete(false)
                     }
                 }
-                pending.await(limit)
+                try {
+                    pending.await(limit)
+                    outcome = dispatchOutcome.get()
+                } catch (e: Exception) {
+                    outcome = dispatchOutcome.get().takeIf { it != "completed" } ?: "error"
+                    throw e
+                }
                 live()
             }
-            "input" -> {
-                val allowedKeys = setOf("text", "clear", "expected", "editor_action")
-                require(args.has("text") && args.has("clear") && args.has("expected") &&
-                    args.keys().asSequence().all { it in allowedKeys })
-                val editorAction = args.optString("editor_action", "none")
-                val node = findFocusedEditor(checked().root) ?: throw Rejected("no_focus", "no_input_focus")
-                val isSensitiveField = node.isSensitiveInput(policy)
-                requireSafe(!isSensitiveField, "sensitive_field", "password_field")
-                requireSafe(node.supportsTextInput() && node.isEnabled && node.isVisibleToUser, "no_focus", "editor_not_ready")
-                val showingHint = node.isShowingHintText
-                val old = node.text?.toString().orEmpty()
-                val effectiveOld = if (showingHint) "" else old
-                val start = if (showingHint) 0 else node.textSelectionStart
-                val end = if (showingHint) 0 else node.textSelectionEnd
-                val clear = args.opt("clear") as? Boolean ?: throw IllegalArgumentException()
-                val value = replacement(effectiveOld, start, end, args.string("text"), clear)
-                    ?: throw Rejected("no_focus", "unknown_selection_use_clear")
-                val bundle = Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
-                val owner = node.packageName?.toString()
-                fun refreshEditor(): Boolean = node.refresh() && node.isFocused && node.isEnabled &&
-                    node.isVisibleToUser && node.supportsTextInput() && !node.isSensitiveInput(policy) &&
-                    node.windowId == s.root.windowId && owner == screen.pkg && node.packageName?.toString() == owner
-                requireSafe(refreshEditor() && node.isShowingHintText == showingHint &&
-                    node.text?.toString().orEmpty() == old &&
-                    (showingHint || (node.textSelectionStart == start && node.textSelectionEnd == end)),
-                    "no_focus", "focus_changed")
-                dispatch()
-                if (!node.performAction(Node.ACTION_SET_TEXT, bundle)) {
-                    throw Rejected("no_focus", "set_text_rejected")
+        } catch (e: Rejected) {
+            outcome = "rejected"
+            errCode = e.code
+            errDetail = e.detail.orEmpty()
+            throw e
+        } catch (e: Exception) {
+            if (outcome == "completed") outcome = "error"
+            errCode = e.javaClass.simpleName
+            errDetail = e.message.orEmpty()
+            throw e
+        } finally {
+            val cb = onGestureDebug
+            if (cb != null) {
+                runCatching {
+                    cb(
+                        GestureDebugEvent(
+                            timestampMs = startedWallMs,
+                            op = op,
+                            pkg = screenUsed.pkg,
+                            width = screenUsed.width,
+                            height = screenUsed.height,
+                            rotation = screenUsed.rotation,
+                            surfaceBounds = surfaceBounds,
+                            imeBounds = imeBounds,
+                            gestureRect = Box(gestureRect.left, gestureRect.top, gestureRect.right, gestureRect.bottom),
+                            hud = hudDebug,
+                            strokes = paths,
+                            result = outcome,
+                            errorCode = errCode,
+                            errorDetail = errDetail,
+                            totalMs = (SystemClock.elapsedRealtime() - startedElapsedMs).coerceAtLeast(0L)
+                        )
+                    )
                 }
-                var editorActionSent = false
-                if (editorAction != "none") {
-                    val imeEnterId = Node.AccessibilityAction.ACTION_IME_ENTER.id
-                    if (runCatching { refreshEditor() && checked().key == s.key }.getOrDefault(false) &&
-                        node.actionList.any { it.id == imeEnterId }
-                    ) {
-                        editorActionSent = runCatching { node.performAction(imeEnterId) }.getOrDefault(false)
-                    }
-                }
-                return json("ok" to true, "editorActionSent" to editorActionSent)
             }
-            "key" -> {
-                val action = when (args.string("key")) {
-                    "home" -> GLOBAL_ACTION_HOME
-                    "back" -> GLOBAL_ACTION_BACK
-                    "recent" -> GLOBAL_ACTION_RECENTS
-                    "notifications" -> GLOBAL_ACTION_NOTIFICATIONS
-                    "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
-                    else -> throw Rejected("unsupported")
-                }
-                checked()
-                dispatch()
-                if (!performGlobalAction(action)) throw Rejected("unsupported")
-            }
-            else -> throw Rejected("unsupported")
         }
-        return json("ok" to true)
     }
+
+    internal fun enterText(text: String, clear: Boolean, editorAction: String, target: TargetScreen,
+                           deadline: Long, live: () -> Unit): Boolean =
+        withSurface("input", deadline, live, target) { s, checked, dispatch ->
+            val policy = agent.policy
+            val screen = s.screen
+            val node = findFocusedEditor(checked().root) ?: throw Rejected("no_focus", "no_input_focus")
+            val isSensitiveField = node.isSensitiveInput(policy)
+            requireSafe(!isSensitiveField, "sensitive_field", "password_field")
+            requireSafe(node.supportsTextInput() && node.isEnabled && node.isVisibleToUser, "no_focus", "editor_not_ready")
+            val showingHint = node.isShowingHintText
+            val old = node.text?.toString().orEmpty()
+            val effectiveOld = if (showingHint) "" else old
+            val start = if (showingHint) 0 else node.textSelectionStart
+            val end = if (showingHint) 0 else node.textSelectionEnd
+            val value = replacement(effectiveOld, start, end, text, clear)
+                ?: throw Rejected("no_focus", "unknown_selection_use_clear")
+            val bundle = Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
+            val owner = node.packageName?.toString()
+            fun refreshEditor(): Boolean = node.refresh() && node.isFocused && node.isEnabled &&
+                node.isVisibleToUser && node.supportsTextInput() && !node.isSensitiveInput(policy) &&
+                node.windowId == s.root.windowId && owner == screen.pkg && node.packageName?.toString() == owner
+            requireSafe(refreshEditor() && node.isShowingHintText == showingHint &&
+                node.text?.toString().orEmpty() == old &&
+                (showingHint || (node.textSelectionStart == start && node.textSelectionEnd == end)),
+                "no_focus", "focus_changed")
+            dispatch()
+            if (!node.performAction(Node.ACTION_SET_TEXT, bundle)) {
+                throw Rejected("no_focus", "set_text_rejected")
+            }
+            var editorActionSent = false
+            if (editorAction != "none") {
+                val imeEnterId = Node.AccessibilityAction.ACTION_IME_ENTER.id
+                if (runCatching { refreshEditor() && checked().key == s.key }.getOrDefault(false) &&
+                    node.actionList.any { it.id == imeEnterId }
+                ) {
+                    editorActionSent = runCatching { node.performAction(imeEnterId) }.getOrDefault(false)
+                }
+            }
+            editorActionSent
+        }
 }

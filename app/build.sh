@@ -37,8 +37,9 @@ compile() {
         -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar" "$@"
 }
 compile \
+    src/DeviceBackend.kt src/DeviceProfile.kt \
     src/Policy.kt src/JsonCodec.kt src/UiEngine.kt src/Vision.kt \
-    src/McpEngine.kt src/McpHttpServer.kt src/TaskHistory.kt src/MiniHarness.kt \
+    src/McpEngine.kt src/McpHttpServer.kt src/TaskHistory.kt src/DebugTrace.kt src/MiniHarness.kt \
     test/*.kt -d "$out/tests.jar"
 java -cp "$out/tests.jar:$stdlib" io.manoe.agent.TestsKt
 compile src/*.kt -d "$out/app.jar"

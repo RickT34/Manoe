@@ -109,6 +109,63 @@ internal object JsonCodec {
         return sb.toString()
     }
 
+    fun prettyStringify(value: Any?, indent: Int = 2): String {
+        val sb = StringBuilder(512)
+        writePretty(sb, value, indent.coerceIn(1, 8), 0)
+        sb.append('\n')
+        return sb.toString()
+    }
+
+    private fun appendIndent(sb: StringBuilder, spaces: Int) {
+        for (i in 0 until spaces) sb.append(' ')
+    }
+
+    private fun writePretty(sb: StringBuilder, value: Any?, indent: Int, depth: Int) {
+        when (value) {
+            is JObj -> {
+                if (value.entries.isEmpty()) {
+                    sb.append("{}")
+                    return
+                }
+                sb.append("{\n")
+                var first = true
+                for ((k, v) in value.entries) {
+                    if (!first) sb.append(",\n")
+                    first = false
+                    appendIndent(sb, (depth + 1) * indent)
+                    writeString(sb, k)
+                    sb.append(": ")
+                    writePretty(sb, v, indent, depth + 1)
+                }
+                sb.append('\n')
+                appendIndent(sb, depth * indent)
+                sb.append('}')
+            }
+            is JArr -> {
+                if (value.items.isEmpty()) {
+                    sb.append("[]")
+                    return
+                }
+                sb.append("[\n")
+                for (i in 0 until value.items.size) {
+                    if (i > 0) sb.append(",\n")
+                    appendIndent(sb, (depth + 1) * indent)
+                    writePretty(sb, value.items[i], indent, depth + 1)
+                }
+                sb.append('\n')
+                appendIndent(sb, depth * indent)
+                sb.append(']')
+            }
+            is List<*> -> writePretty(sb, jArrFromList(value), indent, depth)
+            is Map<*, *> -> {
+                val obj = JObj()
+                for ((k, v) in value) obj.put(k.toString(), v)
+                writePretty(sb, obj, indent, depth)
+            }
+            else -> write(sb, value)
+        }
+    }
+
     private fun write(sb: StringBuilder, value: Any?) {
         when (value) {
             null -> sb.append("null")

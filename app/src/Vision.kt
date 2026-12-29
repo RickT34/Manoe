@@ -234,7 +234,7 @@ internal object Vision {
             val b = p and 255
             (299 * r + 587 * g + 114 * b) / 1000
         }
-        val edges = ByteArray(w * h)
+        val dilated = ByteArray(w * h)
         // 3x3 FIND_EDGES kernel matching Pillow's ImageFilter.FIND_EDGES, excluding 2px border.
         for (y in 2 until h - 2) {
             val row = y * w
@@ -244,27 +244,19 @@ internal object Vision {
                     gray[idx - w - 1] - gray[idx - w] - gray[idx - w + 1] -
                     gray[idx - 1] - gray[idx + 1] -
                     gray[idx + w - 1] - gray[idx + w] - gray[idx + w + 1]
-                if (sum > 70) edges[idx] = 1
-            }
-        }
-        // 3x3 MaxFilter dilation.
-        val dilated = ByteArray(w * h)
-        for (y in 1 until h - 1) {
-            val row = y * w
-            for (x in 1 until w - 1) {
-                val idx = row + x
-                if (edges[idx].toInt() != 0 ||
-                    edges[idx - 1].toInt() != 0 || edges[idx + 1].toInt() != 0 ||
-                    edges[idx - w].toInt() != 0 || edges[idx + w].toInt() != 0 ||
-                    edges[idx - w - 1].toInt() != 0 || edges[idx - w + 1].toInt() != 0 ||
-                    edges[idx + w - 1].toInt() != 0 || edges[idx + w + 1].toInt() != 0
-                ) {
-                    dilated[idx] = 1
+                // The two-pixel border leaves room to dilate each edge in place.
+                if (sum > 70) {
+                    for (dy in -1..1) {
+                        val center = idx + dy * w
+                        dilated[center - 1] = 1
+                        dilated[center] = 1
+                        dilated[center + 1] = 1
+                    }
                 }
             }
         }
         val results = ArrayList<Box>()
-        val stack = IntArray(w * h)
+        val stack = gray // Flood fill starts after the last grayscale read.
         val minSide = max(7.0, min(w, h) * 0.025)
         val maxArea = w * h * 0.3
         for (i in dilated.indices) {
@@ -314,7 +306,7 @@ internal object Vision {
     }
 
     // Small navigation overlays can be the only accessible controls over a game or WebView.
-    fun needsVisualTargets(region: Box, controls: List<UiEngine.ControlSignature>): Boolean {
+    private fun sparseControls(region: Box, controls: List<UiEngine.ControlSignature>): Boolean {
         if (controls.isEmpty()) return true
         if (controls.size > 2 || controls.sumOf { it.box.intersect(region).area } > region.area / 10) return false
         return controls.all { control ->
@@ -327,6 +319,15 @@ internal object Vision {
                         else -> false
                     }
                 }
+        }
+    }
+
+    fun visualSurface(screen: Box, ui: SnapshotUi?): Boolean {
+        if (ui == null || !sparseControls(screen, ui.controls)) return false
+        return ui.root.iterNodes().any { node ->
+            val type = node.attr("class").orEmpty()
+            (type.endsWith("SurfaceView") || type.endsWith("TextureView") || type.endsWith("WebView")) &&
+                UiEngine.visible(node) && node.bounds.intersect(screen).area * 2 >= screen.area
         }
     }
 
@@ -366,39 +367,98 @@ internal object Vision {
                 area.width > 0 && area.height > 0) { "region outside screen" }
             val longest = max(area.width, area.height)
             val step = max(1, longest / 160)
+            val columns = (area.width - 1) / step + 1
+            val rows = (area.height - 1) / step + 1
+            val limit = (columns * rows * 0.018).toInt()
             var diffCount = 0
-            var total = 0
             var y = area.top
             while (y < area.bottom) {
                 val row = y * a.width
                 var x = area.left
                 while (x < area.right) {
-                    val pa = a.pixels[row + x]
-                    val pb = b.pixels[row + x]
-                    val dr = abs(((pa ushr 16) and 255) - ((pb ushr 16) and 255))
-                    val dg = abs(((pa ushr 8) and 255) - ((pb ushr 8) and 255))
-                    val db = abs((pa and 255) - (pb and 255))
-                    if (max(dr, max(dg, db)) >= 24) diffCount++
-                    total++
+                    if (different(a.pixels[row + x], b.pixels[row + x]) && ++diffCount > limit) return true
                     x += step
                 }
                 y += step
             }
-            return diffCount > total * 0.018
+            return false
         }
         var diffCount = 0
-        val total = a.pixels.size
-        for (i in 0 until total) {
-            val pa = a.pixels[i]
-            val pb = b.pixels[i]
-            val dr = abs(((pa ushr 16) and 255) - ((pb ushr 16) and 255))
-            val dg = abs(((pa ushr 8) and 255) - ((pb ushr 8) and 255))
-            val db = abs((pa and 255) - (pb and 255))
-            if (max(dr, max(dg, db)) >= 24) diffCount++
+        val limit = (a.pixels.size * 0.035).toInt()
+        for (i in a.pixels.indices) {
+            if (different(a.pixels[i], b.pixels[i]) && ++diffCount > limit) return true
         }
-        return diffCount > total * 0.035
+        return false
     }
 
+    // Tap feedback only. Stability polling and strict snapshot checks keep their own thresholds.
+    fun changedRegions(a: PixelImage, b: PixelImage, masks: Set<Box> = emptySet()): List<Box> {
+        require(a.width == b.width && a.height == b.height)
+        val tile = 64
+        val columns = (a.width + tile - 1) / tile
+        val rows = (a.height + tile - 1) / tile
+        val counts = IntArray(columns * rows)
+        for (row in 0 until rows) for (col in 0 until columns) {
+            val left = col * tile
+            val top = row * tile
+            val right = min(left + tile, a.width)
+            val bottom = min(top + tile, a.height)
+            if (masks.any { it.left < right && it.right > left && it.top < bottom && it.bottom > top }) continue
+            // Sample every other pixel and require a changed neighbor to reject isolated noise.
+            var count = 0
+            for (y in top until bottom step 2) {
+                var i = y * a.width + left
+                for (x in left until right step 2) {
+                    if (different(a.pixels[i], b.pixels[i]) &&
+                        ((x + 1 < right && different(a.pixels[i + 1], b.pixels[i + 1])) ||
+                         (y + 1 < bottom && different(a.pixels[i + a.width], b.pixels[i + a.width])))) count++
+                    i += 2
+                }
+            }
+            if (count >= 4) counts[row * columns + col] = count
+        }
+
+        // Merge neighboring tiles before thresholding so digits straddling a boundary still count.
+        val regions = ArrayList<Pair<Int, Box>>()
+        val queue = IntArray(counts.size)
+        for (start in counts.indices) {
+            if (counts[start] == 0) continue
+            var head = 0
+            var tail = 0
+            var score = 0
+            var left = columns
+            var right = 0
+            var top = rows
+            var bottom = 0
+            fun enqueue(index: Int) {
+                if (counts[index] == 0) return
+                score += counts[index]
+                counts[index] = 0
+                queue[tail++] = index
+            }
+            enqueue(start)
+            while (head < tail) {
+                val index = queue[head++]
+                val x = index % columns
+                val y = index / columns
+                left = min(left, x)
+                right = max(right, x + 1)
+                top = min(top, y)
+                bottom = max(bottom, y + 1)
+                for (ny in max(0, y - 1)..min(rows - 1, y + 1))
+                    for (nx in max(0, x - 1)..min(columns - 1, x + 1)) enqueue(ny * columns + nx)
+            }
+            if (score >= 16) regions.add(score to Box(left * tile, top * tile,
+                min(right * tile, a.width), min(bottom * tile, a.height)))
+        }
+        return regions.sortedByDescending { it.first }.map { it.second }
+    }
+
+    private fun different(a: Int, b: Int): Boolean = a != b && (
+        abs((a and 255) - (b and 255)) >= 24 ||
+        abs(((a ushr 8) and 255) - ((b ushr 8) and 255)) >= 24 ||
+        abs(((a ushr 16) and 255) - ((b ushr 16) and 255)) >= 24
+    )
     fun computeLabels(
         imageW: Int,
         imageH: Int,
@@ -494,7 +554,7 @@ internal object Vision {
 internal data class DisplayState(val rotation: Int, val pkg: String)
 
 private class LastTap(
-    val x: Int, val y: Int, val screen: TargetScreen, val preFrame: PixelImage?, val timeMs: Long
+    val x: Int, val y: Int, val screen: TargetScreen, val baseline: SnapshotView?, val timeMs: Long
 ) {
     fun coordinates(): JObj {
         fun norm(pixel: Int, size: Int) = (pixel * 1000.0 / max(1, size - 1)).roundToInt()
@@ -504,15 +564,23 @@ private class LastTap(
         )
     }
 
-    fun feedback(frame: PixelImage): JObj {
+    fun feedback(view: SnapshotView): JObj {
         val result = coordinates()
-        val before = preFrame ?: return result
+        val before = baseline?.frame ?: return result
+        val frame = view.frame
         val patch = Box(max(0, x - 60), max(0, y - 60), min(frame.width, x + 61), min(frame.height, y + 61))
         val global = Vision.changed(before, frame)
         val local = Vision.changed(before.crop(patch), frame.crop(patch), local = true)
         result.put("screen_changed", global)
         result.put("touch_area_changed", local)
-        if (!global && !local) result.put("no_visual_change", true)
+        if (!global) {
+            val regions = Vision.changedRegions(before, frame, baseline.masks + view.masks)
+            if (regions.isNotEmpty()) {
+                result.put("regional_change", true)
+                val visible = regions.mapNotNull { view.imageBox(it) }.take(4)
+                result.put("changed_regions", jArrFromList(visible.map { it.toJsonArray() }))
+            } else if (!local) result.put("no_visual_change", true)
+        }
         return result
     }
 }
@@ -542,6 +610,18 @@ internal class SnapshotView(
     val masks: Set<Box> = emptySet(),
     val controls: List<UiEngine.ControlSignature> = emptyList()
 ) {
+    // Round outwards so cropCoords can recover the entire changed area after JPEG resizing.
+    fun imageBox(native: Box): Box? {
+        val b = native.intersect(region)
+        if (b.area == 0L) return null
+        return Box(
+            (b.left - region.left) * sizeW / region.width,
+            (b.top - region.top) * sizeH / region.height,
+            ((b.right - region.left) * sizeW + region.width - 1) / region.width,
+            ((b.bottom - region.top) * sizeH + region.height - 1) / region.height
+        )
+    }
+
     fun point(px: Int, py: Int): Pair<Int, Int> {
         if (px !in 0 until sizeW || py !in 0 until sizeH) {
             throw VisionError("pixel_outside_image", "pixel outside image")
@@ -615,17 +695,17 @@ internal class SnapshotStore(
         lastTap = null
     }
 
-    fun latestFrame(screen: TargetScreen): PixelImage? {
+    fun latestView(screen: TargetScreen): SnapshotView? {
         val now = clockMs()
         val state = DisplayState(screen.rotation, screen.pkg)
         // Crops inherit their parent's expiry, even when inserted after a newer capture.
         return views.values.reversed().filter {
             it.state == state && it.expiresMs > now && it.frame.width == screen.width && it.frame.height == screen.height
-        }.maxByOrNull { it.expiresMs }?.frame
+        }.maxByOrNull { it.expiresMs }
     }
 
-    fun recordTap(point: Pair<Int, Int>, screen: TargetScreen, preFrame: PixelImage?): JObj {
-        val tap = LastTap(point.first, point.second, screen, preFrame, clockMs())
+    fun recordTap(point: Pair<Int, Int>, screen: TargetScreen, baseline: SnapshotView?): JObj {
+        val tap = LastTap(point.first, point.second, screen, baseline, clockMs())
         lastTap = tap
         return tap.coordinates()
     }
@@ -760,12 +840,13 @@ internal class SnapshotStore(
         val count = details?.arrOrNull("targets")?.items?.count { (it as JObj).has("target_id") }
             ?: UiEngine.TARGET_LIMIT
         val controls = candidates.take(count)
-        val sparse = Vision.needsVisualTargets(box, controls)
-        val drawLabels = annotateView ?: (!grid && sparse)
-        val effectiveQuality = quality ?: Vision.DEFAULT_QUALITY
+        val fullBox = Box(0, 0, frame.width, frame.height)
+        val visual = Vision.visualSurface(fullBox, ui)
+        val drawLabels = annotateView == true
+        val effectiveQuality = quality ?: if (visual) "standard" else Vision.DEFAULT_QUALITY
         val profile = Vision.PROFILES.getValue(effectiveQuality)
         val tap = if (snapshotId == null) lastTap else null
-        val fullBox = Box(0, 0, frame.width, frame.height)
+        val showTap = drawLabels || grid || (!visual && box == fullBox)
         val safe = if (masks.isEmpty()) frame else frame.copy().also { copy ->
             for (m in masks) copy.fillRect(m, 0xff000000.toInt())
         }
@@ -777,7 +858,7 @@ internal class SnapshotStore(
         val output = renderer.render(safe, box, max(1, (box.width * scale).roundToInt()),
             max(1, (box.height * scale).roundToInt()), proposals, grid, profile.jpegQuality,
             if (effectiveQuality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null,
-            tap = tap?.let { it.x to it.y })
+            tap = if (showTap) tap?.let { it.x to it.y } else null)
         val labels = output.labels
         val rawBytes = output.bytes
         val mime = if (profile.jpegQuality == null) "image/png" else "image/jpeg"
@@ -785,7 +866,8 @@ internal class SnapshotStore(
             throw VisionError("snapshot_expired", "snapshot expired")
         }
         val sid = newId()
-        views[sid] = SnapshotView(frame, state, expiresMs, box, output.width, output.height, labels, ui, masks, controls)
+        val view = SnapshotView(frame, state, expiresMs, box, output.width, output.height, labels, ui, masks, controls)
+        views[sid] = view
         while (views.size > CAPACITY || views.values.map { it.frame }.distinct().sumOf { it.width.toLong() * it.height } > MAX_TOTAL_PIXELS) {
             val eldest = views.keys.firstOrNull() ?: break
             views.remove(eldest)
@@ -796,7 +878,7 @@ internal class SnapshotStore(
             "source" to box.toJsonArray()
         )
         if (tap != null) {
-            for ((key, value) in tap.feedback(frame).entries) meta.put(key, value)
+            for ((key, value) in tap.feedback(view).entries) meta.put(key, value)
             lastTap = null
         }
         if (details != null) meta.put("ui", details)

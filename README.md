@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.8.0-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.0-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -69,7 +69,7 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–15）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.8.0.apk` 安装到手机；
+- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.0.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe

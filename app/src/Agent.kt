@@ -10,12 +10,12 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
-import org.json.JSONObject
+import java.io.File
+import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
@@ -23,7 +23,6 @@ import java.util.concurrent.CompletableFuture
 
 internal const val CHANNEL = "mcp_server"
 internal const val NOTICE = 42
-internal val capabilities = sessionCapabilities(Build.VERSION.SDK_INT)
 
 class Stop : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -59,6 +58,8 @@ class Boot : BroadcastReceiver() {
 }
 
 class Agent : Application() {
+    internal val device = AndroidDevice()
+    internal val reviewPending get() = dismissReview != null
     private val handler = Handler(Looper.getMainLooper())
     private val historyWriter = Executors.newSingleThreadExecutor()
     private val pendingHistory = java.util.concurrent.atomic.AtomicReference<List<TaskRecord>?>()
@@ -130,6 +131,8 @@ class Agent : Application() {
         private set
     internal lateinit var taskHistory: TaskHistoryStore
         private set
+    internal lateinit var debugTraces: DebugTraceStore
+        private set
     internal lateinit var mcpEngine: McpEngine
         private set
 
@@ -158,6 +161,8 @@ class Agent : Application() {
         )
         keyManager.ensureDefault()
 
+        debugTraces = DebugTraceStore(File(filesDir, "debug_traces"))
+
         val storedHistory = runCatching { vault.loadTaskHistory() }.getOrDefault(emptyList())
         taskHistory = TaskHistoryStore(
             initial = storedHistory,
@@ -178,7 +183,7 @@ class Agent : Application() {
         )
 
         mcpEngine = McpEngine(
-            backend = LocalBackend(),
+            backend = AndroidDeviceBackend(this),
             renderer = AndroidRenderer(),
             onVisualEvent = ::onVisualEvent
         )
@@ -606,10 +611,47 @@ class Agent : Application() {
     internal fun deleteTaskRecord(taskId: String): Boolean {
         val deleted = taskHistory.delete(taskId)
         if (deleted) {
+            debugTraces.delete(taskId)
             taskHistoryVersion++
             changed?.invoke()
         }
         return deleted
+    }
+
+    private fun buildDebugTraceEnv(): DebugTraceEnv {
+        val appVer = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: McpEngine.VERSION
+        val screen = runCatching { device.geometry(this, packageName) }.getOrNull()
+        val cfg = llmConfig
+        return DebugTraceEnv(
+            appVersion = appVer,
+            deviceModel = device.profile.model,
+            manufacturer = android.os.Build.MANUFACTURER.orEmpty(),
+            androidSdk = device.profile.sdk,
+            screenWidth = screen?.width ?: resources.displayMetrics.widthPixels,
+            screenHeight = screen?.height ?: resources.displayMetrics.heightPixels,
+            securityPolicy = policy.wire,
+            overlayEnabled = overlayEnabled,
+            accessibilityReady = bridge != null,
+            provider = cfg.provider.id,
+            model = cfg.model,
+            vision = cfg.vision,
+            maxSteps = cfg.maxSteps,
+            configuredContextWindow = cfg.contextWindow,
+            customSystemPrompt = cfg.systemPrompt.isNotBlank(),
+            recentMcpCalls = recentCalls()
+        )
+    }
+
+    internal fun suggestedDebugZipName(taskId: String): String? {
+        val record = taskHistory.get(taskId) ?: return null
+        return debugTraces.suggestedZipName(record)
+    }
+
+    internal fun writeDebugBundleZip(taskId: String, output: OutputStream): DebugBundleStats? {
+        val record = taskHistory.get(taskId) ?: return null
+        return debugTraces.writeZipBundle(record, buildDebugTraceEnv(), output)
     }
 
     internal fun runHarnessTask(goal: String): String? {
@@ -692,6 +734,7 @@ class Agent : Application() {
     ) {
         synchronized(harnessLogsLock) { harnessLogs.clear() }
         val taskId = record.id
+        val debugSession = debugTraces.startSession(taskId, stepOffset = stepOffset)
         val reviews = WindowReviews()
         lateinit var harness: MiniHarness
         harness = MiniHarness(
@@ -706,6 +749,10 @@ class Agent : Application() {
             onThought = { step, snippet -> onHarnessThought(step + stepOffset, snippet) },
             onPauseState = { step, msg, fromAsk, resume ->
                 onHarnessPaused(step + stepOffset, msg, fromAsk, resume)
+            },
+            onDebugEvent = { event -> debugSession.recordEvent(event) },
+            onDebugImage = { step, seq, toolName, mime, dataBase64 ->
+                debugSession.saveFrame(step, seq, toolName, mime, dataBase64)
             }
         )
         activeHarness = harness
@@ -723,11 +770,18 @@ class Agent : Application() {
         changed?.invoke()
 
         harnessExecutor.execute {
+            val gestureListener: (GestureDebugEvent) -> Unit = { g -> debugSession.recordGesture(g) }
+            bridge?.onGestureDebug = gestureListener
             val until = SystemClock.elapsedRealtime() + 450L
             while (dashboardFocused && !harness.stopping && SystemClock.elapsedRealtime() < until) {
                 SystemClock.sleep(16L)
             }
-            val result = harness.run(prompt, priorTurns = priorTurns)
+            val result = try {
+                harness.run(prompt, priorTurns = priorTurns)
+            } finally {
+                val b = bridge
+                if (b?.onGestureDebug === gestureListener) b.onGestureDebug = null
+            }
             handler.post {
                 if (activeHarness === harness) {
                     activeHarness = null
@@ -788,155 +842,4 @@ class Agent : Application() {
         gesture.complete(success)
     }
 
-    private inner class LocalBackend : DeviceBackend {
-        override val maxGestureStrokes = android.accessibilityservice.GestureDescription.getMaxStrokeCount()
-
-        private fun activeBridge(): Bridge =
-            bridge ?: throw Rejected("not_ready", "accessibility_not_ready")
-
-        private fun checkLive(service: Bridge, elapsedDeadline: Long) {
-            if (dismissReview != null) throw Rejected("window_review_pending")
-            if (bridge !== service) throw Rejected("not_ready", "accessibility_lost")
-            if (!config.keepOnLock && !unlocked()) throw Rejected("screen_locked")
-            if (SystemClock.elapsedRealtime() >= elapsedDeadline) throw Rejected("timeout")
-        }
-
-        private fun toElapsedDeadline(wallDeadlineMs: Long): Long {
-            val remaining = maxOf(1000L, wallDeadlineMs - System.currentTimeMillis())
-            return SystemClock.elapsedRealtime() + remaining
-        }
-
-        private fun parseInfoObj(obj: JSONObject): DeviceInfoSnapshot = DeviceInfoSnapshot(
-            model = obj.optString("model", Build.MODEL.take(80)),
-            sdk = obj.optInt("sdk", Build.VERSION.SDK_INT),
-            width = obj.optInt("width", 1080),
-            height = obj.optInt("height", 2400),
-            rotation = obj.optInt("rotation", 0),
-            screenOn = obj.optBoolean("screenOn", unlocked()),
-            pkg = obj.optString("package", ""),
-            activity = obj.optString("activity", ""),
-            policy = obj.optString("policy", policy.wire),
-            canOpen = obj.optBoolean("canOpen", false),
-            protectedReason = if (obj.has("protectedReason")) obj.optString("protectedReason") else null,
-            protectedDetail = if (obj.has("protectedDetail")) obj.optString("protectedDetail") else null,
-            keyboard = if (obj.has("keyboard")) obj.optBoolean("keyboard") else null,
-            imeBounds = obj.optJSONArray("imeBounds")?.takeIf { it.length() == 4 }?.let { arr ->
-                Box(arr.optInt(0), arr.optInt(1), arr.optInt(2), arr.optInt(3))
-            }
-        )
-
-        override fun isAccessibilityReady(): Boolean = bridge != null
-        override fun dashboardFocused() = this@Agent.dashboardFocused
-
-        override fun deviceMetadata(): DeviceMeta {
-            val b = bridge
-            val meta = b?.metadata()
-            return DeviceMeta(
-                model = meta?.optString("model") ?: Build.MODEL.take(80),
-                sdk = meta?.optInt("sdk") ?: Build.VERSION.SDK_INT,
-                width = meta?.optInt("width") ?: resources.displayMetrics.widthPixels,
-                height = meta?.optInt("height") ?: resources.displayMetrics.heightPixels,
-                policy = policy,
-                capabilities = capabilities
-            )
-        }
-
-        override fun info(deadlineMs: Long) = readInfo("info", deadlineMs)
-        override fun actionTarget(deadlineMs: Long) = readInfo("target", deadlineMs)
-
-        private fun readInfo(op: String, deadlineMs: Long): DeviceInfoSnapshot {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val res = service.execute(op, JSONObject(), d) { checkLive(service, d) }
-            return parseInfoObj(res)
-        }
-
-        override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val res = service.execute("tree", JSONObject(), d) { checkLive(service, d) }
-            val xml = res.getString("xml")
-            val info = res.optJSONObject("info")?.let(::parseInfoObj) ?: info(deadlineMs)
-            return xml to info
-        }
-
-        override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> =
-            capture(deadlineMs, false).let { it.image to it.info }
-
-        override fun captureFrameWithTree(deadlineMs: Long) = capture(deadlineMs, true)
-
-        private fun capture(deadlineMs: Long, withTree: Boolean): CapturedFrame {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val (img, info, xml) = service.capturePixelImage(d, withTree) { checkLive(service, d) }
-            return CapturedFrame(img, parseInfoObj(info), xml)
-        }
-
-        override fun apps(deadlineMs: Long): List<Pair<String, String>> {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val res = service.execute("apps", JSONObject(), d) { checkLive(service, d) }
-            val arr = res.getJSONArray("apps")
-            val out = ArrayList<Pair<String, String>>(arr.length())
-            for (i in 0 until arr.length()) {
-                val item = arr.getJSONObject(i)
-                out.add(item.getString("package") to item.getString("name"))
-            }
-            return out
-        }
-
-        private fun expectedJson(screen: TargetScreen): JSONObject = json(
-            "package" to screen.pkg,
-            "width" to screen.width,
-            "height" to screen.height,
-            "rotation" to screen.rotation
-        )
-
-        override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val args = json("expected" to expectedJson(expected), "x" to x, "y" to y, "duration_ms" to durationMs)
-            service.execute("tap", args, d) { checkLive(service, d) }
-        }
-
-        override fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            service.execute("swipe", json("expected" to expectedJson(expected)), d, strokes) {
-                checkActive()
-                checkLive(service, d)
-            }
-        }
-
-        override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {
-            inputWithAction(text, clear, "none", expected, deadlineMs)
-        }
-
-        override fun inputWithAction(
-            text: String,
-            clear: Boolean,
-            editorAction: String,
-            expected: TargetScreen,
-            deadlineMs: Long
-        ): Boolean {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val args = json("expected" to expectedJson(expected), "text" to text, "clear" to clear)
-            if (editorAction != "none") args.put("editor_action", editorAction)
-            val res = service.execute("input", args, d) { checkLive(service, d) }
-            return res.optBoolean("editorActionSent", false)
-        }
-
-        override fun key(keyName: String, deadlineMs: Long) {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            service.execute("key", json("key" to keyName), d) { checkLive(service, d) }
-        }
-
-        override fun openApp(pkg: String, deadlineMs: Long) {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            service.execute("open", json("package" to pkg), d) { checkLive(service, d) }
-        }
-    }
 }

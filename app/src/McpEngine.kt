@@ -99,77 +99,28 @@ internal class ApiKeyManager(
         MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
 }
 
-internal data class DeviceMeta(
-    val model: String,
-    val sdk: Int,
-    val width: Int,
-    val height: Int,
-    val policy: SecurityPolicy,
-    val capabilities: List<String>
-)
-
-internal data class DeviceInfoSnapshot(
-    val model: String,
-    val sdk: Int,
-    val width: Int,
-    val height: Int,
-    val rotation: Int,
-    val screenOn: Boolean,
-    val pkg: String,
-    val activity: String,
-    val policy: String,
-    val canOpen: Boolean = false,
-    val protectedReason: String? = null,
-    val protectedDetail: String? = null,
-    val keyboard: Boolean? = null,
-    val imeBounds: Box? = null
-) {
-    val foregroundProtected: Boolean get() = pkg.isEmpty()
-    val effectivePkg: String get() = if (screenOn) pkg else ""
-    val effectiveActivity: String get() = if (screenOn && pkg.isNotEmpty()) activity else ""
-
-    fun toTargetScreen(): TargetScreen = TargetScreen(effectivePkg, width, height, rotation)
-
-    fun toDeviceInfoJson(): JObj {
-        val obj = jObj(
-            "width" to width,
-            "height" to height,
-            "displayRotation" to rotation,
-            "currentPackageName" to effectivePkg,
-            "model" to model,
-            "sdkInt" to sdk,
-            "current_app" to jObj("package" to effectivePkg, "activity" to effectiveActivity),
-            "foregroundProtected" to effectivePkg.isEmpty(),
-            "canOpenFromDashboard" to (effectivePkg.isEmpty() && screenOn && canOpen),
-            "screenOn" to screenOn,
-            "securityPolicy" to policy
-        )
-        if (keyboard != null) obj.put("keyboard", keyboard)
-        if (imeBounds != null) obj.put("imeBounds", imeBounds.toJsonArray())
-        if (effectivePkg.isEmpty()) {
-            val reason = protectedReason ?: if (!screenOn) "screen_locked" else "protected_screen"
-            obj.put("protectedReason", reason)
-            if (!protectedDetail.isNullOrEmpty()) obj.put("protectedDetail", protectedDetail)
-        }
-        return obj
+internal fun DeviceInfoSnapshot.toDeviceInfoJson(): JObj {
+    val obj = jObj(
+        "width" to width,
+        "height" to height,
+        "displayRotation" to rotation,
+        "currentPackageName" to effectivePkg,
+        "model" to model,
+        "sdkInt" to sdk,
+        "current_app" to jObj("package" to effectivePkg, "activity" to effectiveActivity),
+        "foregroundProtected" to effectivePkg.isEmpty(),
+        "canOpenFromDashboard" to (effectivePkg.isEmpty() && screenOn && canOpen),
+        "screenOn" to screenOn,
+        "securityPolicy" to policy
+    )
+    if (keyboard != null) obj.put("keyboard", keyboard)
+    if (imeBounds != null) obj.put("imeBounds", imeBounds.toJsonArray())
+    if (effectivePkg.isEmpty()) {
+        val reason = protectedReason ?: if (!screenOn) "screen_locked" else "protected_screen"
+        obj.put("protectedReason", reason)
+        if (!protectedDetail.isNullOrEmpty()) obj.put("protectedDetail", protectedDetail)
     }
-}
-
-internal data class TouchStroke(
-    val x: Int, val y: Int, val endX: Int, val endY: Int, val duration: Int, val start: Int = 0,
-    val holdMs: Int = 0
-) {
-    // A stationary pointer may produce no MOVE events. Reserve the final pixel
-    // for a slow continuation so velocity trackers actually see the stop.
-    fun slowTail(): TouchStroke? {
-        if (holdMs == 0) return null
-        val dx = endX - x
-        val dy = endY - y
-        val span = max(kotlin.math.abs(dx), kotlin.math.abs(dy))
-        if (span < 2) return null
-        return TouchStroke(endX - (dx.toDouble() / span).roundToInt(),
-            endY - (dy.toDouble() / span).roundToInt(), endX, endY, holdMs)
-    }
+    return obj
 }
 
 private const val DEFAULT_SWIPE_HOLD_MS = 120
@@ -178,38 +129,6 @@ private fun JObj.swipeHold(defaultMs: Int): Int {
     val hold = intOrNull("hold_ms") ?: defaultMs
     require(hold in 0..MAX_SWIPE_HOLD_MS) { "hold_ms must be 0..$MAX_SWIPE_HOLD_MS" }
     return hold
-}
-
-internal data class CapturedFrame(val image: PixelImage, val info: DeviceInfoSnapshot, val xml: String? = null)
-
-internal interface DeviceBackend {
-    val maxGestureStrokes: Int get() = 1
-    fun isAccessibilityReady(): Boolean
-    fun deviceMetadata(): DeviceMeta
-    fun info(deadlineMs: Long): DeviceInfoSnapshot
-    // Internal geometry for planning only. The backend must check safety again at dispatch.
-    fun actionTarget(deadlineMs: Long): DeviceInfoSnapshot = info(deadlineMs)
-    fun dashboardFocused(): Boolean = false
-    fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot>
-    fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot>
-    fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
-        val (image, info) = capturePixelImage(deadlineMs)
-        return CapturedFrame(image, info)
-    }
-    fun apps(deadlineMs: Long): List<Pair<String, String>>
-    fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
-    fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) =
-        gesture(listOf(stroke), expected, deadlineMs) {}
-    fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
-        throw McpToolError("unsupported_agent_capability")
-    }
-    fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long)
-    fun inputWithAction(text: String, clear: Boolean, editorAction: String, expected: TargetScreen, deadlineMs: Long): Boolean {
-        input(text, clear, expected, deadlineMs)
-        return editorAction != "none"
-    }
-    fun key(keyName: String, deadlineMs: Long)
-    fun openApp(pkg: String, deadlineMs: Long)
 }
 
 internal data class McpCallLog(
@@ -238,7 +157,7 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.8.0"
+        const val VERSION = "0.9.0"
         const val DEVICE_ID = "local"
         private const val OBSERVE_WAIT_MS = 300
         private val DYNAMIC_TEXT_RE = Regex("^[\\d:.,%/\\-\\s]+$")
@@ -908,7 +827,8 @@ internal class McpEngine(
                     pkg!!
                 }
                 if (!packagePattern.matches(targetPkg)) throw McpToolError("invalid_package")
-                val policy = backend.deviceMetadata().policy
+                val meta = backend.deviceMetadata()
+                val policy = meta.policy
                 if (protectedPackage(targetPkg, policy) ||
                     targetPkg in BLOCKED_PACKAGES && policy != SecurityPolicy.FULL_ACCESS) {
                     throw McpToolError("invalid_package")
@@ -922,7 +842,7 @@ internal class McpEngine(
                     sleeper(350L)
                     if (backend.dashboardFocused()) {
                         baseRes.put("launch_unverified", true)
-                        baseRes.put("hint", "Foreground is still Manoe; on Xiaomi/OPPO/vivo please grant 'Display pop-up windows while running in the background' or press key('home') first.")
+                        baseRes.put("hint", meta.launchHint)
                     }
                 }
                 observeAfterAction(baseRes, obs)
@@ -1018,7 +938,7 @@ internal class McpEngine(
             throw IllegalArgumentException("choose exactly one complete click mode")
         }
 
-        val preFrame = snapshots.latestFrame(expected)
+        val baseline = snapshots.latestView(expected)
         snapshots.clear()
         val duration = if (gesture == "long") holdMs else 80
         onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
@@ -1028,7 +948,7 @@ internal class McpEngine(
             onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
             backend.tap(point.first, point.second, 80, expected, deadline)
         }
-        val result = snapshots.recordTap(point, expected, preFrame)
+        val result = snapshots.recordTap(point, expected, baseline)
         result.put("ok", true)
         return observeAfterAction(result, obs)
     }
@@ -1461,14 +1381,13 @@ internal class McpEngine(
 
     private fun qualityProp() = "quality" to jObj(
         "type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"),
-        "default" to Vision.DEFAULT_QUALITY,
-        "description" to "Default low: 768px long edge, JPEG Q70. Use tiny for a smaller payload."
+        "description" to "Defaults to standard (1280px long edge) on large visual surfaces with sparse controls, low (768px) otherwise. Use tiny for a smaller payload."
     )
 
     private fun observeProps(): List<Pair<String, JObj>> = listOf(
         "observe_region" to regionSchema(),
         "observe" to jObj("type" to "string", "enum" to jArr("none", "screenshot", "annotated", "grid"), "default" to "none",
-            "description" to "screenshot: UI targets and automatic labels for sparse screens. annotated: force labels. grid: coordinate ruler."),
+            "description" to "screenshot: UI targets without drawn labels. annotated: draw labels. grid: coordinate ruler."),
         qualityProp(),
         "wait_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to OBSERVE_WAIT_MS),
         "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic for screenshot and annotated)."),
@@ -1545,11 +1464,11 @@ internal class McpEngine(
             ),
             toolDef(
                 "screenshot",
-                "Image + snapshot_id + ui.targets with native centers and clickable T IDs. Sparse screens may get visual V labels. Reuse snapshot_id to annotate or crop. grid=true adds a 0-1000 ruler.",
+                "Image + snapshot_id + ui.targets with native centers and clickable T IDs. Reuse snapshot_id to request visual V labels or crop changed_regions in image pixels. grid=true adds a 0-1000 ruler.",
                 props(
                     devId,
                     qualityProp(),
-                    "annotate" to jObj("type" to "boolean", "description" to "Omit for auto, true forces T/V labels, false disables labels."),
+                    "annotate" to jObj("type" to "boolean", "description" to "Set true to draw T/V labels. Omit for a clean image with UI targets."),
                     "region" to jObj("description" to "Optional zoom by T/V ID, R01-R09 (3x3), or [left,top,right,bottom] image pixels."),
                     "snapshot_id" to jObj("type" to "string"),
                     "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic unless grid or annotate=false)."),

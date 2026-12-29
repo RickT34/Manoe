@@ -14,11 +14,6 @@ internal fun requireSafe(ok: Boolean, code: String = "protected_screen", detail:
     if (!ok) throw Rejected(code, detail)
 }
 
-internal fun sessionCapabilities(sdk: Int): List<String> {
-    require(sdk >= 30)
-    return listOf("info", "tree", "screenshot", "apps", "tap", "swipe", "input", "key", "open")
-}
-
 internal data class TargetScreen(val pkg: String, val width: Int, val height: Int, val rotation: Int) {
     init {
         require(packagePattern.matches(pkg) && width in 1..16384 && height in 1..16384 && rotation in 0..3)
@@ -218,6 +213,23 @@ internal fun invalidatesWindow(type: Int, pkg: String?, id: Int, current: Window
     return current != null && ((id >= 0 && id != current.id) || (pkg != null && pkg != current.screen.pkg))
 }
 
+internal fun activeWindowUnchanged(
+    current: WindowKey,
+    activeRootWindowId: Int?,
+    activeRootPkg: String?,
+    activeRootBounds: Frame?,
+    windows: List<WindowInfoData>,
+    policy: SecurityPolicy
+): Boolean {
+    if (activeRootWindowId != current.id || activeRootPkg != current.screen.pkg || activeRootBounds == null) return false
+    val (selected, _) = selectFocusedWindow(windows, policy)
+    if (selected == null || selected.id != current.id || selected.frame != current.window) return false
+    val initial = selected.frame.intersect(activeRootBounds) ?: return false
+    val overlap = evaluateOverlaps(selected, windows, initial, current.screen, policy)
+    val clipped = overlap.bounds.intersect(Frame(0, 0, current.screen.width, current.screen.height)) ?: return false
+    return overlap.rejectedDetail == null && clipped == current.bounds && overlap.ime == current.ime
+}
+
 internal class ForegroundCheck(val window: WindowKey, val time: Long) {
     @Volatile private var dispatched = false
     fun onDispatch() { dispatched = true }
@@ -315,22 +327,12 @@ internal fun reconnectDelayMs(attempt: Int, serverDisabled: Boolean = false): Lo
     }
 }
 
-internal fun captureWait(sdk: Int, last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
-    val interval = when {
-        retry -> 500L
-        sdk >= 34 || last == 0L -> 0L
-        else -> 200L
-    }
-    val wait = maxOf(0L, last + interval - now)
-    return wait.takeIf { now + it + 50 < deadline }
-}
-
 // Keep the exact sample grid, including skipped IME rows and window-local coordinates.
-internal inline fun visibleCaptureRows(sdk: Int, pixels: Boolean, key: WindowKey, width: Int, height: Int,
+internal inline fun visibleCaptureRows(mode: CaptureMode, pixels: Boolean, key: WindowKey, width: Int, height: Int,
                                        read: (IntArray, Int) -> Unit): Boolean {
     var lastRow = -1
     val row = IntArray(width)
-    return visibleCapture(sdk, pixels, key, width, height) { x, y ->
+    return visibleCapture(mode, pixels, key, width, height) { x, y ->
         if (y != lastRow) {
             read(row, y)
             lastRow = y
@@ -340,11 +342,11 @@ internal inline fun visibleCaptureRows(sdk: Int, pixels: Boolean, key: WindowKey
 }
 
 // Window captures can be window-local. Only probes may accept that exact geometry.
-internal inline fun visibleCapture(sdk: Int, pixels: Boolean, key: WindowKey, width: Int, height: Int,
+internal inline fun visibleCapture(mode: CaptureMode, pixels: Boolean, key: WindowKey, width: Int, height: Int,
                                    pixel: (Int, Int) -> Int): Boolean {
     val local = !key.screen.fits(width, height)
     val frame = key.window
-    if (local && (sdk < 34 || pixels || width != frame.right - frame.left ||
+    if (local && (mode != CaptureMode.WINDOW || pixels || width != frame.right - frame.left ||
             height != frame.bottom - frame.top || width.toLong() * height > 16_777_216)) return false
     val x0 = if (local) frame.left else 0
     val y0 = if (local) frame.top else 0
@@ -385,12 +387,23 @@ internal inline fun visibleInterior(left: Int, top: Int, right: Int, bottom: Int
     return high - low >= 8
 }
 
-internal fun expected(fields: Map<String, Any>): TargetScreen {
-    require(fields.keys == setOf("package", "width", "height", "rotation"))
-    return TargetScreen(fields["package"] as? String ?: throw IllegalArgumentException(),
-        fields["width"] as? Int ?: throw IllegalArgumentException(),
-        fields["height"] as? Int ?: throw IllegalArgumentException(),
-        fields["rotation"] as? Int ?: throw IllegalArgumentException())
+internal inline fun <T> runWithSurfaceRetry(
+    op: String, deadline: Long, now: () -> Long, hasPermit: () -> Boolean,
+    beforeRetry: () -> Unit, runOnce: () -> T
+): T {
+    try {
+        return runOnce()
+    } catch (e: Rejected) {
+        val transient = e.code == "not_ready" && when (e.detail) {
+            "window_changed", "no_active_root", "node_recycled", "no_root_package" -> true
+            else -> false
+        }
+        val reviewedTouch = (op == "tap" || op == "swipe") && e.code == "display_changed" &&
+            e.detail == "surface_changed" && hasPermit()
+        if ((!transient && !reviewedTouch) || now() + 300 >= deadline) throw e
+    }
+    beforeRetry()
+    return runOnce()
 }
 
 internal fun TargetScreen.permits(request: TargetScreen?, current: TargetScreen) =
@@ -630,6 +643,68 @@ internal fun hudMode(enabled: Boolean, waitingUser: Boolean) = when {
     else -> HudMode.HIDDEN
 }
 
+/**
+ * Pick a clamped screen coordinate for the floating HUD card that does not intersect [avoid],
+ * preferring top/bottom edges and minimal movement. Returns null when no safe slot exists
+ * (caller should temporarily hide the card for the gesture).
+ */
+internal fun findHudDodgePosition(
+    currentX: Int,
+    currentY: Int,
+    cardW: Int,
+    cardH: Int,
+    minX: Int,
+    maxX: Int,
+    minY: Int,
+    maxY: Int,
+    avoid: Frame
+): Pair<Int, Int>? {
+    if (cardW <= 0 || cardH <= 0 || minX > maxX || minY > maxY) return null
+    val curX = currentX.coerceIn(minX, maxX)
+    val curY = currentY.coerceIn(minY, maxY)
+    val centerX = (minX + maxX) / 2
+    val midY = (minY + maxY) / 2
+    val aboveY = (avoid.top - cardH).coerceIn(minY, maxY)
+    val belowY = avoid.bottom.coerceIn(minY, maxY)
+    val leftX = (avoid.left - cardW).coerceIn(minX, maxX)
+    val rightX = avoid.right.coerceIn(minX, maxX)
+    val candidates = linkedSetOf(
+        curX to minY,
+        curX to maxY,
+        centerX to minY,
+        centerX to maxY,
+        minX to curY,
+        maxX to curY,
+        minX to minY,
+        maxX to minY,
+        minX to maxY,
+        maxX to maxY,
+        leftX to curY,
+        rightX to curY,
+        curX to aboveY,
+        curX to belowY,
+        centerX to midY,
+        minX to midY,
+        maxX to midY
+    )
+    var best: Pair<Int, Int>? = null
+    var bestScore = Long.MAX_VALUE
+    for ((x, y) in candidates) {
+        val box = Frame(x, y, x + cardW, y + cardH)
+        if (box.intersect(avoid) != null) continue
+        // Always prefer top/bottom edge slots over mid-screen parking when an edge slot is free.
+        val edgePenalty = if (y == minY || y == maxY) 0L else 100_000_000L
+        val dx = (x - curX).toLong()
+        val dy = (y - curY).toLong()
+        val score = edgePenalty + dx * dx + dy * dy
+        if (score < bestScore) {
+            bestScore = score
+            best = x to y
+        }
+    }
+    return best
+}
+
 internal data class ServerConfig(
     val port: Int = 18080,
     val bindAll: Boolean = true,
@@ -664,9 +739,8 @@ internal data class ToolAvailability(
 internal fun evaluateTools(
     perms: PermissionStatus,
     policy: SecurityPolicy,
-    sdk: Int
+    caps: List<String>
 ): List<ToolAvailability> {
-    val caps = if (sdk >= 30) sessionCapabilities(sdk).toSet() else emptySet()
     val ready = perms.coreReady
     val requirement = when {
         !perms.accessibility && !perms.notifications -> "需开启无障碍服务和前台通知"

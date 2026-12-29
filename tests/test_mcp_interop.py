@@ -30,7 +30,7 @@ async def verify_mcp(port: int, token: str) -> None:
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             assert init.serverInfo.name == "Manoe", init.serverInfo
-            assert init.serverInfo.version == "0.8.0", init.serverInfo
+            assert init.serverInfo.version == "0.9.0", init.serverInfo
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
@@ -45,7 +45,11 @@ async def verify_mcp(port: int, token: str) -> None:
             for tool in tools.tools:
                 props = tool.inputSchema["properties"]
                 if "quality" in props:
-                    assert props["quality"]["default"] == "low"
+                    # A fixed schema default would override the server's surface-specific choice.
+                    quality = props["quality"]
+                    assert "default" not in quality
+                    assert {"low", "standard"} <= set(quality["enum"])
+                    assert all(q in quality["description"] for q in ("low", "standard"))
                 if "observe" in props:
                     assert props["wait_ms"]["default"] == 300
             batch_props = next(t for t in tools.tools if t.name == "batch").inputSchema["properties"]
@@ -186,6 +190,8 @@ fun main(args: Array<String>) {
                 "-no-stdlib", "-no-reflect", "-jvm-target", "1.8",
                 "-classpath", f"{stdlib}:{td}/android.jar",
                 str(ROOT / "app/src/Policy.kt"),
+                str(ROOT / "app/src/DeviceBackend.kt"),
+                str(ROOT / "app/src/DeviceProfile.kt"),
                 str(ROOT / "app/src/JsonCodec.kt"),
                 str(ROOT / "app/src/UiEngine.kt"),
                 str(ROOT / "app/src/Vision.kt"),

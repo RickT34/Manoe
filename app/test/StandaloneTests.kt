@@ -267,6 +267,18 @@ private fun checkVisualFeedback() {
     check(!shot().has("screen_changed") && renderer.encoded.width == 768 && renderer.jpegQuality == 70)
     check(pixel(192, 460) == pink)
 
+    // Ending a turn changes only a small counter far from the tap.
+    tap()
+    val counter = Box(640, 60, 648, 92)
+    device.frame!!.fillRect(counter, -1 shl 24)
+    val feedback = shot()
+    check(feedback.boolOrNull("screen_changed") == false && feedback.boolOrNull("touch_area_changed") == false)
+    check(feedback.boolOrNull("regional_change") == true && !feedback.has("no_visual_change"))
+    val area = feedback.arrOrNull("changed_regions")!!.items.single() as JArr
+    val zoomed = call("screenshot", "snapshot_id" to feedback.str("snapshot_id"), "region" to area)
+    val coords = zoomed.arrOrNull("source")!!.items.map { (it as Number).toInt() }
+    check(Box(coords[0], coords[1], coords[2], coords[3]).intersect(counter) == counter)
+
     device.xml = "<hierarchy rotation=\"0\"/>"
     val trees = device.treeCount
     val auto = call("screenshot", "annotate" to true)
@@ -482,18 +494,36 @@ internal fun checkStandaloneMcp() {
     check(callTool("click", ref).boolOrNull("isError") == true)
 
     backend.xml = """<hierarchy><node text="caption" bounds="[1,1][40,40]"/><node clickable="true" enabled="false" bounds="[1,1][40,40]"/></hierarchy>"""
-    check(screen().objOrNull("labels")!!.has("V01"))
+    check(!screen().has("labels"))
+    check(screen(jObj("annotate" to true)).objOrNull("labels")!!.has("V01"))
     check(!screen(jObj("annotate" to false)).has("labels"))
     check(!screen(jObj("grid" to true)).has("labels"))
     val icon = """<node class="android.widget.ImageView" clickable="true" bounds="[40,40][120,120]"/>"""
     val back = """<node content-desc="返回" clickable="true" bounds="[800,40][920,120]"/>"""
     backend.xml = "<hierarchy>$icon$back</hierarchy>"
     val sparse = screen()
-    check(sparse.objOrNull("labels")!!.keys().containsAll(listOf("T01", "T02", "V01")))
+    check(!sparse.has("labels"))
+    val labeled = screen(jObj("snapshot_id" to sparse.str("snapshot_id"), "annotate" to true))
+    check(labeled.objOrNull("labels")!!.keys().containsAll(listOf("T01", "T02", "V01")))
     check(renderer.jpegQuality == Vision.PROFILES.getValue("low").jpegQuality)
     check(!screen(jObj("annotate" to false)).has("labels"))
     check(!screen(jObj("grid" to true)).has("labels"))
     check(screen(jObj("quality" to "tiny")).arrOrNull("size").toString() == "[230,512]")
+    for (type in listOf("android.view.SurfaceView", "android.webkit.WebView")) {
+        backend.xml = """<hierarchy><node class="$type" bounds="[0,0][1080,2400]"/>$back</hierarchy>"""
+        val game = screen()
+        check(!game.has("labels") && game.arrOrNull("size").toString() == "[576,1280]")
+        check(renderer.jpegQuality == 80)
+        val closeup = screen(jObj("snapshot_id" to game.str("snapshot_id"), "region" to "R01"))
+        check(!closeup.has("labels") && renderer.jpegQuality == 80)
+        check(screen(jObj("quality" to "low")).arrOrNull("size").toString() == "[346,768]")
+        val clean = callTool("click", jObj("x" to 300, "y" to 600, "observe" to "screenshot"))
+            .objOrNull("structuredContent")!!
+        check(clean.has("tapped_native") && !clean.has("labels") && 0xffff2d95.toInt() !in renderer.encoded.pixels)
+        val markedGame = callTool("click", jObj("x" to 300, "y" to 600, "observe" to "annotated"))
+            .objOrNull("structuredContent")!!
+        check(markedGame.objOrNull("labels")!!.has("V01") && 0xffff2d95.toInt() in renderer.encoded.pixels)
+    }
     backend.xml = "<hierarchy>$icon</hierarchy>".replace("120,120", "900,700")
     check(!screen().has("labels"))
     backend.xml = "<hierarchy>$back</hierarchy>".replace("返回", "计算")
@@ -1035,6 +1065,136 @@ internal fun checkStandaloneMcp() {
     check(reloaded.get(t1.id)?.finalText == "明天多云，降水概率 10%")
     check(reloaded.get(t1.id)?.turns?.size == 2)
     check(reloaded.delete(t2.id) && reloaded.get(t2.id) == null)
+
+    // 10b. DebugTraceExporter: LLM/tool telemetry, summary aggregation, pretty JSON, and strict redaction
+    val traceTask = historyStore.startTask("验证调试导出 Bearer superSecretToken12345", "gpt-5")
+    historyStore.appendStep(
+        traceTask.id,
+        HarnessStepEntry(
+            step = 1, kind = "note", summary = "模型决策", detail = "[思考]\n先看屏幕 sk-secretKey1234567890",
+            durationMs = 1850L, promptTokens = 2000, completionTokens = 120, cachedTokens = 1500
+        )
+    )
+    historyStore.appendStep(
+        traceTask.id,
+        HarnessStepEntry(
+            step = 1, kind = "tool", summary = "调用 screenshot({})",
+            detail = "工具：screenshot\n返回：data:image/jpeg;base64,AAAAAAAAAAAAAAAAAAAAAA==",
+            toolName = "screenshot", ok = true, durationMs = 420L
+        )
+    )
+    historyStore.appendStep(
+        traceTask.id,
+        HarnessStepEntry(
+            step = 2, kind = "tool", summary = "调用 input_text({\"text\":\"123456\"})",
+            detail = "工具：input_text\n参数：{\"text\":\"123456\",\"token\":\"mn_abcdefghijklmnop\"}\n状态：失败",
+            toolName = "input_text", ok = false, durationMs = 95L
+        )
+    )
+    historyStore.appendStep(
+        traceTask.id,
+        HarnessStepEntry(step = 2, kind = "note", summary = "上下文占用达到窗口的 75%，已自动压缩历史", detail = "window=128000")
+    )
+    val finishedTrace = historyStore.finishTask(
+        traceTask.id, ok = true, cancelled = false, finalText = "完成导出验证",
+        stepsUsedInRound = 2, promptTokensDelta = 2000, completionTokensDelta = 120
+    )!!
+    val traceReloaded = TaskHistoryStore.deserialize(TaskHistoryStore.serialize(listOf(finishedTrace))).single()
+    check(traceReloaded.steps.first().promptTokens == 2000 && traceReloaded.steps.first().cachedTokens == 1500)
+    check(traceReloaded.toMarkdown().contains("cache=1500"))
+    val traceFile = DebugTraceExporter.suggestedFileName(traceReloaded)
+    check(traceFile.startsWith("manoe-trace-") && traceFile.endsWith(".json"))
+    val tracePretty = DebugTraceExporter.exportPrettyJson(
+        traceReloaded,
+        DebugTraceEnv(
+            appVersion = "0.9.0", deviceModel = "TestPhone", manufacturer = "Test", androidSdk = 35,
+            screenWidth = 1080, screenHeight = 2400, securityPolicy = "balanced",
+            provider = "openai", model = "gpt-5", vision = true,
+            recentMcpCalls = listOf(McpCallLog(1000L, "default", "screenshot", true, 310L, "mn_secretToken123456"))
+        )
+    )
+    check(tracePretty.contains("\n  \"schema_version\": 1"))
+    check(!tracePretty.contains("superSecretToken12345"))
+    check(!tracePretty.contains("sk-secretKey1234567890"))
+    check(!tracePretty.contains("mn_abcdefghijklmnop"))
+    check(!tracePretty.contains("mn_secretToken123456"))
+    check(!tracePretty.contains("AAAAAAAAAAAAAAAAAAAAAA=="))
+    check(tracePretty.contains("123456")) // raw test input preserved
+    val parsedTrace = JsonCodec.parseObject(tracePretty)
+    val traceSummary = parsedTrace.objOrNull("summary")!!
+    check(traceSummary.intOrNull("llm_calls") == 1 && traceSummary.intOrNull("llm_duration_ms") == 1850)
+    check(traceSummary.intOrNull("tool_calls") == 2 && traceSummary.intOrNull("tool_errors") == 1)
+    check(traceSummary.intOrNull("cached_tokens") == 1500 && traceSummary.doubleOrNull("cache_hit_ratio") == 0.75)
+    check(traceSummary.intOrNull("compactions") == 1)
+    check((traceSummary.arrOrNull("tools_breakdown")?.size ?: 0) == 2)
+    check((traceSummary.arrOrNull("errors")?.size ?: 0) == 1)
+
+    // 10c. DebugTraceStore ZIP bundle: raw untruncated events, screenshots, and gesture/HUD diagnostics
+    val tmpDebugRoot = java.nio.file.Files.createTempDirectory("manoe-debug-test").toFile()
+    try {
+        val debugStore = DebugTraceStore(tmpDebugRoot, maxBundles = 2)
+        val session = debugStore.startSession(finishedTrace.id)
+        val rawPngBytes = byteArrayOf(137.toByte(), 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4)
+        val saved = session.saveFrame(1, 1, "screenshot", "image/png", java.util.Base64.getEncoder().encodeToString(rawPngBytes))
+        check(saved != null && saved.first == "frames/step001_01_screenshot.png" && saved.second == rawPngBytes.size)
+        session.recordEvent(
+            jObj(
+                "event" to "llm_turn",
+                "step" to 1,
+                "llm_ms" to 1850L,
+                "reasoning_content" to "完整原始思考内容".repeat(500)
+            )
+        )
+        session.recordGesture(
+            GestureDebugEvent(
+                timestampMs = 123456L,
+                op = "tap",
+                pkg = "com.game.demo",
+                width = 2400,
+                height = 1080,
+                rotation = 1,
+                surfaceBounds = Box(0, 0, 2400, 1080),
+                imeBounds = null,
+                gestureRect = Box(539, 399, 541, 401),
+                hud = HudPassThroughDebug(
+                    enabled = true, visible = true, attached = true,
+                    lpRect = Box(500, 350, 900, 500), screenRect = Box(500, 350, 900, 500),
+                    intersected = true, action = "moved", movedTo = 1404 to 60, waitMs = 61L
+                ),
+                strokes = listOf(TouchStroke(540, 400, 540, 400, 80)),
+                result = "completed",
+                totalMs = 135L
+            )
+        )
+        val zipOut = ByteArrayOutputStream()
+        val bundleStats = debugStore.writeZipBundle(
+            finishedTrace,
+            DebugTraceEnv(appVersion = "0.9.0", deviceModel = "TestPhone", androidSdk = 35),
+            zipOut
+        )
+        check(bundleStats.fileName.endsWith(".zip") && bundleStats.frameCount == 1 && bundleStats.rawEventCount == 1 && bundleStats.gestureCount == 1)
+        val entries = LinkedHashMap<String, ByteArray>()
+        java.util.zip.ZipInputStream(zipOut.toByteArray().inputStream()).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                entries[entry.name] = zis.readBytes()
+                zis.closeEntry()
+            }
+        }
+        check("trace.json" in entries && "frames/step001_01_screenshot.png" in entries)
+        check(entries["frames/step001_01_screenshot.png"]!!.contentEquals(rawPngBytes))
+        val zipTrace = JsonCodec.parseObject(String(entries["trace.json"]!!, Charsets.UTF_8))
+        check(zipTrace.intOrNull("schema_version") == 2)
+        val rawEvents = zipTrace.arrOrNull("raw_events")!!
+        check(rawEvents.size == 1 && (rawEvents[0] as JObj).str("reasoning_content").length == "完整原始思考内容".length * 500)
+        val gesturesArr = zipTrace.arrOrNull("gestures")!!
+        check(gesturesArr.size == 1)
+        val g0 = gesturesArr[0] as JObj
+        check(g0.objOrNull("screen")?.intOrNull("rotation") == 1)
+        check(g0.objOrNull("hud")?.strOrNull("action") == "moved")
+    } finally {
+        tmpDebugRoot.deleteRecursively()
+    }
 
     // 11. MiniHarness multi-turn continuation injects prior turns before new follow-up instruction
     val contReqs = ArrayList<String>()

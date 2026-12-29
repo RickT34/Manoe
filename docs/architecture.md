@@ -25,11 +25,22 @@
   │         XPath/脱敏)    +0-1000 Grid   点击涟漪/滑动轨迹/停止)     │
   │                └────────────┬────────────┘                      │
   │                             ▼                                   │
+  │          DeviceBackend → AndroidDeviceBackend                   │
   │                 Bridge (AccessibilityService)                   │
   │                             +                                   │
   │            Policy (    balanced     / full-access)             │
   └─────────────────────────────────────────────────────────────────┘
 ```
+
+## 适配新机型
+
+`McpEngine` 通过 `DeviceBackend.kt` 中的接口访问手机。Android 进程内直接传递 `TargetScreen`、`DeviceInfoSnapshot` 和 `CapturedFrame`。MCP 请求和响应的 JSON 转换留在协议层。
+
+- **设备配置**放在 `DeviceProfile.kt`。系统版本决定截屏模式，Android 11–13 走默认显示屏，Android 14+ 走窗口。厂商和品牌仅用于权限提示，未知品牌使用通用提示。新增差异时先确认 Android 版本和实际能力是否足以区分，再添加有实机依据的机型规则。
+- **Android 调用**由 `AndroidDeviceBackend.kt` 绑定当前无障碍服务、截止时间和取消检查。`AndroidDevice.geometry` 每次读取默认显示屏的实际尺寸和旋转方向。旋转或折叠后需要重新观察，旧坐标在派发前由 `Bridge` 复核。当前仅支持默认显示屏。
+- **窗口安全**由 `Bridge.kt` 和 `Policy.kt` 统一执行。截屏调度和画面校验使用同一个 `CaptureMode`。只有内部探测可以接受与窗口边界精确匹配的局部画面，输出图片仍需匹配整屏尺寸。厂商提示不改变权限、脱敏或窗口复核规则。
+
+适配时在 `app/test/DeviceTests.kt` 添加设备样本，在 `WindowTests.kt` 覆盖截屏边界和重试条件。运行 `bash app/build.sh` 与 `python3 tests/test_mcp_interop.py` 后，再在目标手机上核对旋转前后的 `device_info`、截屏尺寸、键盘遮挡和旧坐标拦截。性能验证应分别记录截屏、图像处理和手势完成耗时，JVM 合成图像测试只能衡量算法本身。
 
 ## 为什么把 MCP 作为内核？
 

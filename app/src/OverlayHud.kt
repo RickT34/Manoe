@@ -26,6 +26,8 @@ import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.concurrent.CountDownLatch
@@ -60,9 +62,12 @@ internal class OverlayHud(
     private var canvasView: HudCanvasView? = null
     private var cardRoot: LinearLayout? = null
     private var cardBox: LinearLayout? = null
+    private var miniBall: FrameLayout? = null
+    private var miniBallDot: View? = null
     private var cardLayoutParams: WindowManager.LayoutParams? = null
     private var dotView: View? = null
     private var titleView: TextView? = null
+    private var minimizeBtn: TextView? = null
     private var collapseBtn: TextView? = null
     private var pauseBtn: TextView? = null
     private var resumeBtn: TextView? = null
@@ -78,7 +83,7 @@ internal class OverlayHud(
     @Volatile private var enabled = true
     @Volatile private var attached = false
     @Volatile private var visible = false
-    private var gesturePassThrough = false
+    private var hiddenForGesture = false
     private var lastCardStyle: Int? = null
     @Volatile private var suppressWindowEventsUntilMs = 0L
 
@@ -91,6 +96,7 @@ internal class OverlayHud(
 
     private var aiActive = false
     private var collapsed = false
+    private var minimized = false
     private var finishedMode = false
     private var finishedTaskId: String? = null
     private var waitingUser = false
@@ -102,6 +108,9 @@ internal class OverlayHud(
     private var hasCustomPos = false
     private var relX = 0.5f
     private var relY = 0f
+    private var hasCustomBallPos = false
+    private var ballRelX = 1f
+    private var ballRelY = 0.18f
 
     private val autoHideRunnable = Runnable {
         if (!aiActive) hideImmediate()
@@ -113,6 +122,7 @@ internal class OverlayHud(
             val t = (SystemClock.uptimeMillis() % 1400L) / 1400f
             val alpha = 0.45f + 0.55f * (0.5f + 0.5f * sin(t * 2.0 * PI).toFloat())
             dotView?.alpha = alpha
+            miniBallDot?.alpha = alpha
             main.postDelayed(this, 60L)
         }
     }
@@ -145,6 +155,7 @@ internal class OverlayHud(
             replyInput?.setText("")
             setCardFocusable(false)
             ensureAttachedAndVisible()
+            if (minimized) setMinimized(false)
             updateCardViews()
         }
     }
@@ -166,6 +177,7 @@ internal class OverlayHud(
             }
             currentThought = prompt.trim().take(120)
             ensureAttachedAndVisible()
+            if (minimized) setMinimized(false)
             canvasView?.setBorderActive(false)
             updateCardViews()
         }
@@ -344,64 +356,236 @@ internal class OverlayHud(
         }
     }
 
-    private fun cardIntersects(targetBounds: Rect?): Boolean {
-        if (targetBounds == null) return true
-        val lp = cardLayoutParams ?: return true
-        val card = cardRoot ?: return true
+    private fun cardBoundsPair(): Pair<Box?, Box?> {
+        val card = cardRoot ?: return null to null
+        val lp = cardLayoutParams ?: return null to null
         val w = if (card.width > 0) card.width else lp.width
         val h = if (card.height > 0) card.height else dpx(120)
-        val pad = dpx(12)
-        val cardRect = Rect(lp.x - pad, lp.y - pad, lp.x + w + pad, lp.y + h + pad)
-        return Rect.intersects(cardRect, targetBounds)
+        val lpBox = Box(lp.x, lp.y, lp.x + w, lp.y + h)
+        val screenBox = if (card.isLaidOut) {
+            val xy = IntArray(2)
+            card.getLocationOnScreen(xy)
+            Box(xy[0], xy[1], xy[0] + w, xy[1] + h)
+        } else null
+        return lpBox to screenBox
     }
 
-    // Keep the same surface on screen. Only change InputDispatcher hit testing.
-    private fun setGesturePassThrough(enabled: Boolean) {
-        val lp = cardLayoutParams ?: return
+    private fun cardIntersects(targetBounds: Rect?): Boolean {
+        if (targetBounds == null) return true
+        val card = cardRoot ?: return true
+        val lp = cardLayoutParams ?: return true
+        if (!card.isLaidOut || card.isLayoutRequested) return true
+        val pad = dpx(12)
+        val w = if (card.width > 0) card.width else lp.width
+        val h = if (card.height > 0) card.height else dpx(120)
+        val lpRect = Rect(lp.x - pad, lp.y - pad, lp.x + w + pad, lp.y + h + pad)
+        val xy = IntArray(2)
+        card.getLocationOnScreen(xy)
+        val screenRect = Rect(xy[0] - pad, xy[1] - pad, xy[0] + w + pad, xy[1] + h + pad)
+        return Rect.intersects(lpRect, targetBounds) || Rect.intersects(screenRect, targetBounds)
+    }
+
+    private fun cardFlags(focusable: Boolean): Int {
+        val focusFlags = if (focusable) {
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        } else WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+        return focusFlags or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+    }
+
+    private fun ballSizePx(): Int = dpx(46)
+
+    private fun computeBallPosition(screenW: Int, screenH: Int, size: Int): Pair<Int, Int> {
+        val marginX = dpx(12)
+        val minX = marginX
+        val maxX = max(minX, screenW - size - marginX)
+        val minY = statusBarHeight() + dpx(6)
+        val maxY = max(minY, screenH - size - dpx(18))
+        if (!hasCustomBallPos) {
+            val lp = cardLayoutParams
+            val curY = lp?.y ?: minY
+            val curCenterX = if (lp != null) lp.x + max(lp.width, size) / 2 else screenW
+            val x = if (curCenterX < screenW / 2) minX else maxX
+            return x to curY.coerceIn(minY, maxY)
+        }
+        val x = (minX + ((maxX - minX) * ballRelX)).toInt().coerceIn(minX, maxX)
+        val y = (minY + ((maxY - minY) * ballRelY)).toInt().coerceIn(minY, maxY)
+        return x to y
+    }
+
+    private fun setMinimized(value: Boolean) {
+        if (minimized == value) return
+        minimized = value
+        if (value) setCardFocusable(false)
+        cardBox?.visibility = if (value) View.GONE else View.VISIBLE
+        miniBall?.visibility = if (value) View.VISIBLE else View.GONE
         val card = cardRoot ?: return
-        if (gesturePassThrough == enabled) return
-        val oldFlags = lp.flags
-        val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-        lp.flags = if (enabled) oldFlags or flag else oldFlags and flag.inv()
+        val lp = cardLayoutParams ?: return
+        if (!attached) return
+        val (screenW, screenH) = screenSize()
+        if (value) {
+            val size = ballSizePx()
+            val (bx, by) = computeBallPosition(screenW, screenH, size)
+            lp.width = size
+            lp.height = size
+            lp.x = bx
+            lp.y = by
+        } else {
+            val cardW = computeCardWidth(screenW, screenH)
+            val cardH = max(cardBox?.height ?: 0, dpx(90))
+            val (cx, cy) = computeCardPosition(screenW, screenH, cardW, cardH)
+            lp.width = cardW
+            lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+            lp.x = cx
+            lp.y = cy
+        }
         markSelfWindowMutation()
-        try {
-            wm.updateViewLayout(card, lp)
-            gesturePassThrough = enabled
-        } catch (e: RuntimeException) {
-            lp.flags = oldFlags
-            throw e
+        runCatching { wm.updateViewLayout(card, lp) }
+    }
+
+    private fun moveCardTo(nx: Int, ny: Int, minX: Int, maxX: Int, minY: Int, maxY: Int) {
+        val card = cardRoot ?: return
+        val lp = cardLayoutParams ?: return
+        lp.x = nx
+        lp.y = ny
+        val rx = if (maxX > minX) (nx - minX).toFloat() / (maxX - minX) else 0.5f
+        val ry = if (maxY > minY) (ny - minY).toFloat() / (maxY - minY) else 0f
+        if (minimized) {
+            hasCustomBallPos = true
+            ballRelX = rx
+            ballRelY = ry
+        } else {
+            hasCustomPos = true
+            relX = rx
+            relY = ry
+        }
+        markSelfWindowMutation()
+        wm.updateViewLayout(card, lp)
+    }
+
+    private fun setCardHiddenForGesture(hide: Boolean) {
+        hiddenForGesture = hide
+        val card = cardRoot ?: return
+        val targetVis = if (hide) View.GONE else if (visible) View.VISIBLE else View.GONE
+        if (card.visibility != targetVis) {
+            markSelfWindowMutation()
+            card.visibility = targetVis
         }
     }
 
-    internal fun <T> withGesturePassThrough(targetBounds: Rect?, block: () -> T): T {
-        if (!enabled) return block()
+    internal fun <T> withGesturePassThrough(
+        targetBounds: Rect?,
+        onDebug: ((HudPassThroughDebug) -> Unit)? = null,
+        block: () -> T
+    ): T {
+        if (!enabled) {
+            onDebug?.invoke(HudPassThroughDebug(enabled = false, visible = visible, attached = attached))
+            return block()
+        }
         val ready = CountDownLatch(1)
-        var failed = false
+        val failed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val hidTemporarily = java.util.concurrent.atomic.AtomicBoolean(false)
+        val t0 = SystemClock.elapsedRealtime()
+        val debugRef = java.util.concurrent.atomic.AtomicReference(
+            HudPassThroughDebug(enabled = true, visible = visible, attached = attached)
+        )
         val prepare = Runnable {
-            if (!visible || !attached || !cardIntersects(targetBounds)) {
+            val (lpBox, screenBox) = cardBoundsPair()
+            val hits = visible && attached && cardIntersects(targetBounds)
+            if (!hits) {
+                debugRef.set(
+                    HudPassThroughDebug(
+                        enabled = true, visible = visible, attached = attached,
+                        lpRect = lpBox, screenRect = screenBox, intersected = false,
+                        action = "none", waitMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                    )
+                )
                 ready.countDown()
                 return@Runnable
             }
             try {
-                setGesturePassThrough(true)
-                // Wait for the layout traversal to publish the new window flags.
-                main.postDelayed({ ready.countDown() }, 32L)
+                val card = cardRoot
+                val lp = cardLayoutParams
+                var dodge: Pair<Int, Int>? = null
+                var minX = 0
+                var maxX = 0
+                var minY = 0
+                var maxY = 0
+                if (card != null && lp != null && targetBounds != null) {
+                    val (screenW, screenH) = screenSize()
+                    val cardW = if (card.width > 0) card.width else lp.width
+                    val cardH = if (card.height > 0) card.height else dpx(120)
+                    val marginX = dpx(12)
+                    minX = marginX
+                    maxX = max(minX, screenW - cardW - marginX)
+                    minY = statusBarHeight() + dpx(6)
+                    maxY = max(minY, screenH - cardH - dpx(18))
+                    val pad = dpx(18)
+                    val avoid = Frame(
+                        targetBounds.left - pad,
+                        targetBounds.top - pad,
+                        targetBounds.right + pad,
+                        targetBounds.bottom + pad
+                    )
+                    dodge = findHudDodgePosition(lp.x, lp.y, cardW, cardH, minX, maxX, minY, maxY, avoid)
+                }
+                if (dodge != null) {
+                    moveCardTo(dodge.first, dodge.second, minX, maxX, minY, maxY)
+                    // Give WindowManager / InputDispatcher time to commit the new card position.
+                    main.postDelayed({
+                        debugRef.set(
+                            HudPassThroughDebug(
+                                enabled = true, visible = visible, attached = attached,
+                                lpRect = lpBox, screenRect = screenBox, intersected = true,
+                                action = "moved", movedTo = dodge,
+                                waitMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                            )
+                        )
+                        ready.countDown()
+                    }, 60L)
+                } else {
+                    hidTemporarily.set(true)
+                    setCardHiddenForGesture(true)
+                    // Give WindowManager / InputDispatcher time to drop the hidden card from hit-testing.
+                    main.postDelayed({
+                        debugRef.set(
+                            HudPassThroughDebug(
+                                enabled = true, visible = visible, attached = attached,
+                                lpRect = lpBox, screenRect = screenBox, intersected = true,
+                                action = "hidden",
+                                waitMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                            )
+                        )
+                        ready.countDown()
+                    }, 64L)
+                }
             } catch (_: RuntimeException) {
-                failed = true
+                failed.set(true)
+                debugRef.set(
+                    HudPassThroughDebug(
+                        enabled = true, visible = visible, attached = attached,
+                        lpRect = lpBox, screenRect = screenBox, intersected = true,
+                        action = "failed", waitMs = (SystemClock.elapsedRealtime() - t0).coerceAtLeast(0L)
+                    )
+                )
                 ready.countDown()
             }
         }
         check(Looper.myLooper() != Looper.getMainLooper())
         main.post(prepare)
         try {
-            if (!ready.await(250L, TimeUnit.MILLISECONDS) || failed) {
+            if (!ready.await(300L, TimeUnit.MILLISECONDS) || failed.get()) {
+                onDebug?.invoke(debugRef.get())
                 throw Rejected("not_ready", "overlay_busy")
             }
+            onDebug?.invoke(debugRef.get())
             return block()
         } finally {
-            main.post {
-                if (gesturePassThrough) {
-                    runCatching { setGesturePassThrough(false) }.onFailure { hideImmediate() }
+            if (hidTemporarily.get()) {
+                main.post {
+                    if (hiddenForGesture) {
+                        runCatching { setCardHiddenForGesture(false) }.onFailure { hideImmediate() }
+                    }
                 }
             }
         }
@@ -413,15 +597,29 @@ internal class OverlayHud(
             val lp = cardLayoutParams
             if (!attached || card == null || lp == null) return@post
             val (w, h) = screenSize()
-            val nextW = computeCardWidth(w, h)
-            val cardH = max(card.height, dpx(64))
-            val (nx, ny) = computeCardPosition(w, h, nextW, cardH)
-            if (lp.width != nextW || lp.x != nx || lp.y != ny) {
-                lp.width = nextW
-                lp.x = nx
-                lp.y = ny
-                markSelfWindowMutation()
-                runCatching { wm.updateViewLayout(card, lp) }
+            if (minimized) {
+                val size = ballSizePx()
+                val (nx, ny) = computeBallPosition(w, h, size)
+                if (lp.width != size || lp.height != size || lp.x != nx || lp.y != ny) {
+                    lp.width = size
+                    lp.height = size
+                    lp.x = nx
+                    lp.y = ny
+                    markSelfWindowMutation()
+                    runCatching { wm.updateViewLayout(card, lp) }
+                }
+            } else {
+                val nextW = computeCardWidth(w, h)
+                val cardH = max(card.height, dpx(64))
+                val (nx, ny) = computeCardPosition(w, h, nextW, cardH)
+                if (lp.width != nextW || lp.height != WindowManager.LayoutParams.WRAP_CONTENT || lp.x != nx || lp.y != ny) {
+                    lp.width = nextW
+                    lp.height = WindowManager.LayoutParams.WRAP_CONTENT
+                    lp.x = nx
+                    lp.y = ny
+                    markSelfWindowMutation()
+                    runCatching { wm.updateViewLayout(card, lp) }
+                }
             }
             canvasView?.invalidate()
         }
@@ -455,7 +653,8 @@ internal class OverlayHud(
     private fun removeViewsLocked() {
         if (!attached) return
         attached = false
-        gesturePassThrough = false
+        hiddenForGesture = false
+        minimized = false
         lastCardStyle = null
         markSelfWindowMutation()
         canvasView?.let { runCatching { wm.removeViewImmediate(it) } }
@@ -463,9 +662,12 @@ internal class OverlayHud(
         canvasView = null
         cardRoot = null
         cardBox = null
+        miniBall = null
+        miniBallDot = null
         cardLayoutParams = null
         dotView = null
         titleView = null
+        minimizeBtn = null
         collapseBtn = null
         pauseBtn = null
         resumeBtn = null
@@ -561,7 +763,7 @@ internal class OverlayHud(
 
         val card = buildFloatingCard()
         card.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
-            if (hasCustomPos && bottom - top != oldBottom - oldTop) {
+            if (!minimized && hasCustomPos && bottom - top != oldBottom - oldTop) {
                 val lp = cardLayoutParams ?: return@addOnLayoutChangeListener
                 val (_, screenH) = screenSize()
                 val limit = max(statusBarHeight() + dpx(6), screenH - (bottom - top) - dpx(18))
@@ -576,8 +778,7 @@ internal class OverlayHud(
             cardW,
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            cardFlags(cardFocusable),
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -616,17 +817,9 @@ internal class OverlayHud(
         val card = cardRoot
         val lp = cardLayoutParams
         if (attached && card != null && lp != null) {
-            val focusFlags = if (focusable) {
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                    WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            } else {
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-            }
-            val nextFlags = if (gesturePassThrough) focusFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else focusFlags
-            if (lp.flags != nextFlags) {
-                lp.flags = nextFlags
+            val focusFlags = cardFlags(focusable)
+            if (lp.flags != focusFlags) {
+                lp.flags = focusFlags
                 markSelfWindowMutation()
                 runCatching { wm.updateViewLayout(card, lp) }
             }
@@ -708,9 +901,17 @@ internal class OverlayHud(
                         if (lp.x != nextX || lp.y != nextY) {
                             lp.x = nextX
                             lp.y = nextY
-                            hasCustomPos = true
-                            relX = if (maxX > minX) (nextX - minX).toFloat() / (maxX - minX) else 0.5f
-                            relY = if (maxY > minY) (nextY - minY).toFloat() / (maxY - minY) else 0f
+                            val rx = if (maxX > minX) (nextX - minX).toFloat() / (maxX - minX) else 0.5f
+                            val ry = if (maxY > minY) (nextY - minY).toFloat() / (maxY - minY) else 0f
+                            if (minimized) {
+                                hasCustomBallPos = true
+                                ballRelX = rx
+                                ballRelY = ry
+                            } else {
+                                hasCustomPos = true
+                                relX = rx
+                                relY = ry
+                            }
                             markSelfWindowMutation()
                             runCatching { wm.updateViewLayout(this, lp) }
                         }
@@ -784,6 +985,22 @@ internal class OverlayHud(
         }
         titleView = title
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+
+        val minimize = TextView(service).apply {
+            text = "—"
+            textSize = 11.5f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.TEXT_SECONDARY)
+            gravity = Gravity.CENTER
+            setPadding(dpx(7), dpx(3), dpx(7), dpx(3))
+            background = pillDrawable(0x66172B38.toInt(), 8f, 0x662B4A5E.toInt(), 1f)
+            contentDescription = "最小化为悬浮球"
+            setOnClickListener { setMinimized(true) }
+        }
+        minimizeBtn = minimize
+        header.addView(minimize, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            marginStart = dpx(6)
+        })
 
         val collapse = TextView(service).apply {
             text = "▾"
@@ -984,12 +1201,61 @@ internal class OverlayHud(
         })
 
         outer.addView(box, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        // Minimized floating ball (compact 46dp icon orb; tap to restore full card, drag to reposition)
+        val ballSize = ballSizePx()
+        val ball = FrameLayout(service).apply {
+            elevation = dp(10f)
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(0xEB0C1A23.toInt())
+                setStroke(dpx(2), 0xCC34D399.toInt())
+            }
+            contentDescription = "展开 Manoe 浮窗"
+            visibility = View.GONE
+            setOnClickListener { setMinimized(false) }
+        }
+        val iconResId = service.resources.getIdentifier("mark", "drawable", service.packageName)
+        if (iconResId != 0) {
+            val icon = ImageView(service).apply {
+                setImageResource(iconResId)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            ball.addView(icon, FrameLayout.LayoutParams(dpx(24), dpx(24), Gravity.CENTER))
+        } else {
+            val fallbackLabel = TextView(service).apply {
+                text = "M"
+                textSize = 16f
+                typeface = Typeface.DEFAULT_BOLD
+                setTextColor(Palette.EMERALD)
+                gravity = Gravity.CENTER
+            }
+            ball.addView(fallbackLabel, FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER))
+        }
+        val ballDot = View(service).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Palette.EMERALD)
+                setStroke(dpx(1), 0xFF0C1A23.toInt())
+            }
+        }
+        miniBallDot = ballDot
+        ball.addView(
+            ballDot,
+            FrameLayout.LayoutParams(dpx(9), dpx(9), Gravity.TOP or Gravity.END).apply {
+                topMargin = dpx(4)
+                marginEnd = dpx(4)
+            }
+        )
+        miniBall = ball
+        outer.addView(ball, LinearLayout.LayoutParams(ballSize, ballSize))
         return outer
     }
 
     private fun updateCardViews() {
         if (titleView?.text != currentTitle) titleView?.text = currentTitle
         val hasThought = currentThought.isNotBlank()
+        minimizeBtn?.visibility = if (!waitingUser) View.VISIBLE else View.GONE
         collapseBtn?.visibility = if (hasThought && !waitingUser && !finishedMode) View.VISIBLE else View.GONE
         val collapseIcon = if (collapsed) "▸" else "▾"
         if (collapseBtn?.text != collapseIcon) collapseBtn?.text = collapseIcon
@@ -1020,6 +1286,11 @@ internal class OverlayHud(
             pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
         }
         cardBox?.background = pillDrawable(0xEB0C1A23.toInt(), 15f, borderStroke, 1.4f)
+        miniBall?.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(0xEB0C1A23.toInt())
+            setStroke(dpx(2), borderStroke)
+        }
         thoughtAccentBar?.background = pillDrawable(
             if (waitingUser || pausePending) Palette.AMBER else Palette.EMERALD,
             2f,
@@ -1032,14 +1303,17 @@ internal class OverlayHud(
         } else {
             pillDrawable(0xD9DC2626.toInt(), 8f, 0xFFF87171.toInt(), 1f)
         }
-        (dotView?.background as? GradientDrawable)?.setColor(
-            when {
-                waitingUser || pausePending -> Palette.AMBER
-                finishedMode -> Palette.EMERALD_DARK
-                else -> Palette.EMERALD
-            }
-        )
-        if (finishedMode) dotView?.alpha = 1f
+        val dotColor = when {
+            waitingUser || pausePending -> Palette.AMBER
+            finishedMode -> Palette.EMERALD_DARK
+            else -> Palette.EMERALD
+        }
+        (dotView?.background as? GradientDrawable)?.setColor(dotColor)
+        (miniBallDot?.background as? GradientDrawable)?.setColor(dotColor)
+        if (finishedMode) {
+            dotView?.alpha = 1f
+            miniBallDot?.alpha = 1f
+        }
     }
 
     private fun pillDrawable(fill: Int, radiusDp: Float, stroke: Int, strokeDp: Float): GradientDrawable =

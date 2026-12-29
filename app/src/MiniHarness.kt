@@ -634,7 +634,8 @@ internal data class LlmConfig(
         append("- Use editor_action to submit forms. If the keyboard covers a button, dismiss it with key(key='back').\n")
         if (vision) {
             append("- Use the current snapshot's listed T ID with click(snapshot_id=..., target_id=...) even if undrawn. Skip redundant screenshots and zoom. Older frames are for comparison only.\n")
-            append("- Only for missing controls or a missed tap (no_visual_change or misplaced marker), reuse screenshot(snapshot_id=..., annotate=true) or zoom with region and grid=true to correct it.\n")
+            append("- Only for missing controls or an uncertain tap, reuse screenshot(snapshot_id=..., annotate=true) for labels or zoom with region. Use the new snapshot's IDs.\n")
+            append("- Verify the expected result before repeating a tap. no_visual_change can miss small updates. Inspect changed_regions with screenshot(snapshot_id=..., region=...) in image pixels. Animation alone does not confirm success.\n")
         } else {
             append("- Vision is disabled. Read ui_tree(compact=true) or find, then use selectors. Do not request image observations.\n")
         }
@@ -761,7 +762,10 @@ internal data class HarnessStepEntry(
     val toolName: String = "",
     val ok: Boolean = true,
     val durationMs: Long = 0L,
-    val timestampMs: Long = System.currentTimeMillis()
+    val timestampMs: Long = System.currentTimeMillis(),
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cachedTokens: Int = 0
 )
 
 internal data class HarnessRunResult(
@@ -782,7 +786,9 @@ internal class MiniHarness(
     private val onThought: (step: Int, snippet: String) -> Unit = { _, _ -> },
     private val onPauseState: ((step: Int, message: String, fromAskUser: Boolean, resume: (String) -> Unit) -> Unit)? = null,
     private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
-    private val reviewTool: (String, JObj, () -> JObj) -> JObj = { _, _, call -> call() }
+    private val reviewTool: (String, JObj, () -> JObj) -> JObj = { _, _, call -> call() },
+    private val onDebugEvent: (JObj) -> Unit = {},
+    private val onDebugImage: (step: Int, seq: Int, toolName: String, mime: String, dataBase64: String) -> Pair<String, Int>? = { _, _, _, _, _ -> null }
 ) {
     private val cancelled = AtomicBoolean(false)
     internal val stopping get() = cancelled.get()
@@ -840,6 +846,17 @@ internal class MiniHarness(
         val initialUserMsg = if (preflight.isNotEmpty()) "$trimmedGoal\n\n$preflight" else trimmedGoal
         val context = TurnContext(trimmedGoal, messages.size)
         messages.add(jObj("role" to "user", "content" to initialUserMsg))
+        runCatching {
+            onDebugEvent(
+                jObj(
+                    "event" to "run_start",
+                    "goal" to trimmedGoal,
+                    "prior_turns" to completedTurns.size,
+                    "preflight" to preflight,
+                    "initial_package" to initialPkg
+                )
+            )
+        }
 
         val maxSteps = config.maxSteps.coerceAtLeast(0)
         val asyncWindow = AtomicInteger(0)
@@ -910,22 +927,43 @@ internal class MiniHarness(
                         "摘要不可用，已使用本地记录" else "已生成历史摘要"))
                     summary
                 }
+                val beforeCompactMsgs = messages.size
+                val beforeCompactTokens = ContextCompactor.effectiveTokens(
+                    messages, observedPromptTokens, observedAtMsgCount, estimatedToolTokens
+                )
                 if (compact(effectiveContextWindow, false)) {
+                    val afterCompactTokens = estimatedToolTokens + ContextCompactor.estimateTokens(messages)
                     observedPromptTokens = 0
                     observedAtMsgCount = 0
+                    runCatching {
+                        onDebugEvent(
+                            jObj(
+                                "event" to "compaction",
+                                "step" to step,
+                                "context_window" to effectiveContextWindow,
+                                "messages_before" to beforeCompactMsgs,
+                                "messages_after" to messages.size,
+                                "tokens_before_est" to beforeCompactTokens,
+                                "tokens_after_est" to afterCompactTokens
+                            )
+                        )
+                    }
                     onProgress(
                         HarnessStepEntry(
                             step,
                             "note",
-                            "上下文占用达到窗口的 75%，已自动压缩历史"
+                            "上下文占用达到窗口的 75%，已自动压缩历史",
+                            detail = "window=$effectiveContextWindow, messages $beforeCompactMsgs->${messages.size}, est_tokens $beforeCompactTokens->$afterCompactTokens"
                         )
                     )
                 }
                 onProgress(HarnessStepEntry(step, "think", "$stepLabel：请求模型决策…"))
 
+                val llmStartMs = System.currentTimeMillis()
                 val (resp, updatedWindow, compactedOnRetry) = postChatWithRetry(
                     messages, tools, step, effectiveContextWindow
                 ) { window -> compact(window, true) }
+                val llmMs = (System.currentTimeMillis() - llmStartMs).coerceAtLeast(0L)
                 effectiveContextWindow = updatedWindow
                 if (compactedOnRetry) {
                     observedPromptTokens = 0
@@ -937,6 +975,14 @@ internal class MiniHarness(
                 } ?: 0
                 val completionTokens = usage?.let { u ->
                     u.intOrNull("completion_tokens") ?: u.intOrNull("output_tokens")
+                } ?: 0
+                val cachedTokens = usage?.let { u ->
+                    runCatching {
+                        u.objOrNull("prompt_tokens_details")?.intOrNull("cached_tokens")
+                            ?: u.objOrNull("input_tokens_details")?.intOrNull("cached_tokens")
+                            ?: u.intOrNull("prompt_cache_hit_tokens")
+                            ?: u.intOrNull("cache_read_input_tokens")
+                    }.getOrNull()
                 } ?: 0
                 if (promptTokens > 0) {
                     observedPromptTokens = promptTokens
@@ -978,11 +1024,40 @@ internal class MiniHarness(
                     assistantRecord.put("tool_calls", toolCalls)
                 }
                 messages.add(assistantRecord)
+                runCatching {
+                    val ev = jObj(
+                        "event" to "llm_turn",
+                        "step" to step,
+                        "llm_ms" to llmMs,
+                        "context_window" to effectiveContextWindow,
+                        "message_count" to messages.size,
+                        "compacted_on_retry" to compactedOnRetry,
+                        "prompt_tokens" to promptTokens,
+                        "completion_tokens" to completionTokens,
+                        "cached_tokens" to cachedTokens,
+                        "assistant_text" to assistantText,
+                        "reasoning_content" to reasoningText
+                    )
+                    if (toolCalls != null && toolCalls.size > 0) ev.put("tool_calls", toolCalls)
+                    onDebugEvent(ev)
+                }
 
                 if (toolCalls == null || toolCalls.size == 0) {
                     val doneText = assistantText.ifEmpty { "任务已完成。" }
                     val doneSnippet = ThoughtSummarizer.extractOpeningSnippet(doneText, 96).ifEmpty { doneText.take(96) }
-                    onProgress(HarnessStepEntry(step, "done", doneSnippet, detail = doneText, ok = true))
+                    onProgress(
+                        HarnessStepEntry(
+                            step = step,
+                            kind = "done",
+                            summary = doneSnippet,
+                            detail = doneText,
+                            ok = true,
+                            durationMs = llmMs,
+                            promptTokens = promptTokens,
+                            completionTokens = completionTokens,
+                            cachedTokens = cachedTokens
+                        )
+                    )
                     return finishResult(true, doneText)
                 }
 
@@ -1000,7 +1075,30 @@ internal class MiniHarness(
                         assistantText.ifBlank { reasoningText },
                         110
                     ).ifEmpty { fullNoteDetail.take(110) }
-                    onProgress(HarnessStepEntry(step, "note", noteSummary, detail = fullNoteDetail.take(3000)))
+                    onProgress(
+                        HarnessStepEntry(
+                            step = step,
+                            kind = "note",
+                            summary = noteSummary,
+                            detail = fullNoteDetail.take(TaskHistoryStore.MAX_DETAIL_CHARS),
+                            durationMs = llmMs,
+                            promptTokens = promptTokens,
+                            completionTokens = completionTokens,
+                            cachedTokens = cachedTokens
+                        )
+                    )
+                } else if (llmMs > 0L || promptTokens > 0 || completionTokens > 0) {
+                    onProgress(
+                        HarnessStepEntry(
+                            step = step,
+                            kind = "note",
+                            summary = "模型决策（${toolCalls.size} 项操作）",
+                            durationMs = llmMs,
+                            promptTokens = promptTokens,
+                            completionTokens = completionTokens,
+                            cachedTokens = cachedTokens
+                        )
+                    )
                 }
 
                 val observations = JArr()
@@ -1122,13 +1220,45 @@ internal class MiniHarness(
                         }
                     }
 
+                    val savedImage = if (imagePair != null) {
+                        runCatching {
+                            onDebugImage(step, i + 1, fnName, imagePair.first, imagePair.second)
+                        }.getOrNull()
+                    } else null
+
+                    runCatching {
+                        val ev = jObj(
+                            "event" to "tool_call",
+                            "step" to step,
+                            "seq" to (i + 1),
+                            "call_id" to callId,
+                            "tool_name" to fnName,
+                            "arguments" to argsObj,
+                            "ok" to !isToolError,
+                            "duration_ms" to toolMs,
+                            "tool_text" to toolText
+                        )
+                        if (structured != null) ev.put("structured", structured)
+                        if (imagePair != null) {
+                            ev.put("image_mime", imagePair.first)
+                            ev.put("image_bytes", savedImage?.second ?: (imagePair.second.length * 3 / 4))
+                            savedImage?.first?.let { ev.put("image_file", it) }
+                        }
+                        onDebugEvent(ev)
+                    }
+
                     val toolDetail = buildString {
                         append("工具：").append(fnName).append('\n')
                         append("参数：").append(JsonCodec.stringify(argsObj).take(800)).append('\n')
                         append("状态：").append(if (isToolError) "失败" else "成功")
                         append(" · ").append(toolMs).append("ms\n")
-                        append("返回：\n").append(toolText.take(2000))
-                        if (imagePair != null) append("\n[已附带屏幕截图]")
+                        append("返回：\n").append(toolText.take(3200))
+                        if (imagePair != null) {
+                            val approxKb = (imagePair.second.length * 3L / 4L + 512L) / 1024L
+                            append("\n[已附带屏幕截图 ").append(imagePair.first).append(" ~").append(approxKb).append("KB")
+                            savedImage?.first?.let { append(" · ").append(it) }
+                            append(']')
+                        }
                     }
                     onProgress(
                         HarnessStepEntry(

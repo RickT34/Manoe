@@ -1,6 +1,10 @@
 package io.manoe.agent
 
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 
 internal data class TaskStepDetail(
     val step: Int,
@@ -10,7 +14,10 @@ internal data class TaskStepDetail(
     val toolName: String = "",
     val ok: Boolean = true,
     val durationMs: Long = 0L,
-    val timestampMs: Long = 0L
+    val timestampMs: Long = 0L,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val cachedTokens: Int = 0
 ) {
     fun toJson(): JObj = jObj(
         "step" to step,
@@ -21,7 +28,11 @@ internal data class TaskStepDetail(
         "ok" to ok,
         "duration_ms" to durationMs,
         "timestamp_ms" to timestampMs
-    )
+    ).also { obj ->
+        if (promptTokens > 0) obj.put("prompt_tokens", promptTokens)
+        if (completionTokens > 0) obj.put("completion_tokens", completionTokens)
+        if (cachedTokens > 0) obj.put("cached_tokens", cachedTokens)
+    }
 
     companion object {
         fun fromJson(obj: JObj): TaskStepDetail = TaskStepDetail(
@@ -32,7 +43,10 @@ internal data class TaskStepDetail(
             toolName = obj.strOrNull("tool_name").orEmpty(),
             ok = obj.boolOrNull("ok") ?: true,
             durationMs = (obj["duration_ms"] as? Number)?.toLong() ?: 0L,
-            timestampMs = (obj["timestamp_ms"] as? Number)?.toLong() ?: 0L
+            timestampMs = (obj["timestamp_ms"] as? Number)?.toLong() ?: 0L,
+            promptTokens = obj.intOrNull("prompt_tokens") ?: 0,
+            completionTokens = obj.intOrNull("completion_tokens") ?: 0,
+            cachedTokens = obj.intOrNull("cached_tokens") ?: 0
         )
     }
 }
@@ -98,7 +112,18 @@ internal data class TaskRecord(
         append("\n## 最终输出\n\n")
         append(finalText.ifBlank { "（无）" }).append("\n\n## 执行轨迹\n\n")
         for (s in steps) {
-            append("### 第 ").append(s.step).append(" 步 · ").append(s.summary).append('\n')
+            append("### 第 ").append(s.step).append(" 步 · ").append(s.summary)
+            val meta = ArrayList<String>(3)
+            if (s.durationMs > 0L) meta.add("${s.durationMs}ms")
+            if (s.promptTokens > 0 || s.completionTokens > 0) {
+                val tok = buildString {
+                    append("${s.promptTokens}↑/${s.completionTokens}↓")
+                    if (s.cachedTokens > 0) append(" cache=${s.cachedTokens}")
+                }
+                meta.add(tok)
+            }
+            if (meta.isNotEmpty()) append(" (").append(meta.joinToString(", ")).append(")")
+            append('\n')
             if (s.detail.isNotBlank()) {
                 append("```text\n").append(s.detail).append("\n```\n")
             }
@@ -176,9 +201,9 @@ internal class TaskHistoryStore(
 ) {
     companion object {
         const val MAX_RECORDS = 100
-        const val MAX_STEPS_PER_TASK = 150
+        const val MAX_STEPS_PER_TASK = 250
         const val MAX_TURNS_PER_TASK = 24
-        const val MAX_DETAIL_CHARS = 3_000
+        const val MAX_DETAIL_CHARS = 4_500
         const val MAX_FINAL_CHARS = 24_000
 
         fun serialize(records: List<TaskRecord>): String {
@@ -330,7 +355,10 @@ internal class TaskHistoryStore(
             toolName = entry.toolName,
             ok = entry.ok,
             durationMs = entry.durationMs,
-            timestampMs = now
+            timestampMs = now,
+            promptTokens = entry.promptTokens,
+            completionTokens = entry.completionTokens,
+            cachedTokens = entry.cachedTokens
         )
         val nextSteps = (prev.steps + stepDetail).takeLast(MAX_STEPS_PER_TASK)
         val nextStepsUsed = maxOf(prev.stepsUsed, stepDetail.step)
@@ -443,4 +471,276 @@ internal class TaskHistoryStore(
         if (rec.steps.any { it.summary.lowercase().contains(q) || it.toolName.lowercase().contains(q) }) return true
         return false
     }
+}
+
+internal data class DebugTraceEnv(
+    val appVersion: String = McpEngine.VERSION,
+    val deviceModel: String = "",
+    val manufacturer: String = "",
+    val androidSdk: Int = 0,
+    val screenWidth: Int = 0,
+    val screenHeight: Int = 0,
+    val securityPolicy: String = SecurityPolicy.BALANCED.wire,
+    val overlayEnabled: Boolean = true,
+    val accessibilityReady: Boolean = false,
+    val provider: String = "",
+    val model: String = "",
+    val vision: Boolean = true,
+    val maxSteps: Int = 0,
+    val configuredContextWindow: Int = 0,
+    val customSystemPrompt: Boolean = false,
+    val recentMcpCalls: List<McpCallLog> = emptyList()
+)
+
+internal object DebugTraceExporter {
+    const val SCHEMA_VERSION = 1
+
+    private val BEARER_RE = Regex("(?i)Bearer\\s+[A-Za-z0-9._\\-+/=]{8,}")
+    private val MANOE_TOKEN_RE = Regex("mn_[A-Za-z0-9_\\-]{12,}")
+    private val OPENAI_KEY_RE = Regex("sk-[A-Za-z0-9_\\-]{12,}")
+    private val API_KEY_FIELD_RE = Regex("(?i)(\"(?:api_key|authorization)\"\\s*:\\s*\")[^\"]*(\")")
+    private val DATA_IMAGE_RE = Regex("data:image/[a-zA-Z0-9.+\\-]+;base64,[A-Za-z0-9+/=]{16,}")
+
+    private fun formatIsoUtc(ms: Long): String {
+        val fmt = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+        fmt.timeZone = TimeZone.getTimeZone("UTC")
+        return fmt.format(Date(ms))
+    }
+
+    fun suggestedFileName(record: TaskRecord, nowMs: Long = System.currentTimeMillis()): String {
+        val fmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
+        val ts = fmt.format(Date(if (record.sortTimeMs > 0L) record.sortTimeMs else nowMs))
+        val safeId = record.id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(24).ifEmpty { "trace" }
+        return "manoe-trace-$ts-$safeId.json"
+    }
+
+    fun sanitizeText(raw: String): String {
+        if (raw.isEmpty()) return ""
+        var text = raw
+        text = BEARER_RE.replace(text, "Bearer [redacted]")
+        text = MANOE_TOKEN_RE.replace(text, "mn_[redacted]")
+        text = OPENAI_KEY_RE.replace(text, "sk-[redacted]")
+        text = API_KEY_FIELD_RE.replace(text, "$1[redacted]$2")
+        text = DATA_IMAGE_RE.replace(text, "data:image/[redacted]")
+        return text
+    }
+
+    private data class ToolStatsAcc(
+        var calls: Int = 0,
+        var errors: Int = 0,
+        var totalMs: Long = 0L,
+        var maxMs: Long = 0L
+    )
+
+    fun buildTrace(
+        record: TaskRecord,
+        env: DebugTraceEnv = DebugTraceEnv(),
+        exportedAtMs: Long = System.currentTimeMillis()
+    ): JObj {
+        val baseTimeMs = record.startedAtMs.takeIf { it > 0L }
+            ?: record.steps.firstOrNull { it.timestampMs > 0L }?.timestampMs
+            ?: exportedAtMs
+
+        var llmCalls = 0
+        var llmDurationMs = 0L
+        var maxLlmMs = 0L
+        var toolCalls = 0
+        var toolErrors = 0
+        var toolDurationMs = 0L
+        var maxToolMs = 0L
+        var stepPromptTokens = 0
+        var stepCompletionTokens = 0
+        var stepCachedTokens = 0
+        var compactions = 0
+        var loopNudges = 0
+        var pauses = 0
+
+        val toolMap = LinkedHashMap<String, ToolStatsAcc>()
+        val errorRows = JArr()
+        val stepRows = JArr()
+
+        record.steps.forEachIndexed { idx, s ->
+            val offsetMs = if (s.timestampMs > 0L) (s.timestampMs - baseTimeMs).coerceAtLeast(0L) else 0L
+            val cleanSummary = sanitizeText(s.summary)
+            val cleanDetail = sanitizeText(s.detail)
+
+            if (s.kind == "tool") {
+                toolCalls++
+                toolDurationMs += s.durationMs.coerceAtLeast(0L)
+                if (s.durationMs > maxToolMs) maxToolMs = s.durationMs
+                if (!s.ok) toolErrors++
+                val key = s.toolName.ifBlank { "unknown" }
+                val acc = toolMap.getOrPut(key) { ToolStatsAcc() }
+                acc.calls++
+                if (!s.ok) acc.errors++
+                acc.totalMs += s.durationMs.coerceAtLeast(0L)
+                if (s.durationMs > acc.maxMs) acc.maxMs = s.durationMs
+            } else if ((s.kind == "note" || s.kind == "done") &&
+                (s.durationMs > 0L || s.promptTokens > 0 || s.completionTokens > 0)
+            ) {
+                llmCalls++
+                llmDurationMs += s.durationMs.coerceAtLeast(0L)
+                if (s.durationMs > maxLlmMs) maxLlmMs = s.durationMs
+                stepPromptTokens += s.promptTokens.coerceAtLeast(0)
+                stepCompletionTokens += s.completionTokens.coerceAtLeast(0)
+                stepCachedTokens += s.cachedTokens.coerceAtLeast(0)
+            }
+
+            if (s.kind == "note") {
+                if (s.summary.contains("自动压缩") || s.summary.contains("强制压缩") || s.summary.contains("历史摘要")) {
+                    compactions++
+                }
+                if (s.summary.contains("重复/连续失败")) loopNudges++
+            } else if (s.kind == "wait") {
+                pauses++
+            }
+
+            if (!s.ok || s.kind == "error") {
+                errorRows.add(
+                    jObj(
+                        "index" to idx,
+                        "step" to s.step,
+                        "t_offset_ms" to offsetMs,
+                        "kind" to s.kind,
+                        "tool_name" to s.toolName,
+                        "summary" to cleanSummary,
+                        "detail_preview" to cleanDetail.take(400)
+                    )
+                )
+            }
+
+            val row = jObj(
+                "index" to idx,
+                "step" to s.step,
+                "kind" to s.kind,
+                "t_offset_ms" to offsetMs,
+                "timestamp_ms" to s.timestampMs,
+                "ok" to s.ok,
+                "duration_ms" to s.durationMs,
+                "summary" to cleanSummary
+            )
+            if (s.toolName.isNotEmpty()) row.put("tool_name", s.toolName)
+            if (s.promptTokens > 0) row.put("prompt_tokens", s.promptTokens)
+            if (s.completionTokens > 0) row.put("completion_tokens", s.completionTokens)
+            if (s.cachedTokens > 0) row.put("cached_tokens", s.cachedTokens)
+            if (cleanDetail.isNotEmpty()) row.put("detail", cleanDetail)
+            stepRows.add(row)
+        }
+
+        val totalPrompt = maxOf(record.promptTokens, stepPromptTokens)
+        val totalCompletion = maxOf(record.completionTokens, stepCompletionTokens)
+        val cacheHitRatio = if (totalPrompt > 0 && stepCachedTokens > 0) {
+            kotlin.math.round(stepCachedTokens * 1000.0 / totalPrompt) / 1000.0
+        } else 0.0
+
+        val toolsBreakdown = JArr()
+        for ((name, acc) in toolMap.entries.sortedByDescending { it.value.totalMs }) {
+            toolsBreakdown.add(
+                jObj(
+                    "tool" to name,
+                    "calls" to acc.calls,
+                    "errors" to acc.errors,
+                    "total_ms" to acc.totalMs,
+                    "avg_ms" to if (acc.calls > 0) acc.totalMs / acc.calls else 0L,
+                    "max_ms" to acc.maxMs
+                )
+            )
+        }
+
+        val turnRows = JArr()
+        record.turns.forEachIndexed { idx, t ->
+            turnRows.add(
+                jObj(
+                    "turn" to (idx + 1),
+                    "timestamp_ms" to t.timestampMs,
+                    "user_prompt" to sanitizeText(t.userPrompt),
+                    "assistant_output" to sanitizeText(t.assistantOutput),
+                    "step_digest" to sanitizeText(t.stepDigest),
+                    "key_facts" to sanitizeText(t.keyFacts),
+                    "last_app_package" to t.lastAppPackage
+                )
+            )
+        }
+
+        val mcpCallRows = JArr()
+        for (c in env.recentMcpCalls.take(20)) {
+            mcpCallRows.add(
+                jObj(
+                    "timestamp_ms" to c.timestampMs,
+                    "tool" to c.tool,
+                    "ok" to c.ok,
+                    "duration_ms" to c.durationMs,
+                    "note" to sanitizeText(c.note)
+                )
+            )
+        }
+
+        return jObj(
+            "schema_version" to SCHEMA_VERSION,
+            "exported_at_ms" to exportedAtMs,
+            "exported_at_iso" to formatIsoUtc(exportedAtMs),
+            "device" to jObj(
+                "app_version" to env.appVersion,
+                "model" to env.deviceModel,
+                "manufacturer" to env.manufacturer,
+                "android_sdk" to env.androidSdk,
+                "screen" to jObj("width" to env.screenWidth, "height" to env.screenHeight),
+                "security_policy" to env.securityPolicy,
+                "overlay_enabled" to env.overlayEnabled,
+                "accessibility_ready" to env.accessibilityReady
+            ),
+            "runtime" to jObj(
+                "provider" to env.provider,
+                "model" to (record.model.ifBlank { env.model }),
+                "vision" to env.vision,
+                "max_steps" to env.maxSteps,
+                "configured_context_window" to env.configuredContextWindow,
+                "custom_system_prompt" to env.customSystemPrompt
+            ),
+            "task" to jObj(
+                "id" to record.id,
+                "goal" to sanitizeText(record.goal),
+                "status" to record.status,
+                "steps_used" to record.stepsUsed,
+                "started_at_ms" to record.startedAtMs,
+                "updated_at_ms" to record.updatedAtMs,
+                "finished_at_ms" to record.finishedAtMs,
+                "duration_ms" to record.durationMs,
+                "final_text" to sanitizeText(record.finalText)
+            ),
+            "summary" to jObj(
+                "turns_count" to record.turns.size,
+                "trace_entries" to record.steps.size,
+                "total_duration_ms" to record.durationMs,
+                "llm_calls" to llmCalls,
+                "llm_duration_ms" to llmDurationMs,
+                "avg_llm_ms" to if (llmCalls > 0) llmDurationMs / llmCalls else 0L,
+                "max_llm_ms" to maxLlmMs,
+                "tool_calls" to toolCalls,
+                "tool_errors" to toolErrors,
+                "tool_duration_ms" to toolDurationMs,
+                "avg_tool_ms" to if (toolCalls > 0) toolDurationMs / toolCalls else 0L,
+                "max_tool_ms" to maxToolMs,
+                "prompt_tokens" to totalPrompt,
+                "completion_tokens" to totalCompletion,
+                "total_tokens" to (totalPrompt + totalCompletion),
+                "cached_tokens" to stepCachedTokens,
+                "cache_hit_ratio" to cacheHitRatio,
+                "compactions" to compactions,
+                "loop_nudges" to loopNudges,
+                "pauses" to pauses,
+                "tools_breakdown" to toolsBreakdown,
+                "errors" to errorRows
+            ),
+            "turns" to turnRows,
+            "steps" to stepRows,
+            "recent_mcp_calls" to mcpCallRows
+        )
+    }
+
+    fun exportPrettyJson(
+        record: TaskRecord,
+        env: DebugTraceEnv = DebugTraceEnv(),
+        exportedAtMs: Long = System.currentTimeMillis()
+    ): String = JsonCodec.prettyStringify(buildTrace(record, env, exportedAtMs))
 }

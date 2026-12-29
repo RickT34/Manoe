@@ -18,7 +18,7 @@
 | `device_list` | 无 | `list[dict]` | 返回本机状态（`id="local"`, `driver="standalone"`, `online`, `security_policy`, `tool_capabilities`） |
 | `device_info` | `device_id?` | `dict` | 返回 `current_app`（`package`/`activity`）、原生分辨率、`securityPolicy` 及受保护态原因 `protectedReason`/`protectedDetail` |
 | `ui_tree` | `device_id?`, `compact`（默认 `false`） | `CallToolResult` | 默认返回已脱敏 XML；`compact=true` 返回应用、弹窗、焦点及最多 80 个含 `bounds`/`center`/`hint`/`flags` 的可见控件数组 |
-| `screenshot` | `device_id?`, `quality`（默认 `"low"`，可选 `"tiny"` \| `"standard"` \| `"high"` \| `"original"`）, `annotate?`, `grid`, `region?`, `snapshot_id?`, `include_ui?` | `CallToolResult` | 截图与编号控件树，控件稀疏时自动尝试视觉标注。支持复用快照、手动裁剪和坐标网格 |
+| `screenshot` | `device_id?`, `quality?`（`"low"` \| `"tiny"` \| `"standard"` \| `"high"` \| `"original"`）, `annotate?`, `grid`, `region?`, `snapshot_id?`, `include_ui?` | `CallToolResult` | 截图与编号控件树，按需绘制标注。支持复用快照、手动裁剪和坐标网格 |
 | `find` | **二选一**：`selector` \| `xpath`；`device_id?` | `list[dict]` | 返回最多 100 个可见匹配节点的紧凑摘要（含原生 `bounds` 与 `center`，密码已脱敏） |
 | `wait_for` | `condition`, `selector?`, `xpath?`, `package?`, `region?`, `timeout`（0–30 秒，默认 5）, `device_id?` | `{"ok":true,"condition":"stable"}` | `foreground` / `leave` 传包名，`visible` / `gone` / `focused` 传选择器或 XPath，`changed` / `stable` 传可选区域并使用正超时。超时返回 `wait_timeout` |
 | `app` | `action`（`"list"` \| `"current"` \| `"info"` \| `"open"`）, `query?`, `name?`, `package?`, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 查询前台应用（与 `device_info` 契约对齐）、筛选可启动应用列表或按包名/本地化应用名启动应用 |
@@ -39,11 +39,12 @@
 ## 视觉快照、标注与画质档位
 
 - **画质档位（`quality`）**：
-  - 截图和操作后的观察默认使用 `"low"`（长边 ≤ 768，JPEG 70）。显式选用 `"tiny"` 时，长边 ≤ 512，并根据 9500 字节预算继续降低画质或缩小尺寸。
+  - 截图和操作后的观察通常使用 `"low"`（长边 ≤ 768，JPEG 70）。当可见的 SurfaceView、TextureView 或 WebView 占屏至少一半，且整页无有效控件或只有少量小型导航或无标签控件时，自动使用 `"standard"`。显式指定的画质优先。选用 `"tiny"` 时，长边 ≤ 512，并根据 9500 字节预算继续降低画质或缩小尺寸。
   - 另可选 `"standard"`（长边 ≤ 1280，JPEG 80）、`"high"`（长边 ≤ 1920，JPEG 90）、`"original"`（原始分辨率无损 PNG）。显式传入 `grid=true` 可启用低干扰 0–1000 网格。
 - **默认观察**。省略 `annotate` 时优先返回无标注截图和 `ui.targets`（最多 80 项）。可用 `click(snapshot_id=..., target_id="T01")` 点击有编号的控件。控件的 `center`（内置模型看到的 `@[x,y]`）是设备原生像素，可直接用于 `batch`，无需按图片尺寸换算。
 - **卡片文本**。没有自身文字或描述的可点击卡片会合并最多四段可见、非密码的子控件文本，去重后用 ` | ` 分隔，总长最多 160 字符。
-- **稀疏页面**。无有效控件，或至多两个小型无标签或导航控件、合计面积不超过区域的 10% 时，自动尝试标注。`include_ui=false` 省略树，`annotate=false` 禁止标注。网格模式默认不自动标注。网格和禁用标注模式默认不附树，可用 `include_ui=true` 请求。
+- **按需标注**。默认截图和局部放大都不绘制 T/V 框。上述大面积纯视觉页面及局部放大默认隐藏触点准星。`observe="annotated"` 可在操作后请求带标注的图像。`include_ui=false` 省略树。网格和显式 `annotate=false` 默认不附树，可用 `include_ui=true` 请求。
+- **点击反馈**。有可比的前后帧且未达到全屏变化阈值时，额外检测分区变化。`regional_change=true` 时，`changed_regions` 最多列出四个变化区域，按变化量降序排列。坐标为返回图片的像素框，右下边界不包含在内，可直接传给 `screenshot(snapshot_id=..., region=...)`。若变化都在裁剪范围外，列表为空。动画也可能产生变化，`no_visual_change=true` 也可能漏掉细微更新，重复点击前应核对预期结果。
 - **复用快照**。`screenshot(snapshot_id=..., annotate=true)` 复用旧画面与控件编号，不重新截屏。返回的派生快照有独立 ID，沿用原有效期。界面变化后应重新截图。内置执行器将控件信息转换为紧凑文本，外部客户端接收结构化 JSON。
 - **标注模式**。强制标注时传入 `annotate=true`。`labels` 只列出画面实际绘制的框（最多 24 个），T 和 V 独立编号。
   - `T*`（精准青）：无障碍控件框；点击 `target_id="T05"` 前自动重核控件签名与边界。
@@ -105,5 +106,5 @@
 
 - `GET http://<地址>:18080/health`（无需 Token，不泄露任何密钥）：
   ```json
-  {"ok":true,"server":"manoe-standalone","version":"0.8.0","accessibility_ready":true,"policy":"balanced"}
+  {"ok":true,"server":"manoe-standalone","version":"0.9.0","accessibility_ready":true,"policy":"balanced"}
   ```
