@@ -198,4 +198,86 @@ internal fun checkWindowGuards() {
     check(blockedForeign.rejectedDetail == "type=accessibility_overlay")
     val (selectedWin, _) = selectFocusedWindow(listOf(hudAppWin, selfHud), SecurityPolicy.STRICT)
     check(selectedWin?.id == 1)
+
+    // Token-boundary OTP matching: real OTP identifiers match, while substrings like
+    // RootPanel / RootPage / PhotoPicker / Footprint / DotPager must not false-positive.
+    check(hasAsciiToken("otp", "otp"))
+    check(hasAsciiToken("et_otp_input", "otp"))
+    check(hasAsciiToken("verifyOtpCode", "otp"))
+    check(hasAsciiToken("OTPInputView", "otp"))
+    check(sensitive("Enter OTP code") && sensitive("com.bank:id/otp_field"))
+    for (benign in listOf(
+        "com.miui.home:id/rootpanel",
+        "miuix.appcompat.widget.RootPageLayout",
+        "com.miui.weather2:id/dotpager",
+        "com.android.providers.media.PhotoPickerActivity",
+        "HotPageContainer",
+        "FootprintView",
+        "BootstrapLayout"
+    )) {
+        check(!hasAsciiToken(benign, "otp"))
+        check(!sensitive(benign))
+    }
+
+    // Non-editable layout containers (e.g. HyperOS/MIUI root FrameLayout) must NEVER be
+    // flagged as password fields, even if their id/class contains sensitive words or OEM
+    // sets accessibilityDataSensitive on a container.
+    for (p in SecurityPolicy.entries) {
+        check(!isSensitiveInputNode(
+            isPassword = false, passwordInputType = false, accessibilityDataSensitive = true,
+            supportsTextInput = false, hasChildren = true,
+            resourceId = "com.miui.home:id/login_container",
+            className = "android.widget.FrameLayout",
+            hintText = "", policy = p
+        ))
+        // Explicit password inputs remain protected under every policy.
+        check(isSensitiveInputNode(
+            isPassword = true, passwordInputType = false, accessibilityDataSensitive = false,
+            supportsTextInput = true, hasChildren = false,
+            resourceId = "com.app:id/input", className = "android.widget.EditText",
+            hintText = "", policy = p
+        ))
+        check(isSensitiveInputNode(
+            isPassword = false, passwordInputType = true, accessibilityDataSensitive = false,
+            supportsTextInput = true, hasChildren = false,
+            resourceId = "com.app:id/pin", className = "android.widget.EditText",
+            hintText = "", policy = p
+        ))
+        // Leaf views explicitly marked accessibilityDataSensitive remain protected.
+        check(isSensitiveInputNode(
+            isPassword = false, passwordInputType = false, accessibilityDataSensitive = true,
+            supportsTextInput = false, hasChildren = false,
+            resourceId = "com.bank:id/cvv", className = "android.widget.TextView",
+            hintText = "", policy = p
+        ))
+    }
+    // Editable custom password/OTP fields without isPassword flag are caught in strict & balanced.
+    check(isSensitiveInputNode(
+        isPassword = false, passwordInputType = false, accessibilityDataSensitive = false,
+        supportsTextInput = true, hasChildren = false,
+        resourceId = "com.app:id/et_otp", className = "android.widget.EditText",
+        hintText = "请输入验证码", policy = SecurityPolicy.STRICT
+    ))
+    check(isSensitiveInputNode(
+        isPassword = false, passwordInputType = false, accessibilityDataSensitive = false,
+        supportsTextInput = true, hasChildren = false,
+        resourceId = "com.app:id/et_password", className = "android.widget.EditText",
+        hintText = "", policy = SecurityPolicy.BALANCED
+    ))
+    check(!isSensitiveInputNode(
+        isPassword = false, passwordInputType = false, accessibilityDataSensitive = false,
+        supportsTextInput = true, hasChildren = false,
+        resourceId = "com.app:id/et_password", className = "android.widget.EditText",
+        hintText = "", policy = SecurityPolicy.FULL_ACCESS
+    ))
+
+    // Screenshot mask guard: normal password boxes are masked, while oversized non-explicit
+    // containers cannot black out the entire display.
+    check(shouldMaskNodeBounds(Frame(80, 600, 1000, 740), 1080, 2400, explicitPassword = false))
+    check(!shouldMaskNodeBounds(Frame(0, 0, 1080, 2400), 1080, 2400, explicitPassword = false))
+    check(shouldMaskNodeBounds(Frame(0, 0, 1080, 2400), 1080, 2400, explicitPassword = true))
+
+    // Empty op is rejected on com.android.systemui in balanced mode (verifying Bridge must
+    // always forward op to secondary surface/capture calls).
+    check(!acceptsWindow("com.android.systemui", "", false, SecurityPolicy.BALANCED))
 }

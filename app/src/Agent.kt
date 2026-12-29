@@ -78,6 +78,11 @@ class Agent : Application() {
         private set
     @Volatile internal var currentHarnessStep: Int = 0
         private set
+    @Volatile internal var activeTaskId: String? = null
+        private set
+    @Volatile internal var pendingOpenTaskId: String? = null
+    @Volatile internal var taskHistoryVersion: Long = 0L
+        private set
 
     internal val running: Boolean get() = httpServer?.isRunning == true
     internal val boundPort: Int get() = httpServer?.boundPort ?: config.port
@@ -90,6 +95,8 @@ class Agent : Application() {
 
     private var outstanding: PendingGesture? = null
     internal lateinit var keyManager: ApiKeyManager
+        private set
+    internal lateinit var taskHistory: TaskHistoryStore
         private set
     internal lateinit var mcpEngine: McpEngine
         private set
@@ -118,6 +125,15 @@ class Agent : Application() {
             onChanged = { list -> runCatching { vault.saveApiKeys(list) } }
         )
         keyManager.ensureDefault()
+
+        val storedHistory = runCatching { vault.loadTaskHistory() }.getOrDefault(emptyList())
+        taskHistory = TaskHistoryStore(
+            initial = storedHistory,
+            onChanged = { list ->
+                taskHistoryVersion++
+                runCatching { vault.saveTaskHistory(list) }
+            }
+        )
 
         mcpEngine = McpEngine(
             backend = LocalBackend(),
@@ -164,14 +180,19 @@ class Agent : Application() {
         handler.post { changed?.invoke() }
     }
 
-    private fun recordHarnessStep(entry: HarnessStepEntry) {
+    private fun recordHarnessStep(entry: HarnessStepEntry, taskId: String? = activeTaskId, stepOffset: Int = 0) {
+        val displayEntry = if (stepOffset > 0) entry.copy(step = entry.step + stepOffset) else entry
         synchronized(harnessLogsLock) {
-            harnessLogs.addFirst(entry)
-            while (harnessLogs.size > 20) harnessLogs.removeLast()
+            harnessLogs.addFirst(displayEntry)
+            while (harnessLogs.size > 30) harnessLogs.removeLast()
         }
-        harnessStatus = entry.summary
-        currentHarnessStep = entry.step
-        bridge?.hud?.onAiStep(entry.step, entry.kind, entry.summary)
+        if (taskId != null && entry.kind != "think") {
+            taskHistory.appendStep(taskId, entry, stepOffset)
+            taskHistoryVersion++
+        }
+        harnessStatus = displayEntry.summary
+        currentHarnessStep = displayEntry.step
+        bridge?.hud?.onAiStep(displayEntry.step, displayEntry.kind, displayEntry.summary)
         handler.post {
             if (running) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
@@ -473,56 +494,138 @@ class Agent : Application() {
         changed?.invoke()
     }
 
-    internal fun runHarnessTask(goal: String) {
-        if (harnessRunning) return
+    internal fun openTaskResult(taskId: String?) {
+        handler.post {
+            val targetId = taskId ?: taskHistory.listAll().firstOrNull()?.id
+            pendingOpenTaskId = targetId
+            val intent = Intent(this, Dashboard::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+                if (targetId != null) putExtra(Dashboard.EXTRA_OPEN_TASK_ID, targetId)
+            }
+            val startedViaBridge = runCatching {
+                val b = bridge ?: return@runCatching false
+                b.startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (!startedViaBridge) {
+                runCatching { startActivity(intent) }
+            }
+        }
+    }
+
+    internal fun deleteTaskRecord(taskId: String): Boolean {
+        val deleted = taskHistory.delete(taskId)
+        if (deleted) {
+            taskHistoryVersion++
+            changed?.invoke()
+        }
+        return deleted
+    }
+
+    internal fun runHarnessTask(goal: String): String? {
+        if (harnessRunning) return null
         if (bridge == null) {
             message = "请先开启无障碍服务再执行 AI 任务。"
             changed?.invoke()
-            return
+            return null
         }
         if (!llmConfig.isConfigured) {
             message = "请先填写模型 API 地址和模型名称。"
             changed?.invoke()
-            return
+            return null
         }
+        val cleanGoal = goal.trim()
+        if (cleanGoal.isEmpty()) return null
+        val record = taskHistory.startTask(cleanGoal, llmConfig.model)
+        launchHarnessRun(record, prompt = cleanGoal, priorTurns = emptyList(), stepOffset = 0)
+        return record.id
+    }
+
+    internal fun continueHarnessTask(taskId: String, followUp: String): Boolean {
+        if (harnessRunning) return false
+        if (bridge == null) {
+            message = "请先开启无障碍服务再执行 AI 任务。"
+            changed?.invoke()
+            return false
+        }
+        if (!llmConfig.isConfigured) {
+            message = "请先填写模型 API 地址和模型名称。"
+            changed?.invoke()
+            return false
+        }
+        val cleanFollowUp = followUp.trim()
+        if (cleanFollowUp.isEmpty()) return false
+        val existing = taskHistory.get(taskId) ?: return false
+        if (existing.status == "running") return false
+        val priorTurns = existing.turns
+        val stepOffset = existing.stepsUsed
+        val resumed = taskHistory.resumeTask(taskId, cleanFollowUp, llmConfig.model) ?: return false
+        launchHarnessRun(resumed, prompt = cleanFollowUp, priorTurns = priorTurns, stepOffset = stepOffset)
+        return true
+    }
+
+    private fun launchHarnessRun(
+        record: TaskRecord,
+        prompt: String,
+        priorTurns: List<TaskTurn>,
+        stepOffset: Int
+    ) {
         if (!running && notifications()) {
             start(fromAuto = false)
         }
         synchronized(harnessLogsLock) { harnessLogs.clear() }
+        val taskId = record.id
         val harness = MiniHarness(
             engine = mcpEngine,
             config = llmConfig,
-            onProgress = ::recordHarnessStep,
-            onThought = ::onHarnessThought,
-            onPauseState = ::onHarnessPaused
+            onProgress = { entry -> recordHarnessStep(entry, taskId = taskId, stepOffset = stepOffset) },
+            onThought = { step, snippet -> onHarnessThought(step + stepOffset, snippet) },
+            onPauseState = { step, msg, fromAsk, resume ->
+                onHarnessPaused(step + stepOffset, msg, fromAsk, resume)
+            }
         )
         activeHarness = harness
+        activeTaskId = taskId
         harnessRunning = true
         harnessWaitingUser = false
         harnessHandoverPrompt = ""
-        lastHarnessGoal = goal.trim()
+        lastHarnessGoal = record.goal
         lastHarnessResult = null
-        currentHarnessStep = 0
-        harnessStatus = "准备执行任务…"
-        bridge?.hud?.onAiStart(lastHarnessGoal)
+        currentHarnessStep = stepOffset
+        harnessStatus = if (stepOffset > 0) "继续执行追加指令…" else "准备执行任务…"
+        bridge?.hud?.onAiStart(prompt)
         if (running) nm.notify(NOTICE, buildNotification())
         changed?.invoke()
 
         harnessExecutor.execute {
             runCatching { Thread.sleep(450L) }
-            val result = harness.run(goal)
+            val result = harness.run(prompt, priorTurns = priorTurns)
             handler.post {
                 if (activeHarness === harness) {
                     activeHarness = null
+                    activeTaskId = null
                     harnessRunning = false
                 }
                 harnessWaitingUser = false
                 harnessHandoverPrompt = ""
-                lastHarnessResult = result
-                currentHarnessStep = result.stepsUsed
+                val finished = taskHistory.finishTask(
+                    taskId = taskId,
+                    ok = result.ok,
+                    cancelled = result.cancelled,
+                    finalText = result.finalText,
+                    stepsUsedInRound = result.stepsUsed,
+                    stepOffset = stepOffset
+                )
+                val totalSteps = finished?.stepsUsed ?: (stepOffset + result.stepsUsed)
+                lastHarnessResult = result.copy(stepsUsed = totalSteps)
+                currentHarnessStep = totalSteps
                 harnessStatus = result.finalText
-                bridge?.hud?.onAiEnd(result.ok, result.cancelled, result.stepsUsed, result.finalText)
-                message = if (result.ok) "AI 任务完成（${result.stepsUsed} 步）：${result.finalText}"
+                bridge?.hud?.onAiEnd(result.ok, result.cancelled, totalSteps, result.finalText, taskId = taskId)
+                message = if (result.ok) "AI 任务完成（${totalSteps} 步）：${result.finalText}"
                 else result.finalText
                 if (running) nm.notify(NOTICE, buildNotification())
                 changed?.invoke()

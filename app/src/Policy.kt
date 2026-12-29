@@ -472,11 +472,71 @@ internal fun safeDiagnosticPackage(pkg: String): String {
         privateHints.none { it in p }) pkg else "redacted"
 }
 
-internal fun sensitive(label: String): Boolean = listOf(
+internal fun hasAsciiToken(label: String, token: String): Boolean {
+    if (label.isEmpty() || token.isEmpty()) return false
+    val parts = mutableListOf<String>()
+    val cur = StringBuilder()
+    for (i in label.indices) {
+        val c = label[i]
+        if (!c.isLetterOrDigit()) {
+            if (cur.isNotEmpty()) {
+                parts.add(cur.toString())
+                cur.setLength(0)
+            }
+            continue
+        }
+        if (cur.isNotEmpty()) {
+            val prev = cur[cur.length - 1]
+            val nextLower = i + 1 < label.length && label[i + 1].isLowerCase()
+            if ((prev.isLowerCase() && c.isUpperCase()) ||
+                (prev.isUpperCase() && c.isUpperCase() && nextLower) ||
+                (prev.isDigit() != c.isDigit())) {
+                parts.add(cur.toString())
+                cur.setLength(0)
+            }
+        }
+        cur.append(c)
+    }
+    if (cur.isNotEmpty()) parts.add(cur.toString())
+    return parts.any { it.equals(token, ignoreCase = true) }
+}
+
+internal fun sensitive(label: String): Boolean = hasAsciiToken(label, "otp") || listOf(
     "password", "passcode", "passkey", "credential", "permission", "grantpermissions",
     "biometric", "keyguard", "confirmdevice", "twofactor", "verification code", "one-time code",
-    "otp", "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
+    "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
 ).any { label.contains(it, ignoreCase = true) }
+
+internal fun isSensitiveInputNode(
+    isPassword: Boolean,
+    passwordInputType: Boolean,
+    accessibilityDataSensitive: Boolean,
+    supportsTextInput: Boolean,
+    hasChildren: Boolean,
+    resourceId: String,
+    className: String,
+    hintText: String,
+    policy: SecurityPolicy
+): Boolean {
+    if (isPassword || passwordInputType) return true
+    if (accessibilityDataSensitive && (supportsTextInput || !hasChildren)) return true
+    if (policy == SecurityPolicy.FULL_ACCESS) return false
+    if (!supportsTextInput) return false
+    return sensitive(resourceId) || sensitive(className) || sensitive(hintText)
+}
+
+internal fun shouldMaskNodeBounds(
+    nodeBounds: Frame,
+    screenWidth: Int,
+    screenHeight: Int,
+    explicitPassword: Boolean
+): Boolean {
+    if (nodeBounds.isEmpty) return false
+    if (explicitPassword) return true
+    val screenArea = screenWidth.toLong() * screenHeight.toLong()
+    if (screenArea <= 0L) return false
+    return nodeBounds.area * 100L <= screenArea * 40L
+}
 
 internal fun explicitSensitiveDialog(label: String): Boolean = listOf(
     "grantpermissions", "confirmdevice", "biometric", "keyguard",

@@ -42,7 +42,8 @@ private data class BadgeFx(val label: String, val startMs: Long, val durationMs:
 internal class OverlayHud(
     private val service: AccessibilityService,
     private val onStopRequested: () -> Unit,
-    private val onPauseRequested: () -> Unit = {}
+    private val onPauseRequested: () -> Unit = {},
+    private val onOpenResultRequested: (String?) -> Unit = {}
 ) {
     companion object {
         const val TITLE_CANVAS = "ManoeHudCanvas"
@@ -67,6 +68,7 @@ internal class OverlayHud(
     private var thoughtBox: LinearLayout? = null
     private var thoughtAccentBar: View? = null
     private var thoughtTextView: TextView? = null
+    private var openHintView: TextView? = null
     private var replyRow: LinearLayout? = null
     private var replyInput: EditText? = null
 
@@ -87,6 +89,7 @@ internal class OverlayHud(
     private var aiActive = false
     private var collapsed = false
     private var finishedMode = false
+    private var finishedTaskId: String? = null
     private var waitingUser = false
     private var pausePending = false
     private var cardFocusable = false
@@ -129,6 +132,7 @@ internal class OverlayHud(
             main.removeCallbacks(autoHideRunnable)
             aiActive = true
             finishedMode = false
+            finishedTaskId = null
             waitingUser = false
             pausePending = false
             pendingResume = null
@@ -212,7 +216,7 @@ internal class OverlayHud(
         }
     }
 
-    internal fun onAiEnd(ok: Boolean, cancelled: Boolean, stepsUsed: Int, finalText: String) {
+    internal fun onAiEnd(ok: Boolean, cancelled: Boolean, stepsUsed: Int, finalText: String, taskId: String? = null) {
         main.post {
             aiActive = false
             waitingUser = false
@@ -220,22 +224,25 @@ internal class OverlayHud(
             pendingResume = null
             replyInput?.setText("")
             setCardFocusable(false)
-            if (!enabled || !visible) {
+            if (!enabled) {
                 hideImmediate()
                 return@post
             }
             finishedMode = true
+            finishedTaskId = taskId
+            collapsed = false
             currentTitle = when {
                 cancelled -> "AI 任务已停止"
                 ok -> "✓ AI 任务完成 · 共 $stepsUsed 步"
                 else -> "AI 任务中止"
             }
-            val snippet = ThoughtSummarizer.extractOpeningSnippet(finalText, maxChars = 96)
-            currentThought = if (snippet.isNotEmpty()) snippet else finalText.take(96)
+            val snippet = ThoughtSummarizer.extractOpeningSnippet(finalText, maxChars = 110)
+            currentThought = if (snippet.isNotEmpty()) snippet else finalText.take(110)
+            ensureAttachedAndVisible()
             updateCardViews()
             canvasView?.setBorderActive(false)
             main.removeCallbacks(autoHideRunnable)
-            main.postDelayed(autoHideRunnable, if (cancelled) 2000L else 4500L)
+            main.postDelayed(autoHideRunnable, if (cancelled) 3500L else 12000L)
         }
     }
 
@@ -398,6 +405,7 @@ internal class OverlayHud(
         main.removeCallbacks(dotPulseRunnable)
         visible = false
         finishedMode = false
+        finishedTaskId = null
         waitingUser = false
         pausePending = false
         pendingResume = null
@@ -427,6 +435,7 @@ internal class OverlayHud(
         thoughtBox = null
         thoughtAccentBar = null
         thoughtTextView = null
+        openHintView = null
         replyRow = null
         replyInput = null
         cardFocusable = false
@@ -710,12 +719,20 @@ internal class OverlayHud(
             marginEnd = dpx(8)
         })
 
+        val openFinishedResult = View.OnClickListener {
+            if (!finishedMode) return@OnClickListener
+            val tid = finishedTaskId
+            hideImmediate()
+            onOpenResultRequested(tid)
+        }
+
         val title = TextView(service).apply {
             textSize = 13f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.TEXT_PRIMARY)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
+            setOnClickListener(openFinishedResult)
         }
         titleView = title
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -810,12 +827,13 @@ internal class OverlayHud(
 
         box.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        // Thought preview container (shows latest paragraph opening sentence)
+        // Thought preview container (shows latest paragraph opening sentence; tapping when finished opens full result)
         val tContainer = LinearLayout(service).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dpx(9), dpx(7), dpx(10), dpx(7))
             background = pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
+            setOnClickListener(openFinishedResult)
         }
         val accentBar = View(service).apply {
             background = pillDrawable(Palette.EMERALD, 2f, Color.TRANSPARENT, 0f)
@@ -824,6 +842,9 @@ internal class OverlayHud(
         tContainer.addView(accentBar, LinearLayout.LayoutParams(dpx(3), LinearLayout.LayoutParams.MATCH_PARENT).apply {
             marginEnd = dpx(8)
         })
+        val tCol = LinearLayout(service).apply {
+            orientation = LinearLayout.VERTICAL
+        }
         val tText = TextView(service).apply {
             textSize = 12.2f
             setTextColor(0xFFD6E7F2.toInt())
@@ -832,7 +853,19 @@ internal class OverlayHud(
             setLineSpacing(dp(2f), 1.0f)
         }
         thoughtTextView = tText
-        tContainer.addView(tText, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        tCol.addView(tText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        val hintView = TextView(service).apply {
+            text = "点击查看完整输出结果 ▸"
+            textSize = 11.2f
+            typeface = Typeface.DEFAULT_BOLD
+            setTextColor(Palette.EMERALD)
+            visibility = View.GONE
+        }
+        openHintView = hintView
+        tCol.addView(hintView, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpx(4)
+        })
+        tContainer.addView(tCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         thoughtBox = tContainer
 
         box.addView(tContainer, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
@@ -886,10 +919,16 @@ internal class OverlayHud(
         pauseBtn?.visibility = if (aiActive && !waitingUser && !finishedMode) View.VISIBLE else View.GONE
         pauseBtn?.alpha = if (pausePending) 0.45f else 1f
         resumeBtn?.visibility = if (waitingUser) View.VISIBLE else View.GONE
-        thoughtBox?.visibility = if (hasThought && (!collapsed || waitingUser)) View.VISIBLE else View.GONE
+        thoughtBox?.visibility = if (hasThought && (!collapsed || waitingUser || finishedMode)) View.VISIBLE else View.GONE
+        openHintView?.visibility = if (finishedMode) View.VISIBLE else View.GONE
         replyRow?.visibility = if (waitingUser) View.VISIBLE else View.GONE
         if (hasThought) {
             thoughtTextView?.text = currentThought
+        }
+        thoughtBox?.background = if (finishedMode) {
+            pillDrawable(0xCC0A1C26.toInt(), 10f, 0x9934D399.toInt(), 1.1f)
+        } else {
+            pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
         }
         val borderStroke = when {
             waitingUser || pausePending -> 0xE6FBBF24.toInt()

@@ -54,5 +54,5 @@
 
 - `GET http://<地址>:18080/health`（无需 Token，不泄露任何密钥）：
   ```json
-  {"ok":true,"server":"manoe-standalone","version":"0.7.1","accessibility_ready":true,"policy":"balanced"}
+  {"ok":true,"server":"manoe-standalone","version":"0.7.2","accessibility_ready":true,"policy":"balanced"}
   ```

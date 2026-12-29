@@ -4,16 +4,35 @@ import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
-internal class Vault(context: Context) {
+internal class Vault(private val context: Context) {
     private val keyPrefs = context.getSharedPreferences("mcp_keys", Context.MODE_PRIVATE)
     private val policyPrefs = context.getSharedPreferences("policy", Context.MODE_PRIVATE)
     private val alias = "manoe.mcp.keys.v1"
+    private val historyFile get() = File(context.filesDir, "task_history.json")
+
+    fun loadTaskHistory(): List<TaskRecord> {
+        val file = historyFile
+        if (!file.exists()) return emptyList()
+        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
+        return TaskHistoryStore.deserialize(raw)
+    }
+
+    fun saveTaskHistory(records: List<TaskRecord>) {
+        val raw = TaskHistoryStore.serialize(records)
+        val tmp = File(context.filesDir, "task_history.json.tmp")
+        tmp.writeText(raw, Charsets.UTF_8)
+        if (!tmp.renameTo(historyFile)) {
+            historyFile.writeText(raw, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
 
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 

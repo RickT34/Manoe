@@ -381,7 +381,8 @@ internal fun checkStandaloneMcp() {
                 apiKey = "sk-test",
                 model = "mock-vl",
                 vision = true,
-                maxSteps = 0
+                maxSteps = 0,
+                contextWindow = 128_000
             )
         )
         val res = harness.run("帮我看一眼当前屏幕")
@@ -472,7 +473,8 @@ internal fun checkStandaloneMcp() {
                 apiKey = "sk-sse",
                 model = "mock-r1",
                 vision = false,
-                maxSteps = 0
+                maxSteps = 0,
+                contextWindow = 128_000
             ),
             onThought = { step, snippet -> thoughtEvents.add(step to snippet) }
         )
@@ -485,55 +487,77 @@ internal fun checkStandaloneMcp() {
         runCatching { sseServer.close() }
     }
 
-    // 9. ContextCompactor threshold-triggered (KV-cache friendly) tests
+    // 9. ModelContextResolver + dynamic ContextCompactor (1M vs 128K + real usage.prompt_tokens) tests
+    check(ModelContextResolver.parseWindowInput("1M") == 1_000_000)
+    check(ModelContextResolver.parseWindowInput("128k") == 128_000)
+    check(ModelContextResolver.parseWindowInput("200000") == 200_000)
+    check(ModelContextResolver.parseWindowInput("") == 0 && ModelContextResolver.parseWindowInput("0") == 0)
+    check(ModelContextResolver.parseWindowInput("abc") == 0)
+    check(ModelContextResolver.formatTokens(1_000_000) == "1M")
+    check(ModelContextResolver.formatTokens(128_000) == "128K")
+    check(ModelContextResolver.guessByModelName("gemini-2.5-pro") == 1_000_000)
+    check(ModelContextResolver.guessByModelName("gpt-5") == 1_000_000)
+    check(ModelContextResolver.guessByModelName("claude-sonnet-4") == 200_000)
+    check(ModelContextResolver.guessByModelName("deepseek-chat") == 128_000)
+    check(ModelContextResolver.extractLimitFromError("This model's maximum context length is 32768 tokens.") == 32_768)
+
     val ctxMsgs = ArrayList<JObj>()
     ctxMsgs.add(jObj("role" to "system", "content" to "sys"))
     ctxMsgs.add(jObj("role" to "user", "content" to "goal"))
-    for (i in 1..5) {
+    for (i in 1..10) {
         ctxMsgs.add(jObj("role" to "assistant", "content" to null, "tool_calls" to jArr(jObj("id" to "tc_$i", "type" to "function", "function" to jObj("name" to "ui_tree", "arguments" to "{}")))))
         ctxMsgs.add(jObj("role" to "tool", "tool_call_id" to "tc_$i", "content" to "x".repeat(500)))
         ctxMsgs.add(jObj("role" to "user", "content" to jArr(jObj("type" to "image_url", "image_url" to jObj("url" to "data:image/jpeg;base64,AAA")))))
     }
-    // Below threshold (5 images <= 6, chars < 96_000, size < 48): MUST NOT mutate messages (preserves prefix KV cache!)
-    check(!ContextCompactor.compactIfNeeded(ctxMsgs))
-    check(ContextCompactor.countInlineImages(ctxMsgs) == 5)
-    // Add 2 more image turns (now 7 images > 6): triggers ONE sweep down to latest 2 images & compacts old tool outputs
-    for (i in 6..7) {
-        ctxMsgs.add(jObj("role" to "assistant", "content" to null, "tool_calls" to jArr(jObj("id" to "tc_$i", "type" to "function", "function" to jObj("name" to "ui_tree", "arguments" to "{}")))))
-        ctxMsgs.add(jObj("role" to "tool", "tool_call_id" to "tc_$i", "content" to "y".repeat(500)))
-        ctxMsgs.add(jObj("role" to "user", "content" to jArr(jObj("type" to "image_url", "image_url" to jObj("url" to "data:image/jpeg;base64,BBB")))))
-    }
-    check(ContextCompactor.compactIfNeeded(ctxMsgs))
+    // On a 1M-context model, 10 inline images & 32 messages is way below threshold -> MUST NOT mutate (100% KV cache hit!)
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs, contextWindow = 1_000_000, observedPromptTokens = 50_000, observedAtMessageCount = ctxMsgs.size))
+    check(ContextCompactor.countInlineImages(ctxMsgs) == 10)
+    // On a 128K model with observedPromptTokens >= 75% (96,000), triggers ONE clean sweep down to latest 2 images & compacted old tools!
+    check(ContextCompactor.compactIfNeeded(ctxMsgs, contextWindow = 128_000, observedPromptTokens = 98_000, observedAtMessageCount = ctxMsgs.size))
     check(ContextCompactor.countInlineImages(ctxMsgs) == ContextCompactor.KEEP_LATEST_IMAGES)
     val compactedFirstTool = ctxMsgs.first { it.strOrNull("role") == "tool" }.strOrNull("content").orEmpty()
     check(compactedFirstTool.startsWith("[Compacted tool output"))
-    // Immediately after sweep, must be below threshold again so subsequent turns stay cache-hot!
-    check(!ContextCompactor.compactIfNeeded(ctxMsgs))
+    // Immediately after sweep, below threshold again so subsequent turns stay cache-hot!
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs, contextWindow = 128_000))
 
-    // 10. MiniHarness: preflight context + HTTP 429 retry + ask_user handover w/ reply + user anytime pause w/ steering reply
+    // 10. MiniHarness: live /v1/models auto-probe + preflight context + HTTP 429 retry + ask_user handover w/ reply + user pause w/ steering reply
+    ModelContextResolver.clearCache()
     val advReqs = ArrayList<String>()
     val advTurn = AtomicInteger(0)
+    val modelsProbed = AtomicInteger(0)
     val advServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
     val advThread = Thread {
-        repeat(4) {
-            val sock = advServer.accept()
+        while (!advServer.isClosed) {
+            val sock = try { advServer.accept() } catch (_: Exception) { break }
             sock.use { s ->
                 val inp = BufferedInputStream(s.getInputStream())
                 val headerBuf = ByteArrayOutputStream()
                 var len = 0
+                var firstLine = ""
                 while (true) {
                     val b = inp.read()
                     if (b < 0) break
                     headerBuf.write(b)
                     val cur = headerBuf.toString("ISO-8859-1")
                     if (cur.endsWith("\r\n\r\n")) {
-                        for (line in cur.split("\r\n")) {
+                        val lines = cur.split("\r\n")
+                        firstLine = lines.firstOrNull().orEmpty()
+                        for (line in lines) {
                             if (line.lowercase().startsWith("content-length:")) {
                                 len = line.substringAfter(':').trim().toInt()
                             }
                         }
                         break
                     }
+                }
+                if (firstLine.startsWith("GET ") && firstLine.contains("/models")) {
+                    modelsProbed.incrementAndGet()
+                    val mBody = """{"data":[{"id":"mock-adv","context_length":1048576}]}""".toByteArray(Charsets.UTF_8)
+                    val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${mBody.size}\r\nConnection: close\r\n\r\n"
+                    s.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+                    s.getOutputStream().write(mBody)
+                    s.getOutputStream().flush()
+                    return@use
                 }
                 val reqBytes = ByteArray(len)
                 var off = 0
@@ -547,9 +571,9 @@ internal fun checkStandaloneMcp() {
                 val callNo = advTurn.incrementAndGet()
                 val (statusLine, bodyStr) = when (callNo) {
                     1 -> "HTTP/1.1 429 Too Many Requests" to """{"error":{"message":"rate limited"}}"""
-                    2 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_ask","type":"function","function":{"name":"ask_user","arguments":"{\"message\":\"请输入验证码\"}"}}]}}]}"""
-                    3 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_skip","type":"function","function":{"name":"click","arguments":"{\"selector\":{\"label\":\"安装\"}}"}}]}}]}"""
-                    else -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":"已按你的补充指令直接结束。"}}]}"""
+                    2 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_ask","type":"function","function":{"name":"ask_user","arguments":"{\"message\":\"请输入验证码\"}"}}]}}],"usage":{"prompt_tokens":1200}}"""
+                    3 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_skip","type":"function","function":{"name":"click","arguments":"{\"selector\":{\"label\":\"安装\"}}"}}]}}],"usage":{"prompt_tokens":1500}}"""
+                    else -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":"已按你的补充指令直接结束。"}}],"usage":{"prompt_tokens":1800}}"""
                 }
                 val bytes = bodyStr.toByteArray(Charsets.UTF_8)
                 val hdr = "$statusLine\r\nContent-Type: application/json\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
@@ -564,15 +588,20 @@ internal fun checkStandaloneMcp() {
         lateinit var advHarness: MiniHarness
         val pauseEvents = ArrayList<Pair<Boolean, String>>()
         val tapCountBefore = backend.recorded.count { it.startsWith("tap:") }
+        val advCfg = LlmConfig(
+            baseUrl = "http://127.0.0.1:${advServer.localPort}/v1",
+            apiKey = "sk-adv",
+            model = "mock-adv",
+            vision = false,
+            maxSteps = 0,
+            contextWindow = 0 // Auto-probe from /v1/models!
+        )
+        // Confirm auto-probe resolves 1,048,576 from /v1/models and caches it
+        val (resolvedWin, resolvedSrc) = ModelContextResolver.resolve(advCfg)
+        check(resolvedWin == 1_048_576 && resolvedSrc == "api" && modelsProbed.get() == 1)
         advHarness = MiniHarness(
             engine = engine,
-            config = LlmConfig(
-                baseUrl = "http://127.0.0.1:${advServer.localPort}/v1",
-                apiKey = "sk-adv",
-                model = "mock-adv",
-                vision = false,
-                maxSteps = 0
-            ),
+            config = advCfg,
             onProgress = { entry ->
                 if (entry.step == 2 && entry.kind == "think") {
                     advHarness.requestPause()
@@ -602,6 +631,133 @@ internal fun checkStandaloneMcp() {
         check(pauseEvents.size == 2 && pauseEvents[0].first && !pauseEvents[1].first)
     } finally {
         runCatching { advServer.close() }
+    }
+
+    // 10. TaskHistoryStore: sorting, search, pagination, persistence, and multi-turn continuation
+    var fakeClock = 1_700_000_000_000L
+    var persistedRaw = ""
+    val historyStore = TaskHistoryStore(
+        clockMs = { fakeClock += 1_000L; fakeClock },
+        onChanged = { list -> persistedRaw = TaskHistoryStore.serialize(list) }
+    )
+    val t1 = historyStore.startTask("查今天北京天气", "gpt-4.1")
+    historyStore.appendStep(t1.id, HarnessStepEntry(1, "think", "思考中")) // skipped in trace
+    historyStore.appendStep(
+        t1.id,
+        HarnessStepEntry(1, "tool", "调用 app(open)", detail = "工具：app\n结果：ok", toolName = "app", ok = true, durationMs = 210L)
+    )
+    historyStore.finishTask(t1.id, ok = true, cancelled = false, finalText = "北京今天晴，24°C", stepsUsedInRound = 2)
+
+    val t2 = historyStore.startTask("打开计算器算 365x24", "qwen3-vl")
+    historyStore.finishTask(t2.id, ok = true, cancelled = false, finalText = "结果为 8760", stepsUsedInRound = 4)
+
+    for (i in 3..8) {
+        val ti = historyStore.startTask("批量任务 #$i", "deepseek-chat")
+        historyStore.finishTask(ti.id, ok = true, cancelled = false, finalText = "输出 #$i", stepsUsedInRound = 1)
+    }
+
+    // Newest task is first; pagination splits 8 tasks into 5 + remaining 3
+    val p1 = historyStore.page("", 5)
+    check(p1.totalMatching == 8 && p1.items.size == 5 && p1.hasMore && p1.remaining == 3)
+    check(p1.items.first().goal == "批量任务 #8")
+
+    // Search filters by goal, output, model, and tool name
+    check(historyStore.search("8760").map { it.id } == listOf(t2.id))
+    check(historyStore.search("gpt-4.1").map { it.id } == listOf(t1.id))
+    check(historyStore.search("北京").map { it.id } == listOf(t1.id))
+    check(historyStore.search("不存在的关键词").isEmpty())
+
+    // Continuing an earlier task (t1) bubbles it to the top, adds a "user" divider step, and accumulates turns
+    val resumedT1 = historyStore.resumeTask(t1.id, "顺便查一下明天降水概率", "gpt-4.1")
+    check(resumedT1 != null && resumedT1.status == "running" && resumedT1.turns.size == 2)
+    check(resumedT1.steps.last().kind == "user" && resumedT1.steps.last().detail == "顺便查一下明天降水概率")
+    check(!historyStore.delete(t1.id)) // cannot delete running task
+    historyStore.appendStep(
+        t1.id,
+        HarnessStepEntry(1, "tool", "调用 click(明天)", detail = "工具：click\n结果：ok", toolName = "click", ok = true, durationMs = 150L),
+        stepOffset = resumedT1.stepsUsed
+    )
+    val finishedT1 = historyStore.finishTask(
+        t1.id,
+        ok = true,
+        cancelled = false,
+        finalText = "明天多云，降水概率 10%",
+        stepsUsedInRound = 1,
+        stepOffset = resumedT1.stepsUsed
+    )
+    check(finishedT1 != null && finishedT1.status == "completed" && finishedT1.stepsUsed == 3 && finishedT1.turns.size == 2)
+    check(historyStore.listAll().first().id == t1.id) // bubbled to top!
+    check(historyStore.search("降水概率").map { it.id } == listOf(t1.id))
+
+    // Round-trip serialization + stale running task recovery on reload
+    check(persistedRaw.isNotEmpty())
+    val tRunning = historyStore.startTask("进行中任务", "gpt-4.1")
+    val reloaded = TaskHistoryStore(initial = TaskHistoryStore.deserialize(persistedRaw))
+    check(reloaded.get(tRunning.id)?.status == "stopped")
+    check(reloaded.get(t1.id)?.finalText == "明天多云，降水概率 10%")
+    check(reloaded.get(t1.id)?.turns?.size == 2)
+    check(reloaded.delete(t2.id) && reloaded.get(t2.id) == null)
+
+    // 11. MiniHarness multi-turn continuation injects prior turns before new follow-up instruction
+    val contReqs = ArrayList<String>()
+    val contServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val contThread = Thread {
+        contServer.accept().use { s ->
+            val inp = s.getInputStream()
+            val headerBuf = ByteArrayOutputStream()
+            var len = 0
+            while (true) {
+                val b = inp.read()
+                if (b < 0) break
+                headerBuf.write(b)
+                val cur = headerBuf.toString("ISO-8859-1")
+                if (cur.endsWith("\r\n\r\n")) {
+                    for (line in cur.split("\r\n")) {
+                        if (line.lowercase().startsWith("content-length:")) {
+                            len = line.substringAfter(':').trim().toInt()
+                        }
+                    }
+                    break
+                }
+            }
+            val reqBytes = ByteArray(len)
+            var off = 0
+            while (off < len) {
+                val n = inp.read(reqBytes, off, len - off)
+                if (n < 0) break
+                off += n
+            }
+            contReqs.add(String(reqBytes, Charsets.UTF_8))
+            val body = """{"choices":[{"message":{"role":"assistant","content":"已基于之前天气结果补充明天建议：带一件薄外套。"}}]}""".toByteArray(Charsets.UTF_8)
+            val hdr = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+            s.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+            s.getOutputStream().write(body)
+            s.getOutputStream().flush()
+        }
+    }.apply { isDaemon = true }
+    contThread.start()
+    try {
+        val contHarness = MiniHarness(
+            engine = engine,
+            config = LlmConfig(
+                baseUrl = "http://127.0.0.1:${contServer.localPort}/v1",
+                apiKey = "sk-cont",
+                model = "mock-cont",
+                vision = false,
+                contextWindow = 128_000
+            )
+        )
+        val contRes = contHarness.run("给我穿衣建议", priorTurns = finishedT1.turns)
+        check(contRes.ok && contRes.finalText.contains("薄外套"))
+        check(contReqs.size == 1)
+        check(contReqs[0].contains("查今天北京天气"))
+        check(contReqs[0].contains("北京今天晴，24°C"))
+        check(contReqs[0].contains("明天多云，降水概率 10%"))
+        check(contReqs[0].contains("给我穿衣建议"))
+        check(contReqs[0].contains("permission popup") && contReqs[0].contains("protected_package"))
+        check(contReqs[0].contains("Proactively use batch"))
+    } finally {
+        runCatching { contServer.close() }
     }
 
     println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")

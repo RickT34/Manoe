@@ -36,6 +36,12 @@ import java.util.Date
 import java.util.Locale
 
 class Dashboard : Activity() {
+    companion object {
+        const val EXTRA_OPEN_TASK_ID = "open_task_id"
+        private const val TASK_PAGE_SIZE = 5
+        private const val TASK_PAGE_STEP = 10
+    }
+
     private val agent get() = application as Agent
     private lateinit var kit: UiKit
 
@@ -53,11 +59,19 @@ class Dashboard : Activity() {
     private var showAllLogs = false
     private var askedNotice = false
     private var lastRenderStamp = ""
+    private var taskSearchQuery = ""
+    private var taskVisibleLimit = TASK_PAGE_SIZE
+    private var selectedTaskId: String? = null
+    private val expandedStepIndices = LinkedHashSet<Int>()
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+    private val fullDateTimeFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
+    private val dayFmt = SimpleDateFormat("yyyy-MM-dd", Locale.getDefault())
     private val update = { refreshUi() }
 
     // Persistent top-level chrome
+    private lateinit var appFrame: FrameLayout
     private lateinit var rootLayout: LinearLayout
     private lateinit var headerBar: LinearLayout
     private lateinit var headerPill: UiKit.PillHolder
@@ -84,7 +98,23 @@ class Dashboard : Activity() {
     private lateinit var taskCaption: TextView
     private lateinit var taskRunningCard: LinearLayout
     private lateinit var taskRunningStep: TextView
-    private lateinit var taskTimelineCard: LinearLayout
+    private lateinit var taskHistoryCountSlot: FrameLayout
+    private lateinit var taskSearchInput: EditText
+    private lateinit var taskSearchClearBtn: View
+    private lateinit var taskHistoryListBox: LinearLayout
+
+    // Full-screen Task Trace Detail overlay (persistent EditText for follow-up commands)
+    private lateinit var taskDetailRoot: LinearLayout
+    private lateinit var taskDetailHeader: LinearLayout
+    private lateinit var taskDetailStatusSlot: FrameLayout
+    private lateinit var taskDetailScroll: ScrollView
+    private lateinit var taskDetailColumn: LinearLayout
+    private lateinit var taskDetailBottomBar: LinearLayout
+    private lateinit var taskDetailFollowUpRow: LinearLayout
+    private lateinit var taskDetailFollowUpInput: EditText
+    private lateinit var taskDetailFollowUpBtnSlot: FrameLayout
+    private lateinit var taskDetailRunningRow: LinearLayout
+    private lateinit var taskDetailRunningText: TextView
 
     // Connect / Settings / Onboarding dynamic inner containers
     private lateinit var connectColumn: LinearLayout
@@ -106,13 +136,67 @@ class Dashboard : Activity() {
 
         showingOnboarding = !agent.onboardingDone && !permissionStatus().coreReady
         buildChrome()
-        setContentView(rootLayout)
+        setContentView(appFrame)
+        handleIncomingIntent(intent)
         refreshUi(force = true)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) {
+            setIntent(intent)
+            handleIncomingIntent(intent)
+            refreshUi(force = true)
+        }
     }
 
     override fun onResume() {
         super.onResume()
         agent.changed = update
+        val pending = agent.pendingOpenTaskId
+        if (pending != null) {
+            agent.pendingOpenTaskId = null
+            openTaskDetail(pending)
+        }
+        refreshUi(force = true)
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onBackPressed() {
+        if (selectedTaskId != null) {
+            closeTaskDetail()
+            return
+        }
+        super.onBackPressed()
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        val fromExtra = intent?.getStringExtra(EXTRA_OPEN_TASK_ID)
+        val target = fromExtra ?: agent.pendingOpenTaskId
+        if (!target.isNullOrBlank()) {
+            agent.pendingOpenTaskId = null
+            intent?.removeExtra(EXTRA_OPEN_TASK_ID)
+            openTaskDetail(target)
+        }
+    }
+
+    private fun openTaskDetail(taskId: String) {
+        if (agent.taskHistory.get(taskId) == null) return
+        showingOnboarding = false
+        activeTab = Tab.TASK
+        if (selectedTaskId != taskId) {
+            selectedTaskId = taskId
+            expandedStepIndices.clear()
+            taskDetailFollowUpInput.setText("")
+            taskDetailScroll.scrollTo(0, 0)
+        }
+        refreshUi(force = true)
+    }
+
+    private fun closeTaskDetail() {
+        selectedTaskId = null
+        expandedStepIndices.clear()
         refreshUi(force = true)
     }
 
@@ -135,6 +219,9 @@ class Dashboard : Activity() {
     }
 
     private fun buildChrome() {
+        appFrame = FrameLayout(this).apply {
+            setBackgroundColor(Palette.BG)
+        }
         rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Palette.BG)
@@ -251,8 +338,13 @@ class Dashboard : Activity() {
         }
         rootLayout.addView(bottomNav, LinearLayout.LayoutParams(-1, -2))
 
+        // 5. Full-screen Task Trace Detail Overlay
+        buildTaskDetailView()
+        appFrame.addView(rootLayout, FrameLayout.LayoutParams(-1, -1))
+        appFrame.addView(taskDetailRoot, FrameLayout.LayoutParams(-1, -1))
+
         // Handle System Bars & IME cleanly (hide bottom nav when keyboard is open)
-        rootLayout.setOnApplyWindowInsetsListener { _, insets ->
+        appFrame.setOnApplyWindowInsetsListener { _, insets ->
             val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
             val imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val ime = insets.getInsets(WindowInsets.Type.ime())
@@ -262,20 +354,118 @@ class Dashboard : Activity() {
                 sys.right + kit.dp(18),
                 kit.dp(10)
             )
+            taskDetailHeader.setPadding(
+                sys.left + kit.dp(14),
+                sys.top + kit.dp(10),
+                sys.right + kit.dp(14),
+                kit.dp(10)
+            )
             val bottomPad = if (imeVisible) ime.bottom else sys.bottom
             if (imeVisible) {
                 bottomNav.visibility = View.GONE
                 navDivider.visibility = View.GONE
                 rootLayout.setPadding(0, 0, 0, bottomPad)
+                taskDetailBottomBar.setPadding(
+                    sys.left + kit.dp(14),
+                    kit.dp(10),
+                    sys.right + kit.dp(14),
+                    ime.bottom + kit.dp(10)
+                )
             } else {
-                val showNav = !showingOnboarding
+                val showNav = !showingOnboarding && selectedTaskId == null
                 bottomNav.visibility = if (showNav) View.VISIBLE else View.GONE
                 navDivider.visibility = if (showNav) View.VISIBLE else View.GONE
                 bottomNav.setPadding(kit.dp(8), kit.dp(8), kit.dp(8), sys.bottom + kit.dp(8))
                 rootLayout.setPadding(0, 0, 0, 0)
+                taskDetailBottomBar.setPadding(
+                    sys.left + kit.dp(14),
+                    kit.dp(10),
+                    sys.right + kit.dp(14),
+                    sys.bottom + kit.dp(10)
+                )
             }
             insets
         }
+    }
+
+    private fun buildTaskDetailView() {
+        taskDetailRoot = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.BG)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+        }
+
+        // Top Bar
+        taskDetailHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Palette.BG)
+            setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(10))
+        }
+        val backBtn = kit.compactChipButton("← 返回", null, Palette.SURFACE_ALT, Palette.TEXT_PRIMARY, Palette.BORDER) {
+            closeTaskDetail()
+        }
+        val titleTv = kit.text("任务轨迹", 17f, Palette.TEXT_PRIMARY, bold = true, maxLines = 1)
+        taskDetailStatusSlot = FrameLayout(this)
+        taskDetailHeader.addView(backBtn)
+        taskDetailHeader.addView(titleTv, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(12) })
+        taskDetailHeader.addView(taskDetailStatusSlot, LinearLayout.LayoutParams(-2, -2))
+        taskDetailRoot.addView(taskDetailHeader, LinearLayout.LayoutParams(-1, -2))
+        taskDetailRoot.addView(kit.divider())
+
+        // Scrollable Trace Body
+        taskDetailColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
+        }
+        taskDetailScroll = wrapScroll(taskDetailColumn)
+        taskDetailRoot.addView(taskDetailScroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        // Bottom Continue-Instruction / Running Controls Bar
+        taskDetailRoot.addView(kit.divider())
+        taskDetailBottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Palette.NAV_BG)
+            setPadding(kit.dp(14), kit.dp(10), kit.dp(14), kit.dp(12))
+        }
+
+        taskDetailFollowUpRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        taskDetailFollowUpInput = kit.inputField("继续发送指令，在当前任务上接着执行…", 1000, singleLine = false).apply {
+            minLines = 1
+            maxLines = 3
+            setPadding(kit.dp(12), kit.dp(10), kit.dp(12), kit.dp(10))
+        }
+        taskDetailFollowUpBtnSlot = FrameLayout(this)
+        taskDetailFollowUpRow.addView(
+            taskDetailFollowUpInput,
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(10) }
+        )
+        taskDetailFollowUpRow.addView(taskDetailFollowUpBtnSlot, LinearLayout.LayoutParams(-2, -2))
+        taskDetailBottomBar.addView(taskDetailFollowUpRow, LinearLayout.LayoutParams(-1, -2))
+
+        taskDetailRunningRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        taskDetailRunningText = kit.text("AI 任务执行中…", 13f, Palette.AI_BLUE, bold = true, maxLines = 1)
+        val pauseDetailBtn = kit.compactChipButton("暂停", null, Palette.AMBER_BG, Palette.AMBER, Palette.AMBER) {
+            if (agent.harnessWaitingUser) showResumeReplyDialog() else agent.pauseHarness()
+        }
+        val stopDetailBtn = kit.compactChipButton("停止", "ic_stop", Palette.CRIMSON_SOLID, Palette.WHITE, 0) {
+            agent.stopHarness()
+        }
+        taskDetailRunningRow.addView(taskDetailRunningText, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(8) })
+        taskDetailRunningRow.addView(pauseDetailBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = kit.dp(6) })
+        taskDetailRunningRow.addView(stopDetailBtn, LinearLayout.LayoutParams(-2, -2))
+        taskDetailBottomBar.addView(taskDetailRunningRow, LinearLayout.LayoutParams(-1, -2))
+
+        taskDetailRoot.addView(taskDetailBottomBar, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun wrapScroll(child: View): ScrollView = ScrollView(this).apply {
@@ -329,13 +519,23 @@ class Dashboard : Activity() {
             indeterminateTintList = android.content.res.ColorStateList.valueOf(Palette.AI_BLUE)
             layoutParams = LinearLayout.LayoutParams(-1, kit.dp(6)).apply { topMargin = kit.dp(10) }
         }
-        val stopBtn = kit.button("停止 AI 任务", Palette.CRIMSON_SOLID, Palette.WHITE, "ic_stop", 0, 46, true) {
+        val runBtnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val viewLiveBtn = kit.button("查看实时轨迹", Palette.SURFACE, Palette.AI_BLUE, "ic_terminal", Palette.AI_BLUE, 44, true) {
+            val activeId = agent.activeTaskId ?: agent.taskHistory.listAll().firstOrNull()?.id
+            if (activeId != null) openTaskDetail(activeId)
+        }
+        val stopBtn = kit.button("停止", Palette.CRIMSON_SOLID, Palette.WHITE, "ic_stop", 0, 44, true) {
             agent.stopHarness()
         }
+        runBtnRow.addView(viewLiveBtn, LinearLayout.LayoutParams(0, -2, 1.3f).apply { marginEnd = kit.dp(8) })
+        runBtnRow.addView(stopBtn, LinearLayout.LayoutParams(0, -2, 0.9f))
         taskRunningCard.addView(runHead)
         taskRunningCard.addView(taskRunningStep, kit.lpMatchWrap(6))
         taskRunningCard.addView(progress)
-        taskRunningCard.addView(stopBtn, kit.lpMatchWrap(12))
+        taskRunningCard.addView(runBtnRow, kit.lpMatchWrap(12))
         col.addView(taskRunningCard, kit.lpMatchWrap(0).apply { bottomMargin = kit.dp(12) })
 
         // Main Task Composer Card
@@ -375,9 +575,43 @@ class Dashboard : Activity() {
         composer.addView(taskCaption, kit.lpMatchWrap(8))
         col.addView(composer, kit.lpMatchWrap(0))
 
-        // Recent Execution Timeline Card
-        taskTimelineCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
-        col.addView(taskTimelineCard, kit.lpMatchWrap(12))
+        // Task History Card (Persistent search box + sorted recent tasks + expand more)
+        val historyCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
+        taskHistoryCountSlot = FrameLayout(this)
+        historyCard.addView(kit.sectionHeader("任务记录", taskHistoryCountSlot))
+
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        taskSearchInput = kit.inputField("搜索任务目标、输出结果或模型…", 120, singleLine = true).apply {
+            setPadding(kit.dp(12), kit.dp(10), kit.dp(12), kit.dp(10))
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    val q = s?.toString().orEmpty()
+                    if (q != taskSearchQuery) {
+                        taskSearchQuery = q
+                        taskVisibleLimit = TASK_PAGE_SIZE
+                        taskSearchClearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
+                        renderTaskHistoryList()
+                    }
+                }
+                override fun afterTextChanged(s: Editable?) {}
+            })
+        }
+        taskSearchClearBtn = kit.compactChipButton("清除", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER) {
+            taskSearchInput.setText("")
+        }.apply { visibility = View.GONE }
+        searchRow.addView(taskSearchInput, LinearLayout.LayoutParams(0, -2, 1f))
+        searchRow.addView(taskSearchClearBtn, LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(8) })
+        historyCard.addView(searchRow, kit.lpMatchWrap(10))
+
+        taskHistoryListBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        historyCard.addView(taskHistoryListBox, kit.lpMatchWrap(8))
+        col.addView(historyCard, kit.lpMatchWrap(12))
 
         taskPage = wrapScroll(col)
     }
@@ -402,13 +636,19 @@ class Dashboard : Activity() {
         val calls = agent.recentCalls()
         val steps = agent.recentHarnessSteps()
 
-        // Toggle Onboarding vs Main Workspace
-        headerBar.visibility = if (showingOnboarding) View.GONE else View.VISIBLE
-        onboardingPage.visibility = if (showingOnboarding) View.VISIBLE else View.GONE
-        taskPage.visibility = if (!showingOnboarding && activeTab == Tab.TASK) View.VISIBLE else View.GONE
-        connectPage.visibility = if (!showingOnboarding && activeTab == Tab.CONNECT) View.VISIBLE else View.GONE
-        settingsPage.visibility = if (!showingOnboarding && activeTab == Tab.SETTINGS) View.VISIBLE else View.GONE
-        bottomNav.visibility = if (showingOnboarding) View.GONE else View.VISIBLE
+        val showingDetail = selectedTaskId != null && agent.taskHistory.get(selectedTaskId) != null
+        if (selectedTaskId != null && !showingDetail) {
+            selectedTaskId = null
+        }
+
+        // Toggle Onboarding vs Main Workspace vs Full-screen Task Detail
+        taskDetailRoot.visibility = if (showingDetail) View.VISIBLE else View.GONE
+        headerBar.visibility = if (showingOnboarding || showingDetail) View.GONE else View.VISIBLE
+        onboardingPage.visibility = if (showingOnboarding && !showingDetail) View.VISIBLE else View.GONE
+        taskPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.TASK) View.VISIBLE else View.GONE
+        connectPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.CONNECT) View.VISIBLE else View.GONE
+        settingsPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.SETTINGS) View.VISIBLE else View.GONE
+        bottomNav.visibility = if (showingOnboarding || showingDetail) View.GONE else View.VISIBLE
 
         // Header Status Pill
         when {
@@ -428,7 +668,7 @@ class Dashboard : Activity() {
         }
 
         // Global Floating AI Bar (visible when AI is running on Connect / Settings tab)
-        val showFloating = !showingOnboarding && aiRunning && activeTab != Tab.TASK
+        val showFloating = !showingOnboarding && !showingDetail && aiRunning && activeTab != Tab.TASK
         runningBar.visibility = if (showFloating) View.VISIBLE else View.GONE
         if (showFloating) {
             runningBarText.text = agent.harnessStatus.ifBlank { "AI 任务执行中…" }
@@ -453,19 +693,23 @@ class Dashboard : Activity() {
         }
 
         val stamp = listOf(
-            showingOnboarding, activeTab, perms, policy, cfg, llm, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
-            agent.harnessStatus, agent.lastHarnessResult, keys.size, keys.firstOrNull()?.lastUsed,
+            showingOnboarding, showingDetail, selectedTaskId, expandedStepIndices.joinToString(","),
+            activeTab, perms, policy, cfg, llm, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
+            agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
+            keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
             showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.message
         ).joinToString("|")
         if (!force && stamp == lastRenderStamp) return
         lastRenderStamp = stamp
 
-        if (showingOnboarding) {
+        if (showingDetail) {
+            renderTaskDetail(perms, llm, aiRunning)
+        } else if (showingOnboarding) {
             renderOnboardingPage(perms)
         } else {
             when (activeTab) {
-                Tab.TASK -> updateTaskPage(perms, cfg, llm, aiRunning, steps)
+                Tab.TASK -> updateTaskPage(perms, cfg, llm, aiRunning)
                 Tab.CONNECT -> renderConnectPage(perms, cfg, active, aiRunning, keys, calls)
                 Tab.SETTINGS -> renderSettingsPage(perms, policy, cfg, active, aiRunning)
             }
@@ -479,8 +723,7 @@ class Dashboard : Activity() {
         perms: PermissionStatus,
         cfg: ServerConfig,
         llm: LlmConfig,
-        aiRunning: Boolean,
-        steps: List<HarnessStepEntry>
+        aiRunning: Boolean
     ) {
         taskPermBanner.visibility = if (!perms.accessibility) View.VISIBLE else View.GONE
         taskRunningCard.visibility = if (aiRunning) View.VISIBLE else View.GONE
@@ -493,12 +736,13 @@ class Dashboard : Activity() {
         val modelRow = if (llm.isConfigured) {
             val stepText = if (llm.maxSteps == 0) "不限步数" else "上限 ${llm.maxSteps} 步"
             val visionText = if (llm.vision) "多模态视觉开" else "仅控件树"
+            val ctxText = if (llm.contextWindow > 0) "上下文 ${ModelContextResolver.formatTokens(llm.contextWindow)}" else "自动上下文"
             kit.actionRow(
                 iconName = "ic_cpu",
                 iconTint = Palette.EMERALD,
                 iconBg = Palette.EMERALD_BG,
                 title = llm.model,
-                subtitle = "$visionText · $stepText",
+                subtitle = "$visionText · $stepText · $ctxText",
                 badgeText = "已配置",
                 badgeBg = Palette.EMERALD_BG,
                 badgeFg = Palette.EMERALD,
@@ -552,52 +796,276 @@ class Dashboard : Activity() {
         val scopeText = if (cfg.bindAll) "MCP 监听 0.0.0.0:${cfg.port}" else "MCP 仅本机 127.0.0.1:${cfg.port}"
         taskCaption.text = "执行时自动切到后台 · $scopeText · 通知栏可随时停止"
 
-        // Execution Timeline Card
-        taskTimelineCard.removeAllViews()
-        val lastResult = agent.lastHarnessResult
-        val headerBadge = when {
-            aiRunning -> kit.pill("执行中", Palette.AI_BLUE_BG, Palette.AI_BLUE, Palette.AI_BLUE).root
-            lastResult == null -> null
-            lastResult.ok -> kit.pill("已完成 · ${lastResult.stepsUsed} 步", Palette.EMERALD_BG, Palette.EMERALD).root
-            lastResult.cancelled -> kit.pill("已停止 · ${lastResult.stepsUsed} 步", Palette.AMBER_BG, Palette.AMBER).root
-            else -> kit.pill("未完成", Palette.CRIMSON_BG, Palette.CRIMSON).root
-        }
-        taskTimelineCard.addView(kit.sectionHeader("最近一次执行轨迹", headerBadge))
+        renderTaskHistoryList()
+    }
 
-        if (steps.isEmpty()) {
+    private fun renderTaskHistoryList() {
+        val totalAll = agent.taskHistory.listAll().size
+        val page = agent.taskHistory.page(taskSearchQuery, taskVisibleLimit)
+        taskHistoryCountSlot.removeAllViews()
+        val countLabel = if (taskSearchQuery.isBlank()) {
+            "共 $totalAll 条"
+        } else {
+            "匹配 ${page.totalMatching} / $totalAll"
+        }
+        taskHistoryCountSlot.addView(
+            kit.pill(countLabel, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root
+        )
+
+        taskHistoryListBox.removeAllViews()
+        if (page.items.isEmpty()) {
             val emptyRow = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(kit.dp(4), kit.dp(12), kit.dp(4), kit.dp(4))
+                setPadding(kit.dp(4), kit.dp(12), kit.dp(4), kit.dp(6))
                 addView(kit.iconBadge("ic_sparkles", Palette.TEXT_MUTED, Palette.SURFACE_ALT, 38, 18))
                 val c = LinearLayout(this@Dashboard).apply {
                     orientation = LinearLayout.VERTICAL
-                    addView(kit.text("暂无执行记录", 13.5f, Palette.TEXT_SECONDARY, bold = true))
-                    addView(kit.text("下达任务后，每一步决策与工具调用会按时间线实时展示。", 12f, Palette.TEXT_MUTED))
+                    if (taskSearchQuery.isBlank()) {
+                        addView(kit.text("暂无任务记录", 13.5f, Palette.TEXT_SECONDARY, bold = true))
+                        addView(kit.text("执行过的任务会按最近时间排列，点开可查看输出、展开每步轨迹并继续追问。", 12f, Palette.TEXT_MUTED))
+                    } else {
+                        addView(kit.text("未找到匹配「$taskSearchQuery」的任务", 13.5f, Palette.TEXT_SECONDARY, bold = true))
+                        addView(kit.text("试试搜索任务关键词、结果片段或模型名称。", 12f, Palette.TEXT_MUTED))
+                    }
                 }
                 addView(c, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(12) })
             }
-            taskTimelineCard.addView(emptyRow)
-        } else {
-            if (agent.lastHarnessGoal.isNotEmpty()) {
-                taskTimelineCard.addView(
-                    kit.text("目标：${agent.lastHarnessGoal}", 12.5f, Palette.TEXT_SECONDARY, maxLines = 2),
-                    kit.lpMatchWrap(8)
-                )
+            taskHistoryListBox.addView(emptyRow)
+            return
+        }
+
+        for ((idx, rec) in page.items.withIndex()) {
+            val (statusIcon, statusTint, statusBg) = taskStatusVisual(rec.status)
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = kit.ripple(Palette.SURFACE_ALT, 12, Palette.BORDER, 1)
+                setPadding(kit.dp(13), kit.dp(11), kit.dp(12), kit.dp(11))
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { openTaskDetail(rec.id) }
             }
-            val ordered = steps.take(10).reversed()
-            ordered.forEachIndexed { idx, entry ->
-                val isLast = idx == ordered.lastIndex
-                val row = LinearLayout(this).apply {
+
+            val topRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            topRow.addView(kit.iconBadge(statusIcon, statusTint, statusBg, 30, 16))
+            topRow.addView(
+                kit.text(rec.goal, 14f, Palette.TEXT_PRIMARY, bold = true, maxLines = 2),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10); marginEnd = kit.dp(6) }
+            )
+            topRow.addView(kit.icon("ic_chevron_right", 16, Palette.TEXT_MUTED))
+            row.addView(topRow, LinearLayout.LayoutParams(-1, -2))
+
+            val preview = when {
+                rec.status == "running" -> agent.harnessStatus.ifBlank { "正在执行中…" }
+                rec.finalText.isNotBlank() -> rec.finalText.replace('\n', ' ')
+                else -> "暂无最终输出"
+            }
+            row.addView(
+                kit.text(preview, 12.2f, if (rec.status == "running") Palette.AI_BLUE else Palette.TEXT_SECONDARY, maxLines = 2),
+                kit.lpMatchWrap(6)
+            )
+
+            val metaParts = ArrayList<String>()
+            metaParts.add(formatTaskTime(rec.sortTimeMs))
+            metaParts.add("${rec.stepsUsed} 步")
+            if (rec.turns.size > 1) metaParts.add("${rec.turns.size} 轮")
+            if (rec.durationMs > 0L) metaParts.add(formatDuration(rec.durationMs))
+            if (rec.model.isNotBlank()) metaParts.add(rec.model)
+            row.addView(
+                kit.text(metaParts.joinToString(" · "), 11.2f, Palette.TEXT_MUTED, mono = true, maxLines = 1),
+                kit.lpMatchWrap(5)
+            )
+
+            taskHistoryListBox.addView(row, kit.lpMatchWrap(if (idx == 0) 2 else 8))
+        }
+
+        if (page.hasMore) {
+            val moreBtn = kit.button(
+                "展开更多（还有 ${page.remaining} 条）",
+                Palette.SURFACE_ALT,
+                Palette.EMERALD,
+                "ic_plus",
+                Palette.BORDER_BRIGHT,
+                42,
+                true
+            ) {
+                taskVisibleLimit += TASK_PAGE_STEP
+                renderTaskHistoryList()
+            }
+            taskHistoryListBox.addView(moreBtn, kit.lpMatchWrap(10))
+        } else if (taskVisibleLimit > TASK_PAGE_SIZE && page.totalMatching > TASK_PAGE_SIZE) {
+            val collapseBtn = kit.button(
+                "收起部分记录",
+                Palette.SURFACE_ALT,
+                Palette.TEXT_SECONDARY,
+                null,
+                Palette.BORDER,
+                40,
+                true
+            ) {
+                taskVisibleLimit = TASK_PAGE_SIZE
+                renderTaskHistoryList()
+            }
+            taskHistoryListBox.addView(collapseBtn, kit.lpMatchWrap(10))
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Full-screen Task Trace Detail Page
+    // -------------------------------------------------------------------------
+    private fun renderTaskDetail(perms: PermissionStatus, llm: LlmConfig, aiRunning: Boolean) {
+        val taskId = selectedTaskId ?: return
+        val rec = agent.taskHistory.get(taskId) ?: run {
+            closeTaskDetail()
+            return
+        }
+        val isThisRunning = aiRunning && agent.activeTaskId == rec.id
+
+        // Header Status Pill
+        taskDetailStatusSlot.removeAllViews()
+        val (statusLabel, statusBg, statusFg) = when (rec.status) {
+            "running" -> Triple("执行中 · 第 ${rec.stepsUsed} 步", Palette.AI_BLUE_BG, Palette.AI_BLUE)
+            "completed" -> Triple("已完成 · ${rec.stepsUsed} 步", Palette.EMERALD_BG, Palette.EMERALD)
+            "stopped" -> Triple("已停止 · ${rec.stepsUsed} 步", Palette.AMBER_BG, Palette.AMBER)
+            else -> Triple("执行失败 · ${rec.stepsUsed} 步", Palette.CRIMSON_BG, Palette.CRIMSON)
+        }
+        taskDetailStatusSlot.addView(kit.pill(statusLabel, statusBg, statusFg, statusFg).root)
+
+        // Rebuild Scrollable Content
+        taskDetailColumn.removeAllViews()
+
+        // Card 1: Original Goal + Metadata
+        val goalCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 14, 14)
+        val deleteBtn = if (!isThisRunning) {
+            kit.compactChipButton("删除", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
+                confirm("删除此任务记录？", "将永久移除该任务的最终输出与执行轨迹。", "确认删除") {
+                    agent.deleteTaskRecord(rec.id)
+                    closeTaskDetail()
+                }
+            }
+        } else null
+        goalCard.addView(kit.sectionHeader("任务目标", deleteBtn))
+        goalCard.addView(
+            kit.text(rec.goal, 15f, Palette.TEXT_PRIMARY, bold = true).apply { setTextIsSelectable(true) },
+            kit.lpMatchWrap(8)
+        )
+        val metaItems = ArrayList<String>()
+        metaItems.add("最近执行：${fullDateTimeFmt.format(Date(rec.sortTimeMs))}")
+        if (rec.durationMs > 0L) metaItems.add("耗时 ${formatDuration(rec.durationMs)}")
+        if (rec.turns.size > 1) metaItems.add("共 ${rec.turns.size} 轮对话")
+        if (rec.model.isNotBlank()) metaItems.add("模型：${rec.model}")
+        goalCard.addView(
+            kit.text(metaItems.joinToString(" · "), 11.8f, Palette.TEXT_MUTED, mono = true),
+            kit.lpMatchWrap(6)
+        )
+        taskDetailColumn.addView(goalCard, kit.lpMatchWrap(0))
+
+        // Card 2: Final Output (Directly visible & selectable)
+        val outStroke = when (rec.status) {
+            "completed" -> Palette.EMERALD_DARK
+            "running" -> Palette.AI_BLUE
+            "stopped" -> Palette.AMBER
+            else -> Palette.CRIMSON
+        }
+        val outCard = kit.card(Palette.SURFACE, outStroke, 16, 15, 14)
+        val finalDisplay = when {
+            isThisRunning -> agent.harnessStatus.ifBlank { "AI 正在后台执行，完成后这里会展示最终输出结果…" }
+            rec.finalText.isNotBlank() -> rec.finalText
+            else -> "本次任务暂无最终输出文本。"
+        }
+        val copyOutBtn = if (rec.finalText.isNotBlank()) {
+            kit.compactChipButton("复制输出", null, Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD_DARK) {
+                copyText("任务输出结果", rec.finalText)
+            }
+        } else null
+        outCard.addView(kit.sectionHeader("最终输出", copyOutBtn))
+        outCard.addView(
+            kit.text(
+                finalDisplay,
+                14.2f,
+                if (isThisRunning) Palette.AI_BLUE else Palette.TEXT_PRIMARY
+            ).apply {
+                setTextIsSelectable(true)
+                setLineSpacing(0f, 1.32f)
+            },
+            kit.lpMatchWrap(10)
+        )
+        taskDetailColumn.addView(outCard, kit.lpMatchWrap(12))
+
+        // Card 3: Expandable Per-Step Execution Trace
+        val traceCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
+        val expandableIndices = rec.steps.mapIndexedNotNull { i, s -> if (s.detail.isNotBlank()) i else null }
+        val allExpanded = expandableIndices.isNotEmpty() && expandableIndices.all { it in expandedStepIndices }
+        val toggleAllBtn = if (expandableIndices.isNotEmpty()) {
+            kit.compactChipButton(
+                if (allExpanded) "全部收起" else "全部展开",
+                null,
+                Palette.SURFACE_ALT,
+                Palette.TEXT_SECONDARY,
+                Palette.BORDER_BRIGHT
+            ) {
+                if (allExpanded) expandedStepIndices.clear() else expandedStepIndices.addAll(expandableIndices)
+                refreshUi(force = true)
+            }
+        } else null
+        traceCard.addView(kit.sectionHeader("执行轨迹（${rec.steps.size} 条记录）", toggleAllBtn))
+
+        if (rec.steps.isEmpty()) {
+            traceCard.addView(
+                kit.text(
+                    if (isThisRunning) "正在等待第一步执行记录…" else "无详细步骤记录。",
+                    12.5f, Palette.TEXT_MUTED
+                ),
+                kit.lpMatchWrap(10)
+            )
+        } else {
+            rec.steps.forEachIndexed { idx, stepItem ->
+                val isLast = idx == rec.steps.lastIndex
+                val hasDetail = stepItem.detail.isNotBlank()
+                val isExpanded = hasDetail && idx in expandedStepIndices
+
+                if (stepItem.kind == "user") {
+                    val userBanner = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = kit.shape(Palette.EMERALD_BG, 10, Palette.EMERALD_DARK, 1)
+                        setPadding(kit.dp(12), kit.dp(9), kit.dp(12), kit.dp(9))
+                    }
+                    val uHeader = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(kit.icon("ic_play", 14, Palette.EMERALD))
+                        addView(
+                            kit.text("用户追加指令", 12f, Palette.EMERALD, bold = true),
+                            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(6) }
+                        )
+                        if (stepItem.timestampMs > 0L) {
+                            addView(kit.text(timeFmt.format(Date(stepItem.timestampMs)), 11f, Palette.TEXT_MUTED, mono = true))
+                        }
+                    }
+                    userBanner.addView(uHeader)
+                    userBanner.addView(
+                        kit.text(stepItem.detail.ifBlank { stepItem.summary }, 13.5f, Palette.TEXT_PRIMARY, bold = true)
+                            .apply { setTextIsSelectable(true) },
+                        kit.lpMatchWrap(5)
+                    )
+                    traceCard.addView(userBanner, kit.lpMatchWrap(10))
+                    return@forEachIndexed
+                }
+
+                val stepContainer = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.TOP
-                    setPadding(0, kit.dp(8), 0, kit.dp(2))
+                    setPadding(0, kit.dp(10), 0, kit.dp(2))
                 }
-                val (icName, icTint) = when (entry.kind) {
-                    "done" -> "ic_check_circle" to Palette.EMERALD
-                    "error" -> "ic_error_circle" to Palette.CRIMSON
-                    "tool" -> "ic_terminal" to Palette.AI_BLUE
-                    else -> "ic_sparkles" to if (isLast && aiRunning) Palette.AI_BLUE else Palette.TEXT_MUTED
+                val (icName, icTint) = when {
+                    stepItem.kind == "done" -> "ic_check_circle" to Palette.EMERALD
+                    stepItem.kind == "error" || !stepItem.ok -> "ic_error_circle" to Palette.CRIMSON
+                    stepItem.kind == "wait" -> "ic_alert_triangle" to Palette.AMBER
+                    stepItem.kind == "tool" -> "ic_terminal" to Palette.AI_BLUE
+                    else -> "ic_sparkles" to Palette.TEXT_SECONDARY
                 }
                 val marker = LinearLayout(this).apply {
                     orientation = LinearLayout.VERTICAL
@@ -606,24 +1074,166 @@ class Dashboard : Activity() {
                     if (!isLast) {
                         addView(View(this@Dashboard).apply {
                             setBackgroundColor(Palette.BORDER_BRIGHT)
-                            layoutParams = LinearLayout.LayoutParams(kit.dp(1), kit.dp(16)).apply { topMargin = kit.dp(3) }
+                            layoutParams = LinearLayout.LayoutParams(kit.dp(1), kit.dp(20)).apply { topMargin = kit.dp(4) }
                         })
                     }
                 }
-                val textColor = when (entry.kind) {
-                    "done" -> Palette.EMERALD
-                    "error" -> Palette.CRIMSON
-                    "tool" -> Palette.TEXT_PRIMARY
+
+                val contentCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val headRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    if (hasDetail) {
+                        background = kit.ripple(Palette.SURFACE_ALT, 9, if (isExpanded) Palette.BORDER_BRIGHT else Palette.BORDER, 1)
+                        setPadding(kit.dp(10), kit.dp(8), kit.dp(10), kit.dp(8))
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            if (idx in expandedStepIndices) expandedStepIndices.remove(idx)
+                            else expandedStepIndices.add(idx)
+                            refreshUi(force = true)
+                        }
+                    } else {
+                        setPadding(kit.dp(2), kit.dp(2), kit.dp(2), kit.dp(2))
+                    }
+                }
+
+                val titleCol = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                val stepMeta = buildString {
+                    if (stepItem.step > 0) append("第 ${stepItem.step} 步")
+                    if (stepItem.toolName.isNotBlank()) {
+                        if (isNotEmpty()) append(" · ")
+                        append(stepItem.toolName)
+                    }
+                    if (stepItem.durationMs > 0L) {
+                        if (isNotEmpty()) append(" · ")
+                        append("${stepItem.durationMs}ms")
+                    }
+                    if (stepItem.timestampMs > 0L) {
+                        if (isNotEmpty()) append(" · ")
+                        append(timeFmt.format(Date(stepItem.timestampMs)))
+                    }
+                }
+                if (stepMeta.isNotEmpty()) {
+                    titleCol.addView(kit.text(stepMeta, 11f, Palette.TEXT_MUTED, mono = true, maxLines = 1))
+                }
+                val summaryColor = when {
+                    stepItem.kind == "done" -> Palette.EMERALD
+                    stepItem.kind == "error" || !stepItem.ok -> Palette.CRIMSON
+                    stepItem.kind == "tool" -> Palette.TEXT_PRIMARY
                     else -> Palette.TEXT_SECONDARY
                 }
-                row.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(2) })
-                row.addView(
-                    kit.text(entry.summary, 13f, textColor, bold = entry.kind == "done" || entry.kind == "error"),
-                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+                titleCol.addView(
+                    kit.text(
+                        stepItem.summary,
+                        13f,
+                        summaryColor,
+                        bold = stepItem.kind == "done" || stepItem.kind == "error" || stepItem.kind == "tool",
+                        maxLines = if (isExpanded) 0 else 2
+                    ),
+                    kit.lpMatchWrap(2)
                 )
-                taskTimelineCard.addView(row)
+                headRow.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+                if (hasDetail) {
+                    headRow.addView(
+                        kit.text(if (isExpanded) "收起 ▴" else "详情 ▾", 11.5f, Palette.EMERALD, bold = true),
+                        LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(8) }
+                    )
+                }
+                contentCol.addView(headRow, LinearLayout.LayoutParams(-1, -2))
+
+                if (isExpanded) {
+                    val detailBox = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        background = kit.shape(Palette.TERMINAL_BG, 10, Palette.BORDER, 1)
+                        setPadding(kit.dp(11), kit.dp(9), kit.dp(11), kit.dp(9))
+                    }
+                    val detailTop = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(
+                            kit.text("步骤详情", 11f, Palette.TEXT_MUTED, bold = true),
+                            LinearLayout.LayoutParams(0, -2, 1f)
+                        )
+                        addView(kit.compactChipButton("复制", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER) {
+                            copyText("第 ${stepItem.step} 步详情", stepItem.detail)
+                        })
+                    }
+                    detailBox.addView(detailTop)
+                    detailBox.addView(
+                        kit.text(stepItem.detail, 11.8f, Palette.TERMINAL_INK, mono = true).apply {
+                            setTextIsSelectable(true)
+                        },
+                        kit.lpMatchWrap(6)
+                    )
+                    contentCol.addView(detailBox, kit.lpMatchWrap(6))
+                }
+
+                stepContainer.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(4) })
+                stepContainer.addView(contentCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) })
+                traceCard.addView(stepContainer, LinearLayout.LayoutParams(-1, -2))
             }
         }
+        taskDetailColumn.addView(traceCard, kit.lpMatchWrap(12))
+
+        // Bottom Bar: Live controls if THIS task is running, otherwise Continue-Instruction input bar
+        if (isThisRunning) {
+            taskDetailFollowUpRow.visibility = View.GONE
+            taskDetailRunningRow.visibility = View.VISIBLE
+            taskDetailRunningText.text = agent.harnessStatus.ifBlank { "AI 正在执行中…" }
+        } else {
+            taskDetailRunningRow.visibility = View.GONE
+            taskDetailFollowUpRow.visibility = View.VISIBLE
+            taskDetailFollowUpBtnSlot.removeAllViews()
+            val canContinue = !aiRunning && perms.accessibility && llm.isConfigured
+            val sendBtn = kit.button(
+                if (aiRunning) "运行中" else "继续执行",
+                if (canContinue) Palette.EMERALD else Palette.SURFACE_ALT,
+                if (canContinue) Palette.EMERALD_INK else Palette.TEXT_MUTED,
+                "ic_play",
+                if (canContinue) 0 else Palette.BORDER,
+                44,
+                !aiRunning
+            ) {
+                val followUp = taskDetailFollowUpInput.text.toString().trim()
+                when {
+                    !llm.isConfigured -> showLlmConfigDialog()
+                    !perms.accessibility -> openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                    followUp.isEmpty() -> Toast.makeText(this, "请输入要继续执行的指令", Toast.LENGTH_SHORT).show()
+                    else -> {
+                        if (agent.continueHarnessTask(rec.id, followUp)) {
+                            taskDetailFollowUpInput.setText("")
+                            moveTaskToBack(true)
+                        }
+                    }
+                }
+            }
+            taskDetailFollowUpBtnSlot.addView(sendBtn, FrameLayout.LayoutParams(-2, -2))
+        }
+    }
+
+    private fun taskStatusVisual(status: String): Triple<String, Int, Int> = when (status) {
+        "completed" -> Triple("ic_check_circle", Palette.EMERALD, Palette.EMERALD_BG)
+        "running" -> Triple("ic_sparkles", Palette.AI_BLUE, Palette.AI_BLUE_BG)
+        "stopped" -> Triple("ic_alert_triangle", Palette.AMBER, Palette.AMBER_BG)
+        else -> Triple("ic_error_circle", Palette.CRIMSON, Palette.CRIMSON_BG)
+    }
+
+    private fun formatTaskTime(tsMs: Long): String {
+        if (tsMs <= 0L) return ""
+        val nowDay = dayFmt.format(Date())
+        val recDay = dayFmt.format(Date(tsMs))
+        return if (nowDay == recDay) "今天 ${timeFmt.format(Date(tsMs)).take(5)}" else dateTimeFmt.format(Date(tsMs))
+    }
+
+    private fun formatDuration(ms: Long): String = when {
+        ms < 1_000L -> "${ms}ms"
+        ms < 60_000L -> String.format(Locale.US, "%.1fs", ms / 1000.0)
+        else -> "${ms / 60_000}m${(ms % 60_000) / 1000}s"
     }
 
     // -------------------------------------------------------------------------
@@ -1424,6 +2034,9 @@ class Dashboard : Activity() {
             inputType = InputType.TYPE_CLASS_NUMBER
             if (cur.maxSteps > 0) setText(cur.maxSteps.toString())
         }
+        val contextField = kit.inputField("上下文窗口（留空自动探测，如 128K / 1M）", 16).apply {
+            if (cur.contextWindow > 0) setText(ModelContextResolver.formatTokens(cur.contextWindow))
+        }
         val visionCheck = CheckBox(this).apply {
             text = "启用多模态视觉（发送屏幕截图给模型）"
             setTextColor(Palette.TEXT_PRIMARY)
@@ -1436,6 +2049,7 @@ class Dashboard : Activity() {
             addView(keyField, kit.lpMatchWrap(8))
             addView(modelField, kit.lpMatchWrap(8))
             addView(stepsField, kit.lpMatchWrap(8))
+            addView(contextField, kit.lpMatchWrap(8))
             addView(visionCheck, kit.lpMatchWrap(8))
         }
         AlertDialog.Builder(this)
@@ -1447,6 +2061,12 @@ class Dashboard : Activity() {
                 val url = urlField.text.toString().trim()
                 val model = modelField.text.toString().trim()
                 val steps = stepsField.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                val rawCtx = contextField.text.toString().trim()
+                val ctxWindow = ModelContextResolver.parseWindowInput(rawCtx)
+                if (rawCtx.isNotEmpty() && rawCtx != "0" && ctxWindow == 0) {
+                    Toast.makeText(this, "上下文窗口格式无效，可填如 128K / 1M / 200000 或留空", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
                 if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
                     Toast.makeText(this, "Base URL 需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
@@ -1457,7 +2077,8 @@ class Dashboard : Activity() {
                         apiKey = keyField.text.toString().trim(),
                         model = model,
                         vision = visionCheck.isChecked,
-                        maxSteps = steps
+                        maxSteps = steps,
+                        contextWindow = ctxWindow
                     )
                 )
             }

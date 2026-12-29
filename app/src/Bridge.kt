@@ -44,17 +44,23 @@ private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect
 }
 private class Inspection(val xml: String, val masks: List<Rect>)
 private fun Node.rect() = Rect().also(::getBoundsInScreen)
-private fun Node.isPasswordField(): Boolean {
+private fun Node.hasPasswordInputType(): Boolean {
     val type = inputType and (EditorInfo.TYPE_MASK_CLASS or EditorInfo.TYPE_MASK_VARIATION)
-    return isPassword || type in setOf(0x81, 0x91, 0xe1, 0x12) ||
-        (Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive)
+    return type in setOf(0x81, 0x91, 0xe1, 0x12)
 }
 private fun Node.supportsTextInput(): Boolean =
     isEditable || actionList.any { it.id == Node.ACTION_SET_TEXT }
-private fun Node.privateField(): Boolean =
-    isPasswordField() ||
-        sensitive(viewIdResourceName.orEmpty()) || sensitive(className?.toString().orEmpty()) ||
-        sensitive(hintText?.toString().orEmpty())
+private fun Node.isSensitiveInput(policy: SecurityPolicy): Boolean = isSensitiveInputNode(
+    isPassword = isPassword,
+    passwordInputType = hasPasswordInputType(),
+    accessibilityDataSensitive = Build.VERSION.SDK_INT >= 34 && isAccessibilityDataSensitive,
+    supportsTextInput = supportsTextInput(),
+    hasChildren = childCount > 0,
+    resourceId = viewIdResourceName.orEmpty(),
+    className = className?.toString().orEmpty(),
+    hintText = hintText?.toString().orEmpty(),
+    policy = policy
+)
 
 class Bridge : AccessibilityService() {
     private val agent get() = application as Agent
@@ -75,7 +81,8 @@ class Bridge : AccessibilityService() {
         hud = OverlayHud(
             service = this,
             onStopRequested = { agent.stopFromOverlay() },
-            onPauseRequested = { agent.pauseHarness() }
+            onPauseRequested = { agent.pauseHarness() },
+            onOpenResultRequested = { taskId -> agent.openTaskResult(taskId) }
         ).apply {
             setEnabled(agent.overlayEnabled)
         }
@@ -152,7 +159,7 @@ class Bridge : AccessibilityService() {
             "width" to display.width, "height" to display.height)
     }
 
-    private fun surface(previous: Surface? = null, op: String = ""): Surface {
+    private fun surface(previous: Surface? = null, op: String): Surface {
         val epoch = generation
         val policy = agent.policy
         requireSafe(agent.unlocked(), "screen_locked")
@@ -232,11 +239,9 @@ class Bridge : AccessibilityService() {
                 }
                 return
             }
-            val isPwd = inPassword || when (policy) {
-                SecurityPolicy.STRICT -> n.privateField()
-                SecurityPolicy.BALANCED -> n.privateField()
-                SecurityPolicy.FULL_ACCESS -> n.isPasswordField()
-            }
+            val explicitPassword = n.isPassword || n.hasPasswordInputType()
+            val nodeSensitive = n.isSensitiveInput(policy)
+            val isPwd = inPassword || nodeSensitive
             if (isPwd && policy == SecurityPolicy.STRICT) {
                 throw Rejected("sensitive_field", "password_field")
             }
@@ -265,7 +270,9 @@ class Bridge : AccessibilityService() {
                 SecurityPolicy.FULL_ACCESS -> isPwd
             }
             val r = n.rect()
-            if (isPwd && !r.isEmpty) masks.add(r)
+            if (isPwd && shouldMaskNodeBounds(r.frame(), s.screen.width, s.screen.height, explicitPassword)) {
+                masks.add(r)
+            }
             val text = if (isPwd || redactSensitive) "" else rawText
             val desc = if (isPwd || redactSensitive) "" else rawDesc
             val hint = if (isPwd || redactSensitive) "" else rawHint
@@ -296,13 +303,14 @@ class Bridge : AccessibilityService() {
                 attr("bounds", "[${r.left},${r.top}][${r.right},${r.bottom}]")
                 if (out.buffer.length > 1_900_000) throw Rejected("unsupported")
             }
+            val childInPassword = inPassword || (nodeSensitive && (explicitPassword || n.supportsTextInput()))
             for (i in 0 until n.childCount) {
                 val child = n.getChild(i)
                 if (child == null) {
                     if (policy == SecurityPolicy.STRICT) throw Rejected("not_ready", "missing_child")
                     continue
                 }
-                walk(child, i, depth + 1, isPwd)
+                walk(child, i, depth + 1, childInPassword)
             }
             writer?.endTag(null, "node")
         }
@@ -317,7 +325,7 @@ class Bridge : AccessibilityService() {
         return Inspection(out.toString(), masks)
     }
 
-    private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean, op: String = ""): Bitmap? {
+    private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean, op: String): Bitmap? {
         verified = null
         val policy = agent.policy
         for (attempt in 0..2) {
@@ -347,7 +355,7 @@ class Bridge : AccessibilityService() {
         throw Rejected("not_ready", "screenshot_interval")
     }
 
-    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean, op: String = ""): Bitmap {
+    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean, op: String): Bitmap {
         val delay = captureWait(lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
             ?: throw Rejected("timeout")
         if (delay > 0) Thread.sleep(delay)
@@ -525,11 +533,11 @@ class Bridge : AccessibilityService() {
                 if (policy != SecurityPolicy.FULL_ACCESS) {
                     inspect(s, false)
                     if (verified?.reusable("info", s.key, SystemClock.elapsedRealtime()) != true) {
-                        capture(s, deadline, live, false)
+                        capture(s, deadline, live, false, op = "info")
                     }
                 }
                 val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
-                surface(s)
+                surface(s, "info")
                 requireSafe(display.copy(pkg = s.screen.pkg) == s.screen, "display_changed", "geometry_changed")
                 return result.put("package", s.screen.pkg).put("activity", activity)
             } catch (e: Rejected) {
@@ -624,8 +632,8 @@ class Bridge : AccessibilityService() {
             val intent = catalog()[args.string("package")] ?: throw Rejected("unsupported")
             if (screen.pkg != packageName) {
                 inspect(s, false)
-                capture(s, deadline, live, false)
-                inspect(surface(s), false)
+                capture(s, deadline, live, false, op = "open")
+                inspect(surface(s, "open"), false)
             }
             val proof = verified
             verified = null
@@ -651,7 +659,7 @@ class Bridge : AccessibilityService() {
             val reusable = policy == SecurityPolicy.BALANCED &&
                 verified?.fresh(s.key, SystemClock.elapsedRealtime()) == true
             if (!reusable) {
-                capture(s, deadline, live, false)
+                capture(s, deadline, live, false, op = op)
             }
             val p = verified ?: throw Rejected("secure_surface", "unverified_capture")
             if (op != "tree") verified = null
@@ -659,11 +667,11 @@ class Bridge : AccessibilityService() {
         }
         fun checked(): Surface {
             live()
-            return surface(s)
+            return surface(s, op)
         }
         fun dispatch() {
             live()
-            val now = surface(s)
+            val now = surface(s, op)
             if (proof != null) {
                 requireSafe(proof.fresh(now.key, SystemClock.elapsedRealtime()), "display_changed", "stale_surface")
             }
@@ -675,7 +683,7 @@ class Bridge : AccessibilityService() {
         when (op) {
             "tree" -> {
                 args.exact()
-                val current = surface(s)
+                val current = surface(s, op)
                 val xml = inspect(current, true).xml
                 dispatch()
                 return json("xml" to xml, "info" to surfaceInfo(current))
@@ -726,7 +734,7 @@ class Bridge : AccessibilityService() {
             "input" -> {
                 args.exact("text", "clear", "expected")
                 val node = findFocusedEditor(checked().root) ?: throw Rejected("no_focus", "no_input_focus")
-                val isSensitiveField = if (policy == SecurityPolicy.FULL_ACCESS) node.isPasswordField() else node.privateField()
+                val isSensitiveField = node.isSensitiveInput(policy)
                 requireSafe(!isSensitiveField, "sensitive_field", "password_field")
                 requireSafe(node.supportsTextInput() && node.isEnabled && node.isVisibleToUser, "no_focus", "editor_not_ready")
                 val showingHint = node.isShowingHintText
@@ -738,9 +746,9 @@ class Bridge : AccessibilityService() {
                 val value = replacement(effectiveOld, start, end, args.string("text"), clear)
                     ?: throw Rejected("no_focus", "unknown_selection_use_clear")
                 val bundle = Bundle().apply { putCharSequence(Node.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
-                val stillSensitive = if (policy == SecurityPolicy.FULL_ACCESS) node.isPasswordField() else node.privateField()
+                val stillSensitive = node.isSensitiveInput(policy)
                 requireSafe(!stillSensitive, "sensitive_field", "password_field")
-                val refreshedRoot = surface(s).root
+                val refreshedRoot = surface(s, op).root
                 val focusedNow = findFocusedEditor(refreshedRoot)
                 requireSafe(focusedNow == node &&
                     node.refresh() && node.isFocused && node.isEnabled && node.isVisibleToUser &&

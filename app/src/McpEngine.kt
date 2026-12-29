@@ -191,7 +191,7 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.7.1"
+        const val VERSION = "0.7.2"
         const val DEVICE_ID = "local"
         private val KEY_PATTERN = Regex("^[a-z0-9_]{1,48}$")
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
@@ -1317,7 +1317,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "batch",
-                "Run 1..20 tap/swipe/sleep/key steps in one round trip with optional final observation. Stops on first error without replaying completed steps.",
+                "Run 1..20 tap/swipe/sleep/key steps in one round trip with optional final observation. Prefer this for deterministic multi-step sequences on a known screen (e.g. tapping multiple buttons using center [x, y] coordinates from ui_tree, repeated swipes, or tap->sleep->tap combos) to cut round trips. Stops safely on first error without replaying completed steps.",
                 withObs(
                     devId,
                     "steps" to jObj("type" to "array", "minItems" to 1, "maxItems" to 20, "items" to batchStepSchema)
