@@ -9,6 +9,7 @@ import android.graphics.Typeface
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 internal class AndroidRenderer : ImageRenderer {
     private fun toBitmap(img: PixelImage): Bitmap {
@@ -83,7 +84,9 @@ internal class AndroidRenderer : ImageRenderer {
                 canvas.drawText(item.label, tag.left + 3f, baseline, textPaint)
             }
             copyBack(bmp, image)
-            return placed.map { it.first }
+            val labels = placed.map { it.first }
+            Vision.drawVisualCenters(image, region, labels)
+            return labels
         } finally {
             bmp.recycle()
         }
@@ -118,25 +121,34 @@ internal class AndroidRenderer : ImageRenderer {
             }
             val fm = fgPaint.fontMetrics
             val textH = (fm.descent - fm.ascent).toInt() + 2
-            val step = if (subtle) 200 else 100
-            for (n in step until 1000 step step) {
-                val nx = n * (fullWidth - 1) / 1000.0
-                if (nx >= region.left && nx <= region.right) {
-                    val px = ((nx - region.left) * w / region.width).toFloat()
+            val stepX = Vision.gridStep(region.width, fullWidth)
+            val stepY = Vision.gridStep(region.height, fullHeight)
+            var labelRight = 0f
+            for (n in stepX until 1000 step stepX) {
+                val nx = (n * (fullWidth - 1) / 1000.0).roundToInt()
+                if (nx in region.left until region.right) {
+                    val px = (nx - region.left + 0.5f) * w / region.width
                     canvas.drawLine(px, 0f, px, h.toFloat(), linePaint)
                     val label = n.toString()
                     val tw = fgPaint.measureText(label) + 4f
                     val lx = (px - tw / 2f).coerceIn(0f, max(0f, w - tw))
+                    if (lx < labelRight) continue
+                    labelRight = lx + tw + 2f
                     canvas.drawRect(lx, 0f, lx + tw, textH.toFloat(), bgPaint)
                     canvas.drawText(label, lx + 2f, -fm.ascent + 1f, fgPaint)
                 }
-                val ny = n * (fullHeight - 1) / 1000.0
-                if (ny >= region.top && ny <= region.bottom) {
-                    val py = ((ny - region.top) * h / region.height).toFloat()
+            }
+            var labelBottom = textH.toFloat()
+            for (n in stepY until 1000 step stepY) {
+                val ny = (n * (fullHeight - 1) / 1000.0).roundToInt()
+                if (ny in region.top until region.bottom) {
+                    val py = (ny - region.top + 0.5f) * h / region.height
                     canvas.drawLine(0f, py, w.toFloat(), py, linePaint)
                     val label = n.toString()
                     val tw = fgPaint.measureText(label) + 4f
                     val ly = (py - textH / 2f).coerceIn(0f, max(0f, h - textH.toFloat()))
+                    if (ly < labelBottom) continue
+                    labelBottom = ly + textH + 2f
                     canvas.drawRect(0f, ly, tw, ly + textH, bgPaint)
                     canvas.drawText(label, 2f, ly - fm.ascent + 1f, fgPaint)
                 }

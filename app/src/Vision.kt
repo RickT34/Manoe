@@ -139,6 +139,50 @@ internal object Vision {
         "original" to QualityProfile(null, null)
     )
 
+    fun gridStep(span: Int, full: Int): Int = when {
+        span < full * 0.30 -> 25
+        span < full * 0.60 -> 50
+        else -> 100
+    }
+
+    // Project the native pixel center, including when a small region is enlarged.
+    private fun project(pixel: Int, start: Int, span: Int, size: Int): Int =
+        ((pixel - start) * 2 + 1) * size / (2 * span)
+
+    fun drawVisualCenters(image: PixelImage, region: Box, labels: List<AnnotatedLabel>) {
+        for (label in labels) {
+            if (!label.label.startsWith("V")) continue
+            val x = project(label.nativeBox.centerX, region.left, region.width, image.width)
+            val y = project(label.nativeBox.centerY, region.top, region.height, image.height)
+            for (dy in -3..3) for (dx in -3..3) {
+                val d = dx * dx + dy * dy
+                if (d <= 10 && x + dx in 0 until image.width && y + dy in 0 until image.height) {
+                    image.pixels[(y + dy) * image.width + x + dx] =
+                        if (d <= 4) 0xffffd35c.toInt() else 0xff071823.toInt()
+                }
+            }
+        }
+    }
+
+    fun drawTap(image: PixelImage, region: Box, x: Int, y: Int) {
+        if (x !in region.left until region.right || y !in region.top until region.bottom) return
+        val cx = project(x, region.left, region.width, image.width)
+        val cy = project(y, region.top, region.height, image.height)
+        val radius = (max(image.width, image.height) / 64).coerceIn(9, 24)
+        val arm = radius + 5
+        for (dy in -arm..arm) for (dx in -arm..arm) {
+            if (cx + dx !in 0 until image.width || cy + dy !in 0 until image.height) continue
+            val ring = abs(Math.hypot(dx.toDouble(), dy.toDouble()) - radius)
+            val cross = min(abs(dx), abs(dy))
+            val color = when {
+                ring <= 1.4 || (cross <= 1 && max(abs(dx), abs(dy)) < arm) -> 0xffff2d95.toInt()
+                ring <= 2.6 || cross <= 2 -> 0xff170b1d.toInt()
+                else -> continue
+            }
+            image.pixels[(cy + dy) * image.width + cx + dx] = color
+        }
+    }
+
     fun contours(image: PixelImage, renderer: ImageRenderer? = null): List<Box> {
         val longest = max(image.width, image.height)
         val reduced = if (longest <= 480) {
@@ -354,19 +398,30 @@ internal object Vision {
             val (twRaw, thRaw) = measureLabel(label)
             val tw = twRaw + 6
             val th = thRaw + 5
-            val candidates = listOf(
+            val candidates = mutableListOf(
                 l to t,
                 (r - tw) to t,
                 l to (b - th),
                 l to (t - th),
                 (r - tw) to (b - th)
             )
+            val marker = if (p.kind == "V") {
+                val cx = project(n.centerX, x, rw, imageW)
+                val cy = project(n.centerY, y, rh, imageH)
+                candidates.add(l to (b + 1))
+                candidates.add((r + 1) to t)
+                Box(cx - 3, cy - 3, cx + 4, cy + 4)
+            } else null
             var chosen: Box? = null
             for ((cx, cy) in candidates) {
                 val ax = max(0, min(cx, imageW - tw))
                 val ay = max(0, min(max(cy, safeTop), imageH - th))
                 val tag = Box(ax, ay, ax + tw, ay + th)
                 if (used.none { tag.intersect(it).area > 0 }) {
+                    if (marker != null && tag.intersect(marker).area > 0) {
+                        if (chosen == null) chosen = tag
+                        continue
+                    }
                     chosen = tag
                     break
                 }
@@ -409,6 +464,30 @@ internal object Vision {
 }
 
 internal data class DisplayState(val rotation: Int, val pkg: String)
+
+private class LastTap(
+    val x: Int, val y: Int, val screen: TargetScreen, val preFrame: PixelImage?, val timeMs: Long
+) {
+    fun coordinates(): JObj {
+        fun norm(pixel: Int, size: Int) = (pixel * 1000.0 / max(1, size - 1)).roundToInt()
+        return jObj(
+            "tapped_native" to jArr(x, y),
+            "tapped_norm1000" to jArr(norm(x, screen.width), norm(y, screen.height))
+        )
+    }
+
+    fun feedback(frame: PixelImage): JObj {
+        val result = coordinates()
+        val before = preFrame ?: return result
+        val patch = Box(max(0, x - 60), max(0, y - 60), min(frame.width, x + 61), min(frame.height, y + 61))
+        val global = Vision.changed(before, frame)
+        val local = Vision.changed(before.crop(patch), frame.crop(patch), local = true)
+        result.put("screen_changed", global)
+        result.put("touch_area_changed", local)
+        if (!global && !local) result.put("no_visual_change", true)
+        return result
+    }
+}
 
 internal data class FramePayload(
     val meta: JObj,
@@ -474,6 +553,7 @@ internal class SnapshotStore(
 ) {
     companion object {
         const val TTL_MS = 120_000L
+        const val TAP_TTL_MS = 8_000L
         const val CAPACITY = 4
         const val MAX_TOTAL_PIXELS = 32_000_000L
         const val STABLE_MAX_MS = 3_000L
@@ -481,9 +561,38 @@ internal class SnapshotStore(
 
     private val rng = SecureRandom()
     private val views = LinkedHashMap<String, SnapshotView>(8, 0.75f, false)
+    private var lastTap: LastTap? = null
 
     fun clear() {
         views.clear()
+        lastTap = null
+    }
+
+    fun latestFrame(screen: TargetScreen): PixelImage? {
+        val now = clockMs()
+        val state = DisplayState(screen.rotation, screen.pkg)
+        // Crops inherit their parent's expiry, even when inserted after a newer capture.
+        return views.values.reversed().filter {
+            it.state == state && it.expiresMs > now && it.frame.width == screen.width && it.frame.height == screen.height
+        }.maxByOrNull { it.expiresMs }?.frame
+    }
+
+    fun recordTap(point: Pair<Int, Int>, screen: TargetScreen, preFrame: PixelImage?): JObj {
+        val tap = LastTap(point.first, point.second, screen, preFrame, clockMs())
+        lastTap = tap
+        return tap.coordinates()
+    }
+
+    private fun capture(source: SnapshotSource): Pair<PixelImage, DisplayState> {
+        val pair = source.captureFrame()
+        val (frame, state) = pair
+        val tap = lastTap ?: return pair
+        val screen = tap.screen
+        if (clockMs() - tap.timeMs !in 0 until TAP_TTL_MS ||
+            state != DisplayState(screen.rotation, screen.pkg) ||
+            frame.width != screen.width || frame.height != screen.height
+        ) lastTap = null
+        return pair
     }
 
     fun get(sid: String): SnapshotView {
@@ -503,7 +612,7 @@ internal class SnapshotStore(
 
     fun screenshot(
         source: SnapshotSource,
-        quality: String = Vision.DEFAULT_QUALITY,
+        quality: String? = null,
         annotateView: Boolean = false,
         regionLabel: String? = null,
         regionBox: Box? = null,
@@ -513,7 +622,7 @@ internal class SnapshotStore(
         grid: Boolean = false,
         waitStable: Boolean = false
     ): FramePayload {
-        val profile = Vision.PROFILES[quality] ?: throw IllegalArgumentException("unknown quality $quality")
+        if (quality != null && quality !in Vision.PROFILES) throw IllegalArgumentException("unknown quality $quality")
         var stable: Boolean? = null
         var waitedMs: Int? = null
         val parent: SnapshotView
@@ -535,7 +644,7 @@ internal class SnapshotStore(
                 val deadline = start + budgetMs
                 val initial = min(budgetMs, 250L)
                 if (initial > 0) sleeper(initial)
-                var pair = source.captureFrame()
+                var pair = capture(source)
                 var curFrame = pair.first
                 var curState = pair.second
                 stable = false
@@ -544,7 +653,7 @@ internal class SnapshotStore(
                     if (remaining <= 150L) break
                     sleeper(min(280L, remaining - 100L))
                     if (clockMs() >= deadline) break
-                    pair = source.captureFrame()
+                    pair = capture(source)
                     val same = pair.second == curState && !Vision.changed(curFrame, pair.first, local = false)
                     curFrame = pair.first
                     curState = pair.second
@@ -558,7 +667,7 @@ internal class SnapshotStore(
                 state = curState
             } else {
                 if (waitMs != null && waitMs > 0) sleeper(waitMs.toLong())
-                val pair = source.captureFrame()
+                val pair = capture(source)
                 frame = pair.first
                 state = pair.second
             }
@@ -596,18 +705,25 @@ internal class SnapshotStore(
                 }
             }
         }
+        // Read controls once for both annotation and auto quality. A plain re-crop
+        // uses cached information only, as the live UI may already differ.
+        if (boxes == null && (annotateView || (quality == null && (snapshotId == null || includeUi)))) {
+            if (snapshotId != null && !includeUi) validate(source, parent, emptyList())
+            boxes = try {
+                val tree = parsedTree ?: source.dumpHierarchy()
+                UiEngine.controls(tree.root, frame.width, frame.height)
+            } catch (_: Exception) {
+                emptyList()
+            }
+        }
+        val effectiveQuality = quality ?: if (boxes?.isEmpty() == true) "low" else Vision.DEFAULT_QUALITY
+        val profile = Vision.PROFILES.getValue(effectiveQuality)
+        val tap = if (snapshotId == null) lastTap else null
         val fullBox = Box(0, 0, frame.width, frame.height)
         val safe = if (masks.isEmpty()) frame else frame.copy().also { copy ->
             for (m in masks) copy.fillRect(m, 0xff000000.toInt())
         }
-        var output = if (box == fullBox) {
-            // Avoid copying the full frame if resize will produce a fresh PixelImage; only copy if mutated in place
-            if (profile.limit != null && max(safe.width, safe.height) > profile.limit) safe
-            else if (annotateView || grid) safe.copy()
-            else safe
-        } else {
-            safe.crop(box)
-        }
+        var output = if (box == fullBox) safe else safe.crop(box)
         if (profile.limit != null) {
             val limit = profile.limit
             if ((regionLabel != null || regionBox != null) && box != fullBox) {
@@ -629,25 +745,21 @@ internal class SnapshotStore(
                 }
             }
         }
+        // Only mutable output may carry overlays. The cached native frame stays pristine.
+        if (output === frame && (annotateView || grid || tap != null)) output = frame.copy()
         var labels: List<AnnotatedLabel> = emptyList()
         if (annotateView) {
-            if (boxes == null) {
-                if (snapshotId != null && !includeUi) validate(source, parent, emptyList())
-                boxes = runCatching {
-                    val tree = parsedTree ?: source.dumpHierarchy()
-                    UiEngine.controls(tree.root, frame.width, frame.height)
-                }.getOrDefault(emptyList())
-            }
-            val proposals = Vision.propose(safe, box, boxes.map { it.box }, renderer)
+            val proposals = Vision.propose(safe, box, boxes.orEmpty().map { it.box }, renderer)
             labels = renderer.annotate(output, box, proposals, fullFrame = (box == fullBox))
         }
         if (grid) {
             renderer.drawGrid(output, box, frame.width, frame.height, Vision.DEFAULT_SUBTLE_GRID)
         }
+        if (tap != null) Vision.drawTap(output, box, tap.x, tap.y)
         val rawBytes: ByteArray
         val mime: String
         if (profile.jpegQuality != null) {
-            val cap = if (quality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null
+            val cap = if (effectiveQuality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null
             val encoded = renderer.encodeJpegBudget(output, profile.jpegQuality, cap)
             output = encoded.first
             rawBytes = encoded.second
@@ -670,6 +782,10 @@ internal class SnapshotStore(
             "size" to jArr(output.width, output.height),
             "source" to box.toJsonArray()
         )
+        if (tap != null) {
+            for ((key, value) in tap.feedback(frame).entries) meta.put(key, value)
+            lastTap = null
+        }
         if (details != null) meta.put("ui", details)
         if (labels.isNotEmpty()) {
             val labelObj = JObj()

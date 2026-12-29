@@ -1233,6 +1233,7 @@ internal class MiniHarness(
         append("- Proactively use batch(steps=[...], observe=...) to combine 2..20 deterministic actions (tap/swipe/sleep/key/input_text) in one turn whenever coordinates or keys are already known — e.g. tapping a search box -> sleep -> input_text with editor_action='search', tapping multiple buttons on the same screen using their center [x, y] from ui_tree (calculator keys, dialpad, checkboxes), consecutive swipes/scrolls, repeated key presses, or tap->sleep->tap combos. Do not batch across unpredictable screen changes where you need to inspect the next screen first.\n")
         if (config.vision) {
             append("- Vision is enabled: use screenshot(quality='low', annotate=true) or observe='screenshot' when visual inspection is needed.\n")
+            append("- In games or screens without UI controls, verify the Vxx center dot is inside the button before tapping. Use click(..., observe='screenshot') and check the magenta crosshair and no_visual_change. If off-center, correct in the opposite direction (above means increase y), or zoom with screenshot(snapshot_id=..., region=..., grid=true). Verify the outcome before retrying.\n")
         } else {
             append("- Vision is disabled: avoid screenshot unless strictly needed; rely on ui_tree(compact=true) and find.\n")
         }
