@@ -41,12 +41,16 @@ internal data class TaskTurn(
     val userPrompt: String,
     val assistantOutput: String = "",
     val stepDigest: String = "",
+    val keyFacts: String = "",
+    val lastAppPackage: String = "",
     val timestampMs: Long = 0L
 ) {
     fun toJson(): JObj = jObj(
         "user_prompt" to userPrompt,
         "assistant_output" to assistantOutput,
         "step_digest" to stepDigest,
+        "key_facts" to keyFacts,
+        "last_app_package" to lastAppPackage,
         "timestamp_ms" to timestampMs
     )
 
@@ -55,6 +59,8 @@ internal data class TaskTurn(
             userPrompt = obj.strOrNull("user_prompt").orEmpty(),
             assistantOutput = obj.strOrNull("assistant_output").orEmpty(),
             stepDigest = obj.strOrNull("step_digest").orEmpty(),
+            keyFacts = obj.strOrNull("key_facts").orEmpty(),
+            lastAppPackage = obj.strOrNull("last_app_package").orEmpty(),
             timestampMs = (obj["timestamp_ms"] as? Number)?.toLong() ?: 0L
         )
     }
@@ -67,6 +73,8 @@ internal data class TaskRecord(
     val finalText: String = "",
     val model: String = "",
     val stepsUsed: Int = 0,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
     val startedAtMs: Long,
     val updatedAtMs: Long = startedAtMs,
     val finishedAtMs: Long = 0L,
@@ -75,6 +83,28 @@ internal data class TaskRecord(
 ) {
     val sortTimeMs: Long get() = maxOf(updatedAtMs, finishedAtMs, startedAtMs)
     val durationMs: Long get() = if (finishedAtMs > startedAtMs) finishedAtMs - startedAtMs else 0L
+    val totalTokens: Int get() = promptTokens + completionTokens
+
+    fun toMarkdown(): String = buildString {
+        append("# Manoe 任务轨迹\n\n")
+        append("- **任务目标**：").append(goal).append('\n')
+        append("- **状态**：").append(status).append(" · ").append(stepsUsed).append(" 步\n")
+        if (model.isNotBlank()) append("- **模型**：").append(model).append('\n')
+        if (totalTokens > 0) {
+            append("- **Token 用量**：输入 ").append(promptTokens)
+                .append(" / 输出 ").append(completionTokens)
+                .append("（合计 ").append(totalTokens).append("）\n")
+        }
+        append("\n## 最终输出\n\n")
+        append(finalText.ifBlank { "（无）" }).append("\n\n## 执行轨迹\n\n")
+        for (s in steps) {
+            append("### 第 ").append(s.step).append(" 步 · ").append(s.summary).append('\n')
+            if (s.detail.isNotBlank()) {
+                append("```text\n").append(s.detail).append("\n```\n")
+            }
+            append('\n')
+        }
+    }
 
     fun toJson(): JObj = jObj(
         "id" to id,
@@ -83,6 +113,8 @@ internal data class TaskRecord(
         "final_text" to finalText,
         "model" to model,
         "steps_used" to stepsUsed,
+        "prompt_tokens" to promptTokens,
+        "completion_tokens" to completionTokens,
         "started_at_ms" to startedAtMs,
         "updated_at_ms" to updatedAtMs,
         "finished_at_ms" to finishedAtMs,
@@ -118,6 +150,8 @@ internal data class TaskRecord(
                 finalText = obj.strOrNull("final_text").orEmpty(),
                 model = obj.strOrNull("model").orEmpty(),
                 stepsUsed = obj.intOrNull("steps_used") ?: 0,
+                promptTokens = obj.intOrNull("prompt_tokens") ?: 0,
+                completionTokens = obj.intOrNull("completion_tokens") ?: 0,
                 startedAtMs = started,
                 updatedAtMs = updated,
                 finishedAtMs = finished,
@@ -315,7 +349,11 @@ internal class TaskHistoryStore(
         cancelled: Boolean,
         finalText: String,
         stepsUsedInRound: Int,
-        stepOffset: Int = 0
+        stepOffset: Int = 0,
+        promptTokensDelta: Int = 0,
+        completionTokensDelta: Int = 0,
+        keyFacts: String = "",
+        lastAppPackage: String = ""
     ): TaskRecord? {
         val idx = records.indexOfFirst { it.id == taskId }
         if (idx < 0) return null
@@ -332,15 +370,28 @@ internal class TaskHistoryStore(
         // Build compact digest of this round's actions for multi-turn continuation context
         val roundSteps = prev.steps.filter { it.step > stepOffset && it.kind in setOf("tool", "note", "wait", "error") }
         val digest = roundSteps.takeLast(8).joinToString(" -> ") { it.summary.take(80) }.take(600)
+        val cleanFacts = keyFacts.trim().take(900)
+        val cleanPkg = lastAppPackage.trim().take(128)
 
         val updatedTurns = if (prev.turns.isEmpty()) {
-            listOf(TaskTurn(userPrompt = prev.goal, assistantOutput = cleanFinal, stepDigest = digest, timestampMs = now))
+            listOf(
+                TaskTurn(
+                    userPrompt = prev.goal,
+                    assistantOutput = cleanFinal,
+                    stepDigest = digest,
+                    keyFacts = cleanFacts,
+                    lastAppPackage = cleanPkg,
+                    timestampMs = now
+                )
+            )
         } else {
             val copy = ArrayList(prev.turns)
             val last = copy.last()
             copy[copy.lastIndex] = last.copy(
                 assistantOutput = cleanFinal.take(3_000),
                 stepDigest = digest,
+                keyFacts = cleanFacts,
+                lastAppPackage = cleanPkg,
                 timestampMs = now
             )
             copy
@@ -350,6 +401,8 @@ internal class TaskHistoryStore(
             status = status,
             finalText = cleanFinal,
             stepsUsed = totalSteps,
+            promptTokens = prev.promptTokens + promptTokensDelta.coerceAtLeast(0),
+            completionTokens = prev.completionTokens + completionTokensDelta.coerceAtLeast(0),
             updatedAtMs = now,
             finishedAtMs = now,
             turns = updatedTurns

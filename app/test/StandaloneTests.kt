@@ -43,6 +43,9 @@ private class FakeDeviceBackend : DeviceBackend {
     var height = 2400
     var rotation = 0
     var policy = SecurityPolicy.BALANCED
+    var keyboard: Boolean? = null
+    var imeBounds: Box? = null
+    var transientTreeFailures = 0
     val recorded = ArrayList<String>()
     var xml: String = """
         <hierarchy rotation="0">
@@ -81,7 +84,9 @@ private class FakeDeviceBackend : DeviceBackend {
         screenOn = true,
         pkg = currentPkg,
         activity = currentActivity,
-        policy = policy.wire
+        policy = policy.wire,
+        keyboard = keyboard,
+        imeBounds = imeBounds
     )
 
     override fun isAccessibilityReady(): Boolean = ready
@@ -96,7 +101,13 @@ private class FakeDeviceBackend : DeviceBackend {
     )
 
     override fun info(deadlineMs: Long): DeviceInfoSnapshot = currentInfo()
-    override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> = xml to currentInfo()
+    override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> {
+        if (transientTreeFailures > 0) {
+            transientTreeFailures--
+            throw Rejected("not_ready", "window_changed")
+        }
+        return xml to currentInfo()
+    }
     override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> = makeImage() to currentInfo()
     override fun apps(deadlineMs: Long): List<Pair<String, String>> = listOf(
         "com.example.demo" to "Demo App",
@@ -115,6 +126,17 @@ private class FakeDeviceBackend : DeviceBackend {
 
     override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {
         recorded.add("input:$text:$clear")
+    }
+
+    override fun inputWithAction(
+        text: String,
+        clear: Boolean,
+        editorAction: String,
+        expected: TargetScreen,
+        deadlineMs: Long
+    ): Boolean {
+        recorded.add("input:$text:$clear:$editorAction")
+        return editorAction != "none"
     }
 
     override fun key(keyName: String, deadlineMs: Long) {
@@ -504,16 +526,38 @@ internal fun checkStandaloneMcp() {
     val ctxMsgs = ArrayList<JObj>()
     ctxMsgs.add(jObj("role" to "system", "content" to "sys"))
     ctxMsgs.add(jObj("role" to "user", "content" to "goal"))
-    for (i in 1..10) {
+    for (i in 1..13) {
         ctxMsgs.add(jObj("role" to "assistant", "content" to null, "tool_calls" to jArr(jObj("id" to "tc_$i", "type" to "function", "function" to jObj("name" to "ui_tree", "arguments" to "{}")))))
         ctxMsgs.add(jObj("role" to "tool", "tool_call_id" to "tc_$i", "content" to "x".repeat(500)))
         ctxMsgs.add(jObj("role" to "user", "content" to jArr(jObj("type" to "image_url", "image_url" to jObj("url" to "data:image/jpeg;base64,AAA")))))
     }
-    // On a 1M-context model, 10 inline images & 32 messages is way below threshold -> MUST NOT mutate (100% KV cache hit!)
-    check(!ContextCompactor.compactIfNeeded(ctxMsgs, contextWindow = 1_000_000, observedPromptTokens = 50_000, observedAtMessageCount = ctxMsgs.size))
-    check(ContextCompactor.countInlineImages(ctxMsgs) == 10)
-    // On a 128K model with observedPromptTokens >= 75% (96,000), triggers ONE clean sweep down to latest 2 images & compacted old tools!
-    check(ContextCompactor.compactIfNeeded(ctxMsgs, contextWindow = 128_000, observedPromptTokens = 98_000, observedAtMessageCount = ctxMsgs.size))
+    // Neither image nor message counts should invalidate an unchanged prefix below the token threshold.
+    val prefix = JsonCodec.stringify(jArrFromList(ctxMsgs))
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs, 1_000_000, 50_000, ctxMsgs.size))
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs, 128_000))
+    check(!ContextCompactor.compactIfNeeded(ctxMsgs, 128_000, 95_999, ctxMsgs.size, estimatedToolTokens = 2_000))
+    check(JsonCodec.stringify(jArrFromList(ctxMsgs)) == prefix)
+    val manyShort = ArrayList(ctxMsgs.take(2))
+    repeat(125) {
+        manyShort.add(jObj("role" to "assistant", "content" to "ok"))
+        manyShort.add(jObj("role" to "user", "content" to "next"))
+    }
+    check(!ContextCompactor.compactIfNeeded(manyShort, 1_000_000))
+    check(!ContextCompactor.compactIfNeeded(manyShort, 1_000_000, 749_999, manyShort.size))
+    check(manyShort.size == 252)
+
+    // Count only the unsent suffix on top of usage. Estimate tools and reasoning when usage is unavailable.
+    val delta = jObj("role" to "assistant", "content" to null, "reasoning_content" to "x".repeat(100))
+    val withDelta = ctxMsgs + delta
+    check(ContextCompactor.effectiveTokens(withDelta, 95_952, ctxMsgs.size, 2_000) == 96_000)
+    check(ContextCompactor.shouldCompact(withDelta, 128_000, 95_952, ctxMsgs.size))
+    check(ContextCompactor.effectiveTokens(listOf(delta), estimatedToolTokens = 2_000) == 2_048)
+    check(ContextCompactor.shouldCompact(listOf(delta), 4_096, estimatedToolTokens = 3_024))
+    val forced = ArrayList(ctxMsgs)
+    check(ContextCompactor.compactIfNeeded(forced, 1_000_000, force = true))
+    check(ContextCompactor.countInlineImages(forced) == ContextCompactor.KEEP_LATEST_IMAGES)
+    // At exactly 75% of a 128K window, compact the older images and long tool results.
+    check(ContextCompactor.compactIfNeeded(ctxMsgs, 128_000, 96_000, ctxMsgs.size))
     check(ContextCompactor.countInlineImages(ctxMsgs) == ContextCompactor.KEEP_LATEST_IMAGES)
     val compactedFirstTool = ctxMsgs.first { it.strOrNull("role") == "tool" }.strOrNull("content").orEmpty()
     check(compactedFirstTool.startsWith("[Compacted tool output"))
@@ -758,6 +802,222 @@ internal fun checkStandaloneMcp() {
         check(contReqs[0].contains("Proactively use batch"))
     } finally {
         runCatching { contServer.close() }
+    }
+
+    // 12. P0/P1/P2 upgrades: editor_action, keyboard/imeBounds, batch input_text, wait_for transient recovery,
+    //     non-interactive container filtering, app fuzzy match + candidates, HTTP/1.1 keep-alive, LlmProfileStore,
+    //     and reasoning_content + token accounting + keyFacts.
+    fun rpc(method: String, params: JObj): JObj {
+        val req = jObj("jsonrpc" to "2.0", "id" to 99, "method" to method, "params" to params)
+        val (resp, _) = engine.handleJsonRpc(JsonCodec.stringify(req))
+        return JsonCodec.parseObject(resp!!)
+    }
+    backend.keyboard = true
+    backend.imeBounds = Box(0, 1500, 1080, 2400)
+    val kbInfo = rpc("tools/call", jObj("name" to "device_info", "arguments" to JObj())).objOrNull("result")!!.objOrNull("structuredContent")!!
+    check(kbInfo.boolOrNull("keyboard") == true)
+    check(kbInfo.arrOrNull("imeBounds")?.size == 4)
+
+    // Non-interactive container with only resource-id must be filtered out of compact ui_tree targets
+    val origXml = backend.xml
+    backend.xml = """
+        <hierarchy rotation="0">
+          <node index="0" text="" content-desc="" resource-id="com.example.demo:id/empty_container"
+                class="android.widget.FrameLayout" package="com.example.demo" clickable="false" enabled="true"
+                visible-to-user="true" bounds="[0,0][1080,2400]">
+            <node index="0" text="Search Notes" content-desc="搜索笔记" resource-id="com.example.demo:id/search"
+                  class="android.widget.EditText" package="com.example.demo" clickable="true" enabled="true"
+                  focused="true" visible-to-user="true" bounds="[40,120][1040,240]" />
+            <node index="1" text="" content-desc="安装" resource-id="com.example.demo:id/install"
+                  class="android.widget.Button" package="com.example.demo" clickable="true" enabled="true"
+                  visible-to-user="true" bounds="[800,300][1020,400]" />
+          </node>
+        </hierarchy>
+    """.trimIndent()
+    val filteredTree = rpc("tools/call", jObj("name" to "ui_tree", "arguments" to jObj("compact" to true)))
+        .objOrNull("result")!!.objOrNull("structuredContent")!!
+    check(filteredTree.boolOrNull("keyboard") == true)
+    val fTargets = filteredTree.arrOrNull("targets")!!
+    check(fTargets.size == 2)
+    check((0 until fTargets.size).none { (fTargets[it] as JObj).strOrNull("resource_id") == "com.example.demo:id/empty_container" })
+    backend.xml = origXml
+    backend.keyboard = null
+    backend.imeBounds = null
+
+    // input_text with editor_action="search" succeeds
+    val inputWithEnter = rpc(
+        "tools/call",
+        jObj("name" to "input_text", "arguments" to jObj("text" to "manoe", "clear" to true, "editor_action" to "search"))
+    ).objOrNull("result")!!
+    check(inputWithEnter.boolOrNull("isError") == false)
+    check(inputWithEnter.objOrNull("structuredContent")?.boolOrNull("editor_action_sent") == true)
+    check(backend.recorded.last() == "input:manoe:true:search")
+
+    // batch supports input_text step alongside tap/sleep
+    val batchWithInput = rpc(
+        "tools/call",
+        jObj(
+            "name" to "batch",
+            "arguments" to jObj(
+                "steps" to jArr(
+                    jObj("action" to "tap", "x" to 500, "y" to 180),
+                    jObj("action" to "sleep", "ms" to 50),
+                    jObj("action" to "input_text", "text" to "weather", "clear" to true, "editor_action" to "search")
+                )
+            )
+        )
+    ).objOrNull("result")!!
+    check(batchWithInput.boolOrNull("isError") == false)
+    check(batchWithInput.objOrNull("structuredContent")?.intOrNull("completed") == 3)
+    check(backend.recorded.last() == "input:weather:true:search")
+
+    // wait_for recovers cleanly from transient not_ready(window_changed)
+    backend.transientTreeFailures = 2
+    val waitRes = rpc(
+        "tools/call",
+        jObj("name" to "wait_for", "arguments" to jObj("condition" to "visible", "selector" to jObj("label" to "安装"), "timeout" to 3.0))
+    ).objOrNull("result")!!
+    check(waitRes.boolOrNull("isError") == false)
+    check(backend.transientTreeFailures == 0)
+
+    // app(open) supports unique case-insensitive fuzzy name match and lists candidates on miss
+    val fuzzyOpen = rpc("tools/call", jObj("name" to "app", "arguments" to jObj("action" to "open", "name" to "calc")))
+        .objOrNull("result")!!
+    check(fuzzyOpen.boolOrNull("isError") == false)
+    check(fuzzyOpen.objOrNull("structuredContent")?.strOrNull("package") == "com.android.calculator2")
+    backend.currentPkg = "com.example.demo"
+    val missingOpen = rpc("tools/call", jObj("name" to "app", "arguments" to jObj("action" to "open", "name" to "nonexistent_xyz")))
+        .objOrNull("result")!!
+    check(missingOpen.boolOrNull("isError") == true)
+    check(missingOpen.objOrNull("structuredContent")?.strOrNull("error")?.contains("Calculator") == true)
+
+    // LlmProfileStore multi-profile CRUD + transparent migration from legacy LlmConfig JSON
+    val legacyJson = LlmConfig("https://api.example.com/v1", "sk-1", "gpt-4.1", true, 0, 1_000_000).toJson()
+    var profStore = LlmProfileStore.fromJson(legacyJson)
+    check(profStore.profiles.size == 1 && profStore.activeConfig.model == "gpt-4.1")
+    profStore = profStore.upsert(LlmProfile("p2", "DeepSeek", LlmConfig("https://api.deepseek.com/v1", "sk-2", "deepseek-reasoner")))
+    check(profStore.profiles.size == 2 && profStore.activeId == "p2" && profStore.activeConfig.model == "deepseek-reasoner")
+    val roundTripProf = LlmProfileStore.fromJson(profStore.toJson())
+    check(roundTripProf.profiles.size == 2 && roundTripProf.activeId == "p2")
+    profStore = roundTripProf.delete("p2")
+    check(profStore.profiles.size == 1 && profStore.activeConfig.model == "gpt-4.1")
+
+    // HTTP/1.1 Keep-Alive reuses one TCP socket across multiple sequential requests
+    val kaServer = McpHttpServer(
+        bindHost = "127.0.0.1",
+        port = 0,
+        keys = keys,
+        engine = engine,
+        healthSupplier = { jObj("ok" to true) }
+    )
+    kaServer.start()
+    try {
+        java.net.Socket("127.0.0.1", kaServer.boundPort).use { sock ->
+            sock.soTimeout = 5_000
+            val out = sock.getOutputStream()
+            val inp = BufferedInputStream(sock.getInputStream())
+            fun readResp(): String {
+                val hdr = ByteArrayOutputStream()
+                while (true) {
+                    val b = inp.read()
+                    check(b >= 0)
+                    hdr.write(b)
+                    if (hdr.toString("ISO-8859-1").endsWith("\r\n\r\n")) break
+                }
+                val hStr = hdr.toString("ISO-8859-1")
+                val cLen = hStr.split("\r\n").firstOrNull { it.lowercase().startsWith("content-length:") }
+                    ?.substringAfter(':')?.trim()?.toInt() ?: 0
+                val body = ByteArray(cLen)
+                var off = 0
+                while (off < cLen) {
+                    val n = inp.read(body, off, cLen - off)
+                    check(n > 0)
+                    off += n
+                }
+                return hStr + String(body, Charsets.UTF_8)
+            }
+            out.write("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".toByteArray())
+            out.flush()
+            val r1 = readResp()
+            check(r1.contains("200 OK") && r1.lowercase().contains("connection: keep-alive"))
+            out.write("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".toByteArray())
+            out.flush()
+            val r2 = readResp()
+            check(r2.contains("200 OK") && r2.lowercase().contains("connection: close"))
+        }
+    } finally {
+        kaServer.stop()
+    }
+
+    // MiniHarness preserves reasoning_content across tool calls, accumulates token usage, and fetches /models
+    val thinkReqs = ArrayList<String>()
+    val thinkTurn = AtomicInteger(0)
+    val thinkServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val thinkThread = Thread {
+        while (!thinkServer.isClosed) {
+            val sock = try { thinkServer.accept() } catch (_: Exception) { break }
+            sock.use { s ->
+                val inp = BufferedInputStream(s.getInputStream())
+                val hdrBuf = ByteArrayOutputStream()
+                var firstLine = ""
+                var len = 0
+                while (true) {
+                    val b = inp.read()
+                    if (b < 0) break
+                    hdrBuf.write(b)
+                    val cur = hdrBuf.toString("ISO-8859-1")
+                    if (cur.endsWith("\r\n\r\n")) {
+                        val lines = cur.split("\r\n")
+                        firstLine = lines.firstOrNull().orEmpty()
+                        for (line in lines) {
+                            if (line.lowercase().startsWith("content-length:")) len = line.substringAfter(':').trim().toInt()
+                        }
+                        break
+                    }
+                }
+                if (firstLine.startsWith("GET ") && firstLine.contains("/models")) {
+                    val mBody = """{"data":[{"id":"deepseek-reasoner","context_length":131072},{"id":"gpt-4.1","context_length":1048576}]}""".toByteArray(Charsets.UTF_8)
+                    val h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${mBody.size}\r\nConnection: close\r\n\r\n"
+                    s.getOutputStream().write(h.toByteArray(Charsets.ISO_8859_1))
+                    s.getOutputStream().write(mBody)
+                    s.getOutputStream().flush()
+                    return@use
+                }
+                val buf = ByteArray(len)
+                var off = 0
+                while (off < len) {
+                    val n = inp.read(buf, off, len - off)
+                    if (n < 0) break
+                    off += n
+                }
+                thinkReqs.add(String(buf, Charsets.UTF_8))
+                val cNo = thinkTurn.incrementAndGet()
+                val respBody = if (cNo == 1) {
+                    """{"choices":[{"message":{"role":"assistant","reasoning_content":"First check the UI tree","content":null,"tool_calls":[{"id":"tc_r1","type":"function","function":{"name":"ui_tree","arguments":"{\"compact\":true}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":80}}"""
+                } else {
+                    """{"choices":[{"message":{"role":"assistant","content":"完成检查"}}],"usage":{"prompt_tokens":900,"completion_tokens":40}}"""
+                }.toByteArray(Charsets.UTF_8)
+                val h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBody.size}\r\nConnection: close\r\n\r\n"
+                s.getOutputStream().write(h.toByteArray(Charsets.ISO_8859_1))
+                s.getOutputStream().write(respBody)
+                s.getOutputStream().flush()
+            }
+        }
+    }.apply { isDaemon = true }
+    thinkThread.start()
+    try {
+        val thinkCfg = LlmConfig("http://127.0.0.1:${thinkServer.localPort}/v1", "sk-t", "deepseek-reasoner", false, 0, 131_072)
+        val fetched = ModelContextResolver.fetchModels(thinkCfg).getOrThrow()
+        check(fetched.size == 2 && fetched.any { it.id == "gpt-4.1" && it.contextWindow == 1_048_576 })
+        val th = MiniHarness(engine = engine, config = thinkCfg)
+        val res = th.run("检查页面")
+        check(res.ok && res.promptTokens == 1400 && res.completionTokens == 120)
+        check(res.lastAppPackage == "com.example.demo" && res.keyFacts.contains("Search Notes"))
+        // Preflight injected Visible UI digest on Turn 1, and reasoning_content was preserved on Turn 2
+        check(thinkReqs[0].contains("[Visible UI digest:"))
+        check(thinkReqs[1].contains("First check the UI tree"))
+    } finally {
+        runCatching { thinkServer.close() }
     }
 
     println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")

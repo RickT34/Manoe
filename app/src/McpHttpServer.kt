@@ -7,6 +7,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
 import java.net.URLDecoder
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -34,7 +35,7 @@ internal class McpHttpServer(
             val srv = ServerSocket(port, 32, InetAddress.getByName(bindHost))
             srv.reuseAddress = true
             socket = srv
-            val workers = Executors.newFixedThreadPool(6) { r ->
+            val workers = Executors.newFixedThreadPool(8) { r ->
                 Thread(r, "manoe-mcp-worker").apply { isDaemon = true }
             }
             pool = workers
@@ -75,83 +76,110 @@ internal class McpHttpServer(
     private fun handleClient(client: Socket) {
         client.use { sock ->
             sock.soTimeout = 15_000
+            sock.tcpNoDelay = true
             val input = BufferedInputStream(sock.getInputStream())
             val output = sock.getOutputStream()
-            val req = try {
-                readHttpRequest(input) ?: return
-            } catch (e: HttpTooLarge) {
-                writeResponse(output, 413, "Payload Too Large", "application/json", """{"error":"payload_too_large"}""")
-                return
-            } catch (_: Exception) {
-                writeResponse(output, 400, "Bad Request", "application/json", """{"error":"bad_request"}""")
-                return
-            }
-
-            val rawTarget = req.target
-            val path = rawTarget.substringBefore('?')
-            val query = parseQuery(rawTarget.substringAfter('?', ""))
-
-            if (path == "/health") {
-                if (req.method != "GET") {
-                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "GET"))
+            var handled = 0
+            val maxRequestsPerConn = 64
+            while (running.get() && handled < maxRequestsPerConn) {
+                val req = try {
+                    readHttpRequest(input) ?: return
+                } catch (_: SocketTimeoutException) {
+                    return
+                } catch (_: HttpTooLarge) {
+                    writeResponse(output, 413, "Payload Too Large", "application/json", """{"error":"payload_too_large"}""", keepAlive = false)
+                    return
+                } catch (_: Exception) {
+                    if (handled == 0) {
+                        runCatching {
+                            writeResponse(output, 400, "Bad Request", "application/json", """{"error":"bad_request"}""", keepAlive = false)
+                        }
+                    }
                     return
                 }
-                val payload = JsonCodec.stringify(healthSupplier())
-                writeResponse(output, 200, "OK", "application/json; charset=utf-8", payload)
-                return
-            }
-
-            if (path != "/mcp") {
-                writeResponse(output, 404, "Not Found", "application/json", """{"error":"not_found"}""")
-                return
-            }
-
-            when (req.method) {
-                "OPTIONS" -> {
-                    writeResponse(output, 204, "No Content", null, "", mapOf("Allow" to "POST, DELETE, OPTIONS"))
-                    return
+                handled++
+                val connHdr = req.headers["connection"].orEmpty().lowercase()
+                val keepAlive = handled < maxRequestsPerConn && when {
+                    connHdr.contains("close") -> false
+                    req.version == "HTTP/1.1" -> true
+                    req.version == "HTTP/1.0" -> connHdr.contains("keep-alive")
+                    else -> false
                 }
-                "DELETE" -> {
-                    writeResponse(output, 204, "No Content", null, "")
-                    return
-                }
-                "GET" -> {
-                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"))
-                    return
-                }
-                "POST" -> {}
-                else -> {
-                    writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"))
-                    return
-                }
-            }
 
-            val auth = req.headers["authorization"] ?: ""
-            val token = if (auth.startsWith("Bearer ", ignoreCase = true)) auth.substring(7).trim() else ""
-            val keyRecord = keys.verify(token)
-            if (keyRecord == null) {
-                writeResponse(
-                    output, 401, "Unauthorized", "application/json",
-                    """{"error":"unauthorized"}""",
-                    mapOf("WWW-Authenticate" to """Bearer realm="Manoe"""")
-                )
-                return
-            }
+                val rawTarget = req.target
+                val path = rawTarget.substringBefore('?')
 
-            val started = System.currentTimeMillis()
-            val (responseJson, opName) = engine.handleJsonRpc(req.body)
-            val elapsed = System.currentTimeMillis() - started
-            if (opName !in setOf("ping", "notifications/initialized")) {
-                val ok = responseJson == null || !responseJson.contains("\"isError\":true") && !responseJson.contains("\"error\":{")
-                runCatching {
-                    onCallLog(McpCallLog(started, keyRecord.name, opName, ok, elapsed))
+                if (path == "/health") {
+                    if (req.method != "GET") {
+                        writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "GET"), keepAlive = keepAlive)
+                    } else {
+                        val payload = JsonCodec.stringify(healthSupplier())
+                        writeResponse(output, 200, "OK", "application/json; charset=utf-8", payload, keepAlive = keepAlive)
+                    }
+                    if (!keepAlive) return
+                    continue
                 }
-            }
 
-            if (responseJson == null) {
-                writeResponse(output, 202, "Accepted", null, "")
-            } else {
-                writeResponse(output, 200, "OK", "application/json; charset=utf-8", responseJson)
+                if (path != "/mcp") {
+                    writeResponse(output, 404, "Not Found", "application/json", """{"error":"not_found"}""", keepAlive = keepAlive)
+                    if (!keepAlive) return
+                    continue
+                }
+
+                when (req.method) {
+                    "OPTIONS" -> {
+                        writeResponse(output, 204, "No Content", null, "", mapOf("Allow" to "POST, DELETE, OPTIONS"), keepAlive = keepAlive)
+                        if (!keepAlive) return
+                        continue
+                    }
+                    "DELETE" -> {
+                        writeResponse(output, 204, "No Content", null, "", keepAlive = keepAlive)
+                        if (!keepAlive) return
+                        continue
+                    }
+                    "GET" -> {
+                        writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"), keepAlive = keepAlive)
+                        if (!keepAlive) return
+                        continue
+                    }
+                    "POST" -> {}
+                    else -> {
+                        writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"), keepAlive = keepAlive)
+                        if (!keepAlive) return
+                        continue
+                    }
+                }
+
+                val auth = req.headers["authorization"] ?: ""
+                val token = if (auth.startsWith("Bearer ", ignoreCase = true)) auth.substring(7).trim() else ""
+                val keyRecord = keys.verify(token)
+                if (keyRecord == null) {
+                    writeResponse(
+                        output, 401, "Unauthorized", "application/json",
+                        """{"error":"unauthorized"}""",
+                        mapOf("WWW-Authenticate" to """Bearer realm="Manoe""""),
+                        keepAlive = keepAlive
+                    )
+                    if (!keepAlive) return
+                    continue
+                }
+
+                val started = System.currentTimeMillis()
+                val (responseJson, opName) = engine.handleJsonRpc(req.body)
+                val elapsed = System.currentTimeMillis() - started
+                if (opName !in setOf("ping", "notifications/initialized")) {
+                    val ok = responseJson == null || !responseJson.contains("\"isError\":true") && !responseJson.contains("\"error\":{")
+                    runCatching {
+                        onCallLog(McpCallLog(started, keyRecord.name, opName, ok, elapsed))
+                    }
+                }
+
+                if (responseJson == null) {
+                    writeResponse(output, 202, "Accepted", null, "", keepAlive = keepAlive)
+                } else {
+                    writeResponse(output, 200, "OK", "application/json; charset=utf-8", responseJson, keepAlive = keepAlive)
+                }
+                if (!keepAlive) return
             }
         }
     }
@@ -160,6 +188,7 @@ internal class McpHttpServer(
     private data class HttpRequest(
         val method: String,
         val target: String,
+        val version: String,
         val headers: Map<String, String>,
         val body: String
     )
@@ -184,6 +213,7 @@ internal class McpHttpServer(
         if (parts.size < 2) throw IllegalArgumentException("bad request line")
         val method = parts[0].uppercase()
         val target = parts[1]
+        val version = parts.getOrNull(2)?.uppercase() ?: "HTTP/1.1"
         val headers = LinkedHashMap<String, String>()
         var headerCount = 0
         while (true) {
@@ -224,7 +254,7 @@ internal class McpHttpServer(
             if (len > maxBody) throw HttpTooLarge()
             if (len == 0) ByteArray(0) else readExact(input, len)
         }
-        return HttpRequest(method, target, headers, String(bodyBytes, Charsets.UTF_8))
+        return HttpRequest(method, target, version, headers, String(bodyBytes, Charsets.UTF_8))
     }
 
     private fun readExact(input: InputStream, count: Int): ByteArray {
@@ -259,7 +289,8 @@ internal class McpHttpServer(
         reason: String,
         contentType: String?,
         body: String,
-        extraHeaders: Map<String, String> = emptyMap()
+        extraHeaders: Map<String, String> = emptyMap(),
+        keepAlive: Boolean = false
     ) {
         val bytes = body.toByteArray(Charsets.UTF_8)
         val sb = StringBuilder(256)
@@ -267,7 +298,12 @@ internal class McpHttpServer(
         if (contentType != null) sb.append("Content-Type: ").append(contentType).append("\r\n")
         sb.append("Content-Length: ").append(bytes.size).append("\r\n")
         sb.append("Cache-Control: no-store\r\n")
-        sb.append("Connection: close\r\n")
+        if (keepAlive) {
+            sb.append("Connection: keep-alive\r\n")
+            sb.append("Keep-Alive: timeout=15, max=64\r\n")
+        } else {
+            sb.append("Connection: close\r\n")
+        }
         for ((k, v) in extraHeaders) sb.append(k).append(": ").append(v).append("\r\n")
         sb.append("\r\n")
         output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))

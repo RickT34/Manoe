@@ -172,6 +172,24 @@ class Dashboard : Activity() {
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
+        if (intent?.action == Intent.ACTION_SEND && intent.type == "text/plain") {
+            val shared = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+            if (shared.isNotEmpty()) {
+                showingOnboarding = false
+                selectedTaskId = null
+                activeTab = Tab.TASK
+                val prefix = if (shared.startsWith("http://") || shared.startsWith("https://")) {
+                    "请帮我处理这个链接：$shared"
+                } else {
+                    shared
+                }
+                taskInput.setText(prefix.take(1000))
+                taskInput.setSelection(taskInput.text.length)
+                Toast.makeText(this, "已填入分享内容，可直接点「执行 AI 任务」", Toast.LENGTH_SHORT).show()
+                intent.action = null
+                return
+            }
+        }
         val fromExtra = intent?.getStringExtra(EXTRA_OPEN_TASK_ID)
         val target = fromExtra ?: agent.pendingOpenTaskId
         if (!target.isNullOrBlank()) {
@@ -546,7 +564,7 @@ class Dashboard : Activity() {
             kit.lpMatchWrap(4)
         )
 
-        taskInput = kit.inputField("例如：打开计算器算 365 乘以 24，或者打开笔记查找今天的待办…", 1000, singleLine = false).apply {
+        taskInput = kit.inputField("例如：帮我点个外卖，想吃鸡腿饭，含配送费不超过 30 元。下单前让我确认。", 1000, singleLine = false).apply {
             minLines = 3
             maxLines = 5
             gravity = Gravity.TOP or Gravity.START
@@ -694,7 +712,7 @@ class Dashboard : Activity() {
 
         val stamp = listOf(
             showingOnboarding, showingDetail, selectedTaskId, expandedStepIndices.joinToString(","),
-            activeTab, perms, policy, cfg, llm, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
+            activeTab, perms, policy, cfg, agent.llmProfiles, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
             agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
             keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
@@ -731,19 +749,27 @@ class Dashboard : Activity() {
             taskRunningStep.text = agent.harnessStatus.ifBlank { "正在请求模型决策…" }
         }
 
-        // Model config row
+        // Model config row (with multi-profile count badge)
         taskModelSlot.removeAllViews()
+        val profiles = agent.llmProfiles
+        val activeProfile = profiles.activeProfile
         val modelRow = if (llm.isConfigured) {
             val stepText = if (llm.maxSteps == 0) "不限步数" else "上限 ${llm.maxSteps} 步"
             val visionText = if (llm.vision) "多模态视觉开" else "仅控件树"
             val ctxText = if (llm.contextWindow > 0) "上下文 ${ModelContextResolver.formatTokens(llm.contextWindow)}" else "自动上下文"
+            val titleText = if (activeProfile.name != llm.model && activeProfile.name.isNotBlank()) {
+                "${activeProfile.name} · ${llm.model}"
+            } else {
+                llm.model
+            }
+            val badge = if (profiles.profiles.size > 1) "${profiles.profiles.size} 个预设" else "已配置"
             kit.actionRow(
                 iconName = "ic_cpu",
                 iconTint = Palette.EMERALD,
                 iconBg = Palette.EMERALD_BG,
-                title = llm.model,
+                title = titleText,
                 subtitle = "$visionText · $stepText · $ctxText",
-                badgeText = "已配置",
+                badgeText = badge,
                 badgeBg = Palette.EMERALD_BG,
                 badgeFg = Palette.EMERALD,
                 showChevron = true,
@@ -754,8 +780,8 @@ class Dashboard : Activity() {
                 iconName = "ic_cpu",
                 iconTint = Palette.AMBER,
                 iconBg = Palette.AMBER_BG,
-                title = "配置模型 API（OpenAI 兼容）",
-                subtitle = "接入 OpenAI / DeepSeek / 通义千问 / Ollama 即可开始",
+                title = "配置模型 API（支持多预设）",
+                subtitle = "接入 OpenAI / DeepSeek / 通义千问 / Ollama，支持一键测活拉模型",
                 badgeText = "未配置",
                 badgeBg = Palette.AMBER_BG,
                 badgeFg = Palette.AMBER,
@@ -793,8 +819,12 @@ class Dashboard : Activity() {
         }
         taskPrimarySlot.addView(runBtn, FrameLayout.LayoutParams(-1, -2))
 
-        val scopeText = if (cfg.bindAll) "MCP 监听 0.0.0.0:${cfg.port}" else "MCP 仅本机 127.0.0.1:${cfg.port}"
-        taskCaption.text = "执行时自动切到后台 · $scopeText · 通知栏可随时停止"
+        val scopeText = if (agent.running) {
+            if (cfg.bindAll) "MCP 运行中 0.0.0.0:${cfg.port}" else "MCP 仅本机 127.0.0.1:${cfg.port}"
+        } else {
+            "仅本地执行（不开放 MCP 端口）"
+        }
+        taskCaption.text = "执行时自动切到后台 · $scopeText · 通知栏可暂停/停止"
 
         renderTaskHistoryList()
     }
@@ -934,20 +964,40 @@ class Dashboard : Activity() {
         }
         taskDetailStatusSlot.addView(kit.pill(statusLabel, statusBg, statusFg, statusFg).root)
 
-        // Rebuild Scrollable Content
+        val savedScrollY = taskDetailScroll.scrollY
+        // Rebuild Scrollable Content (preserving scroll position during live updates)
         taskDetailColumn.removeAllViews()
 
-        // Card 1: Original Goal + Metadata
+        // Card 1: Original Goal + Metadata + Quick Actions (Reuse / Copy Markdown / Delete)
         val goalCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 14, 14)
-        val deleteBtn = if (!isThisRunning) {
-            kit.compactChipButton("删除", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
-                confirm("删除此任务记录？", "将永久移除该任务的最终输出与执行轨迹。", "确认删除") {
-                    agent.deleteTaskRecord(rec.id)
-                    closeTaskDetail()
-                }
+        val goalActions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.compactChipButton("复用", null, Palette.SURFACE_ALT, Palette.EMERALD, Palette.BORDER_BRIGHT) {
+                taskInput.setText(rec.goal.take(1000))
+                taskInput.setSelection(taskInput.text.length)
+                closeTaskDetail()
+                Toast.makeText(this@Dashboard, "已填入任务输入框", Toast.LENGTH_SHORT).show()
+            })
+            addView(
+                kit.compactChipButton("复制轨迹", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER) {
+                    copyText("完整任务轨迹", rec.toMarkdown())
+                },
+                LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) }
+            )
+            if (!isThisRunning) {
+                addView(
+                    kit.compactChipButton("删除", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
+                        confirm("删除此任务记录？", "将永久移除该任务的最终输出与执行轨迹。", "确认删除") {
+                            agent.deleteTaskRecord(rec.id)
+                            closeTaskDetail()
+                        }
+                    },
+                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) }
+                )
             }
-        } else null
-        goalCard.addView(kit.sectionHeader("任务目标", deleteBtn))
+        }
+        goalCard.addView(kit.sectionHeader("任务目标", goalActions))
         goalCard.addView(
             kit.text(rec.goal, 15f, Palette.TEXT_PRIMARY, bold = true).apply { setTextIsSelectable(true) },
             kit.lpMatchWrap(8)
@@ -957,6 +1007,9 @@ class Dashboard : Activity() {
         if (rec.durationMs > 0L) metaItems.add("耗时 ${formatDuration(rec.durationMs)}")
         if (rec.turns.size > 1) metaItems.add("共 ${rec.turns.size} 轮对话")
         if (rec.model.isNotBlank()) metaItems.add("模型：${rec.model}")
+        if (rec.totalTokens > 0) {
+            metaItems.add("Token ${ModelContextResolver.formatTokens(rec.promptTokens)}↑/${ModelContextResolver.formatTokens(rec.completionTokens)}↓")
+        }
         goalCard.addView(
             kit.text(metaItems.joinToString(" · "), 11.8f, Palette.TEXT_MUTED, mono = true),
             kit.lpMatchWrap(6)
@@ -1213,6 +1266,9 @@ class Dashboard : Activity() {
                 }
             }
             taskDetailFollowUpBtnSlot.addView(sendBtn, FrameLayout.LayoutParams(-2, -2))
+        }
+        if (savedScrollY > 0) {
+            taskDetailScroll.post { taskDetailScroll.scrollTo(0, savedScrollY) }
         }
     }
 
@@ -1866,6 +1922,49 @@ class Dashboard : Activity() {
             okCard.addView(okRow)
             onboardingColumn.addView(okCard, kit.lpMatchWrap(14))
 
+            // Quick Security Policy Picker during onboarding (strict vs balanced recommended)
+            val polGuideCard = kit.card(Palette.SURFACE, Palette.BORDER_BRIGHT, 16, 14, 14)
+            polGuideCard.addView(kit.sectionHeader("选择默认安全策略", kit.pill("可随时在设置修改", Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root))
+            polGuideCard.addView(
+                kit.text("日常自动化推荐「平衡模式」，既放行桌面/通知栏与返回脱困，又持续保护锁屏、密码框与敏感授权页。", 12.5f, Palette.TEXT_SECONDARY),
+                kit.lpMatchWrap(6)
+            )
+            val polRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            val isBalanced = agent.policy == SecurityPolicy.BALANCED
+            val isStrict = agent.policy == SecurityPolicy.STRICT
+            polRow.addView(
+                kit.button(
+                    if (isBalanced) "✓ 平衡模式（推荐）" else "平衡模式（推荐）",
+                    if (isBalanced) Palette.EMERALD_BG else Palette.SURFACE_ALT,
+                    if (isBalanced) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                    null,
+                    if (isBalanced) Palette.EMERALD else Palette.BORDER,
+                    42,
+                    true
+                ) {
+                    agent.setPolicy(SecurityPolicy.BALANCED)
+                    refreshUi(force = true)
+                },
+                LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(8) }
+            )
+            polRow.addView(
+                kit.button(
+                    if (isStrict) "✓ 严格模式" else "严格模式",
+                    if (isStrict) Palette.EMERALD_BG else Palette.SURFACE_ALT,
+                    if (isStrict) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                    null,
+                    if (isStrict) Palette.EMERALD else Palette.BORDER,
+                    42,
+                    true
+                ) {
+                    agent.setPolicy(SecurityPolicy.STRICT)
+                    refreshUi(force = true)
+                },
+                LinearLayout.LayoutParams(0, -2, 1f)
+            )
+            polGuideCard.addView(polRow, kit.lpMatchWrap(10))
+            onboardingColumn.addView(polGuideCard, kit.lpMatchWrap(12))
+
             // Option A: Autonomous AI Tasks
             val aiCard = kit.card(Palette.SURFACE, Palette.EMERALD_DARK, 16, 16, 14)
             aiCard.addView(kit.iconBadge("ic_sparkles", Palette.EMERALD, Palette.EMERALD_BG, 40, 20))
@@ -2017,47 +2116,175 @@ class Dashboard : Activity() {
             }
     }
 
-    private fun showLlmConfigDialog() {
-        val cur = agent.llmConfig
+    private fun showLlmConfigDialog(initialProfileId: String? = null) {
+        var editingStore = agent.llmProfiles
+        var editingId = initialProfileId?.takeIf { id -> editingStore.profiles.any { it.id == id } }
+            ?: editingStore.activeId
+        var creatingNew = false
+
+        val nameField = kit.inputField("预设名称（如 主力视觉 / DeepSeek / 本地 Ollama）", 48)
         val urlField = kit.inputField("Base URL（如 https://api.openai.com/v1）", 512).apply {
-            setText(cur.baseUrl)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         val keyField = kit.inputField("API Key（本地 Ollama 可留空）", 512).apply {
-            setText(cur.apiKey)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
-        val modelField = kit.inputField("模型名称（如 gpt-4o-mini / qwen-vl-max）", 128).apply {
-            setText(cur.model)
-        }
+        val modelField = kit.inputField("模型名称（如 gpt-4.1 / qwen-vl-max）", 128)
         val stepsField = kit.inputField("最大步数（0 或留空为无限制）", 4).apply {
             inputType = InputType.TYPE_CLASS_NUMBER
-            if (cur.maxSteps > 0) setText(cur.maxSteps.toString())
         }
-        val contextField = kit.inputField("上下文窗口（留空自动探测，如 128K / 1M）", 16).apply {
-            if (cur.contextWindow > 0) setText(ModelContextResolver.formatTokens(cur.contextWindow))
-        }
+        val contextField = kit.inputField("上下文窗口（留空自动探测，如 128K / 1M）", 16)
         val visionCheck = CheckBox(this).apply {
             text = "启用多模态视觉（发送屏幕截图给模型）"
             setTextColor(Palette.TEXT_PRIMARY)
-            isChecked = cur.vision
         }
+        val probeStatus = kit.text("", 12f, Palette.TEXT_SECONDARY).apply { visibility = View.GONE }
+        val presetsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val presetsScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(presetsRow)
+        }
+
+        fun loadIntoFields(profile: LlmProfile?) {
+            val cfg = profile?.config ?: LlmConfig()
+            nameField.setText(profile?.name ?: "")
+            urlField.setText(cfg.baseUrl)
+            keyField.setText(cfg.apiKey)
+            modelField.setText(cfg.model)
+            stepsField.setText(if (cfg.maxSteps > 0) cfg.maxSteps.toString() else "")
+            contextField.setText(if (cfg.contextWindow > 0) ModelContextResolver.formatTokens(cfg.contextWindow) else "")
+            visionCheck.isChecked = cfg.vision
+            probeStatus.visibility = View.GONE
+        }
+
+        lateinit var dialog: AlertDialog
+
+        fun renderPresetChips() {
+            presetsRow.removeAllViews()
+            for (p in editingStore.profiles) {
+                val sel = !creatingNew && p.id == editingId
+                val chip = kit.compactChipButton(
+                    if (sel) "✓ ${p.name}" else p.name,
+                    null,
+                    if (sel) Palette.EMERALD_BG else Palette.SURFACE_ALT,
+                    if (sel) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                    if (sel) Palette.EMERALD else Palette.BORDER
+                ) {
+                    creatingNew = false
+                    editingId = p.id
+                    agent.selectLlmProfile(p.id)
+                    editingStore = agent.llmProfiles
+                    loadIntoFields(p)
+                    renderPresetChips()
+                }
+                presetsRow.addView(chip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = kit.dp(6) })
+            }
+            val addChip = kit.compactChipButton(
+                "+ 新建预设",
+                null,
+                if (creatingNew) Palette.AI_BLUE_BG else Palette.SURFACE_ALT,
+                if (creatingNew) Palette.AI_BLUE else Palette.EMERALD,
+                if (creatingNew) Palette.AI_BLUE else Palette.BORDER_BRIGHT
+            ) {
+                creatingNew = true
+                loadIntoFields(null)
+                renderPresetChips()
+            }
+            presetsRow.addView(addChip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = kit.dp(6) })
+            if (!creatingNew && editingStore.profiles.size > 1) {
+                val delChip = kit.compactChipButton("删除当前", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
+                    if (agent.deleteLlmProfile(editingId)) {
+                        editingStore = agent.llmProfiles
+                        editingId = editingStore.activeId
+                        loadIntoFields(editingStore.activeProfile)
+                        renderPresetChips()
+                    }
+                }
+                presetsRow.addView(delChip, LinearLayout.LayoutParams(-2, -2))
+            }
+        }
+
+        loadIntoFields(editingStore.profiles.firstOrNull { it.id == editingId } ?: editingStore.activeProfile)
+        renderPresetChips()
+
+        val testBtn = kit.button("测试连接并拉取模型列表", Palette.SURFACE_ALT, Palette.EMERALD, "ic_cpu", Palette.BORDER_BRIGHT, 42, true) {
+            val testUrl = urlField.text.toString().trim()
+            if (!testUrl.startsWith("http://") && !testUrl.startsWith("https://")) {
+                probeStatus.visibility = View.VISIBLE
+                probeStatus.setTextColor(Palette.CRIMSON)
+                probeStatus.text = "请先填写以 http:// 或 https:// 开头的 Base URL"
+                return@button
+            }
+            val probeCfg = LlmConfig(
+                baseUrl = testUrl,
+                apiKey = keyField.text.toString().trim(),
+                model = modelField.text.toString().trim()
+            )
+            probeStatus.visibility = View.VISIBLE
+            probeStatus.setTextColor(Palette.AI_BLUE)
+            probeStatus.text = "正在连接 ${probeCfg.modelsEndpoint()} …"
+            Thread {
+                val res = ModelContextResolver.fetchModels(probeCfg)
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    res.onSuccess { list ->
+                        if (list.isEmpty()) {
+                            probeStatus.setTextColor(Palette.EMERALD)
+                            probeStatus.text = "✓ 接口连通（未返回模型清单，可手动填写模型名）"
+                        } else {
+                            probeStatus.setTextColor(Palette.EMERALD)
+                            probeStatus.text = "✓ 连接成功，共发现 ${list.size} 个模型，点击可选择"
+                            val labels = list.map { m ->
+                                val ctx = m.contextWindow?.let { " · ${ModelContextResolver.formatTokens(it)}" }.orEmpty()
+                                "${m.id}$ctx"
+                            }.toTypedArray()
+                            AlertDialog.Builder(this@Dashboard)
+                                .setTitle("选择模型（${list.size}）")
+                                .setItems(labels) { _, which ->
+                                    val chosen = list[which]
+                                    modelField.setText(chosen.id)
+                                    if (nameField.text.isNullOrBlank() || nameField.text.toString() == "默认模型") {
+                                        nameField.setText(chosen.id.substringAfterLast('/').take(28))
+                                    }
+                                    chosen.contextWindow?.let { w ->
+                                        contextField.setText(ModelContextResolver.formatTokens(w))
+                                    }
+                                }
+                                .setNegativeButton("关闭", null)
+                                .create().apply {
+                                    window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                                    show()
+                                }
+                        }
+                    }.onFailure { err ->
+                        probeStatus.setTextColor(Palette.CRIMSON)
+                        probeStatus.text = "✗ 测试失败：${err.message?.take(140) ?: "无法连接"}"
+                    }
+                }
+            }.apply { isDaemon = true }.start()
+        }
+
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(kit.dp(20), kit.dp(10), kit.dp(20), kit.dp(4))
-            addView(urlField, kit.lpMatchWrap(4))
+            addView(presetsScroll, kit.lpMatchWrap(2))
+            addView(nameField, kit.lpMatchWrap(10))
+            addView(urlField, kit.lpMatchWrap(8))
             addView(keyField, kit.lpMatchWrap(8))
             addView(modelField, kit.lpMatchWrap(8))
+            addView(testBtn, kit.lpMatchWrap(8))
+            addView(probeStatus, kit.lpMatchWrap(6))
             addView(stepsField, kit.lpMatchWrap(8))
             addView(contextField, kit.lpMatchWrap(8))
             addView(visionCheck, kit.lpMatchWrap(8))
         }
-        AlertDialog.Builder(this)
-            .setTitle("配置模型 API（OpenAI 兼容）")
-            .setMessage("支持 OpenAI、DeepSeek、通义千问、OpenRouter、Ollama 等。密钥经 Android Keystore 加密保存。")
-            .setView(box)
+        val scroll = ScrollView(this).apply { addView(box) }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("模型预设与 API 配置")
+            .setMessage("支持多组预设快速切换（OpenAI / DeepSeek / 通义千问 / OpenRouter / Ollama）。密钥经 Android Keystore 加密保存。")
+            .setView(scroll)
             .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
+            .setPositiveButton("保存并启用") { _, _ ->
                 val url = urlField.text.toString().trim()
                 val model = modelField.text.toString().trim()
                 val steps = stepsField.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
@@ -2071,16 +2298,18 @@ class Dashboard : Activity() {
                     Toast.makeText(this, "Base URL 需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
                     return@setPositiveButton
                 }
-                agent.updateLlmConfig(
-                    LlmConfig(
-                        baseUrl = url,
-                        apiKey = keyField.text.toString().trim(),
-                        model = model,
-                        vision = visionCheck.isChecked,
-                        maxSteps = steps,
-                        contextWindow = ctxWindow
-                    )
+                val profileId = if (creatingNew) "p_${System.currentTimeMillis()}" else editingId
+                val profileName = nameField.text.toString().trim()
+                    .ifEmpty { model.substringAfterLast('/').take(28).ifEmpty { "默认模型" } }
+                val cfg = LlmConfig(
+                    baseUrl = url,
+                    apiKey = keyField.text.toString().trim(),
+                    model = model,
+                    vision = visionCheck.isChecked,
+                    maxSteps = steps,
+                    contextWindow = ctxWindow
                 )
+                agent.saveLlmProfile(LlmProfile(profileId, profileName, cfg), activate = true)
             }
             .create().apply {
                 window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)

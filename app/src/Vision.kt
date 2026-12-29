@@ -122,6 +122,8 @@ internal interface ImageRenderer {
 
     fun encodeJpeg(image: PixelImage, quality: Int): ByteArray
     fun encodePng(image: PixelImage): ByteArray
+    fun encodeJpegBudget(image: PixelImage, level: Int, maxBytes: Int?): Pair<PixelImage, ByteArray> =
+        Vision.encodeJpegBudget(this, image, level, maxBytes)
 }
 
 internal object Vision {
@@ -137,8 +139,16 @@ internal object Vision {
         "original" to QualityProfile(null, null)
     )
 
-    fun contours(image: PixelImage): List<Box> {
-        val reduced = image.thumbnail(480)
+    fun contours(image: PixelImage, renderer: ImageRenderer? = null): List<Box> {
+        val longest = max(image.width, image.height)
+        val reduced = if (longest <= 480) {
+            image
+        } else {
+            val scale = 480.0 / longest
+            val tw = max(1, (image.width * scale).roundToInt())
+            val th = max(1, (image.height * scale).roundToInt())
+            renderer?.resize(image, tw, th) ?: image.resizeBilinear(tw, th)
+        }
         val w = reduced.width
         val h = reduced.height
         if (min(w, h) < 10) return emptyList()
@@ -228,7 +238,7 @@ internal object Vision {
         return results
     }
 
-    fun propose(image: PixelImage, region: Box, boxes: List<Box>): List<Proposal> {
+    fun propose(image: PixelImage, region: Box, boxes: List<Box>, renderer: ImageRenderer? = null): List<Proposal> {
         val picks = ArrayList<Proposal>()
         fun add(kind: String, box: Box) {
             val clipped = region.intersect(box)
@@ -246,8 +256,10 @@ internal object Vision {
             if (picks.size > LIMIT) break
         }
         if (picks.size <= LIMIT) {
-            val cropped = image.crop(region)
-            for (c in contours(cropped)) {
+            val isFull = region.left == 0 && region.top == 0 &&
+                region.right == image.width && region.bottom == image.height
+            val cropped = if (isFull) image else image.crop(region)
+            for (c in contours(cropped, renderer)) {
                 add("V", Box(region.left + c.left, region.top + c.top, region.left + c.right, region.top + c.bottom))
                 if (picks.size > LIMIT) break
             }
@@ -278,30 +290,41 @@ internal object Vision {
 
     fun changed(a: PixelImage, b: PixelImage, local: Boolean = false): Boolean {
         if (a.width != b.width || a.height != b.height) return true
-        val imgA: PixelImage
-        val imgB: PixelImage
         if (!local) {
+            // Fast zero-allocation strided sampling on full screens (up to ~160x160 grid)
             val longest = max(a.width, a.height)
-            val tw = max(1, (a.width * 400.0 / longest).roundToInt())
-            val th = max(1, (a.height * 400.0 / longest).roundToInt())
-            imgA = a.resizeBilinear(tw, th)
-            imgB = b.resizeBilinear(tw, th)
-        } else {
-            imgA = a
-            imgB = b
+            val step = max(1, longest / 160)
+            var diffCount = 0
+            var total = 0
+            var y = 0
+            while (y < a.height) {
+                val row = y * a.width
+                var x = 0
+                while (x < a.width) {
+                    val pa = a.pixels[row + x]
+                    val pb = b.pixels[row + x]
+                    val dr = abs(((pa ushr 16) and 255) - ((pb ushr 16) and 255))
+                    val dg = abs(((pa ushr 8) and 255) - ((pb ushr 8) and 255))
+                    val db = abs((pa and 255) - (pb and 255))
+                    if (max(dr, max(dg, db)) >= 24) diffCount++
+                    total++
+                    x += step
+                }
+                y += step
+            }
+            return diffCount > total * 0.018
         }
         var diffCount = 0
-        val total = imgA.pixels.size
+        val total = a.pixels.size
         for (i in 0 until total) {
-            val pa = imgA.pixels[i]
-            val pb = imgB.pixels[i]
+            val pa = a.pixels[i]
+            val pb = b.pixels[i]
             val dr = abs(((pa ushr 16) and 255) - ((pb ushr 16) and 255))
             val dg = abs(((pa ushr 8) and 255) - ((pb ushr 8) and 255))
             val db = abs((pa and 255) - (pb and 255))
             if (max(dr, max(dg, db)) >= 24) diffCount++
         }
-        val ratio = if (local) 0.035 else 0.018
-        return diffCount > total * ratio
+        return diffCount > total * 0.035
     }
 
     fun computeLabels(
@@ -441,6 +464,7 @@ internal interface SnapshotSource {
     fun captureFrame(): Pair<PixelImage, DisplayState>
     fun dumpHierarchy(): ParsedHierarchy
     fun currentActivity(): String
+    fun keyboardVisible(): Boolean? = null
 }
 
 internal class SnapshotStore(
@@ -559,7 +583,7 @@ internal class SnapshotStore(
             if (snapshotId != null) validate(source, parent, emptyList())
             val tree = source.dumpHierarchy()
             parsedTree = tree
-            details = UiEngine.summary(state.pkg, source.currentActivity(), null, tree.root, box)
+            details = UiEngine.summary(state.pkg, source.currentActivity(), source.keyboardVisible(), tree.root, box)
             if (source.displayState() != state) {
                 throw VisionError("foreground_changed_during_inspection", "foreground changed during inspection")
             }
@@ -572,11 +596,18 @@ internal class SnapshotStore(
                 }
             }
         }
+        val fullBox = Box(0, 0, frame.width, frame.height)
         val safe = if (masks.isEmpty()) frame else frame.copy().also { copy ->
             for (m in masks) copy.fillRect(m, 0xff000000.toInt())
         }
-        var output = safe.crop(box)
-        val fullBox = Box(0, 0, frame.width, frame.height)
+        var output = if (box == fullBox) {
+            // Avoid copying the full frame if resize will produce a fresh PixelImage; only copy if mutated in place
+            if (profile.limit != null && max(safe.width, safe.height) > profile.limit) safe
+            else if (annotateView || grid) safe.copy()
+            else safe
+        } else {
+            safe.crop(box)
+        }
         if (profile.limit != null) {
             val limit = profile.limit
             if ((regionLabel != null || regionBox != null) && box != fullBox) {
@@ -607,7 +638,7 @@ internal class SnapshotStore(
                     UiEngine.controls(tree.root, frame.width, frame.height)
                 }.getOrDefault(emptyList())
             }
-            val proposals = Vision.propose(safe, box, boxes.map { it.box })
+            val proposals = Vision.propose(safe, box, boxes.map { it.box }, renderer)
             labels = renderer.annotate(output, box, proposals, fullFrame = (box == fullBox))
         }
         if (grid) {
@@ -617,7 +648,7 @@ internal class SnapshotStore(
         val mime: String
         if (profile.jpegQuality != null) {
             val cap = if (quality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null
-            val encoded = Vision.encodeJpegBudget(renderer, output, profile.jpegQuality, cap)
+            val encoded = renderer.encodeJpegBudget(output, profile.jpegQuality, cap)
             output = encoded.first
             rawBytes = encoded.second
             mime = "image/jpeg"

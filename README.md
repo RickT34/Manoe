@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/hero.svg" alt="Manoe — Agent 自主操控 Android 手机，内置开放 MCP 内核" width="100%">
+<img src="docs/assets/hero.png" alt="Manoe 支持直接描述 Android 任务，或通过 MCP 连接外部 Agent" width="100%">
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.7.2-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.8.0-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -54,11 +54,11 @@
 ## 📱 界面预览
 
 <div align="center">
-  <img src="docs/assets/app-screens.png" alt="Manoe 实机界面：任务首页、MCP 连接与权限安全设置" width="100%">
+  <img src="docs/assets/app-screens.png" alt="Manoe 的任务输入与历史搜索、MCP 本机连接和权限与安全策略设置" width="100%">
 </div>
 
 <p align="center">
-  <sub>Android 15 真机实拍（左→右）：<strong>任务首页</strong>（自然语言自主操控与执行轨迹）· <strong>MCP 连接</strong>（本机 / 局域网直连、命名密钥与调用日志）· <strong>设置</strong>（权限清单、操作可视化开关与 3 档本地安全策略）</sub>
+  <sub>在 Redroid 15 上截取的 Manoe v0.8.0 界面，从左到右依次为<strong>任务</strong>、<strong>连接</strong>和<strong>设置</strong>。密钥前缀已遮挡。</sub>
 </p>
 
 ---
@@ -69,7 +69,7 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–15）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.7.2.apk` 安装到手机；
+- 从 [Releases](../../releases) 下载最新 `manoe-v0.8.0.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -129,7 +129,9 @@
 传统手机自动化往往只能二选一：要么只看无障碍控件树（遇到纯画布游戏、自绘图标就失明），要么靠模型盲猜原始像素坐标（容易点偏）。Manoe 在端侧原生融合了三套定位能力，让 Agent **先看清，再点准**：
 
 <div align="center">
-  <img src="docs/assets/page-targeting.png" alt="Manoe 精准页面定位：T01-T05 控件标注 + V01 视觉轮廓补全 + 0-1000 归一化坐标网格" width="100%">
+  <img src="docs/assets/page-targeting.png" alt="时钟应用中放大 R05 分区，定位数字 5 的 T02 按键，输入后显示 15 分钟" width="100%">
+  <br>
+  <sub>Redroid 15 系统时钟截图。标注按 Manoe 从截图和控件树识别出的区域绘制，编号随画面变化。</sub>
 </div>
 
 - **控件 + 视觉双引擎标注（`annotate=true`）**：
@@ -140,8 +142,10 @@
 - **防漂移校验 + 画面稳定等待（`wait_stable=true`）**：快照点击前校验前台与旋转未变化；自动等待动画稳定后再回图，默认提供自适应轻量化截屏（需要更高清晰度时随时可显式传入 `quality="low"|"standard"|"high"|"original"`）。
 
 ```text
-# 常规页面：直接按标签点（不用算坐标）
-screenshot(annotate=true)  →  click(snapshot_id="...", target_id="T05")
+# 定位图中的数字 5，使用放大后返回的快照 ID
+screen = screenshot(annotate=true)
+zoom = screenshot(snapshot_id=screen.snapshot_id, region="R05", annotate=true)
+click(snapshot_id=zoom.snapshot_id, target_id="T02")
 
 # 纯画布 / 游戏页面：打开 0-1000 坐标尺 + 单回合批处理
 screenshot(grid=true)      →  batch(steps=[{action:"tap", x:500, y:620, coord_space:"norm1000"}, ...], observe="screenshot", wait_stable=true)

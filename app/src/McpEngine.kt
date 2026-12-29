@@ -120,7 +120,9 @@ internal data class DeviceInfoSnapshot(
     val policy: String,
     val canOpen: Boolean = false,
     val protectedReason: String? = null,
-    val protectedDetail: String? = null
+    val protectedDetail: String? = null,
+    val keyboard: Boolean? = null,
+    val imeBounds: Box? = null
 ) {
     val foregroundProtected: Boolean get() = pkg.isEmpty()
     val effectivePkg: String get() = if (screenOn) pkg else ""
@@ -142,6 +144,8 @@ internal data class DeviceInfoSnapshot(
             "screenOn" to screenOn,
             "securityPolicy" to policy
         )
+        if (keyboard != null) obj.put("keyboard", keyboard)
+        if (imeBounds != null) obj.put("imeBounds", imeBounds.toJsonArray())
         if (effectivePkg.isEmpty()) {
             val reason = protectedReason ?: if (!screenOn) "screen_locked" else "protected_screen"
             obj.put("protectedReason", reason)
@@ -161,6 +165,10 @@ internal interface DeviceBackend {
     fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
     fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long)
+    fun inputWithAction(text: String, clear: Boolean, editorAction: String, expected: TargetScreen, deadlineMs: Long): Boolean {
+        input(text, clear, expected, deadlineMs)
+        return editorAction != "none"
+    }
     fun key(keyName: String, deadlineMs: Long)
     fun openApp(pkg: String, deadlineMs: Long)
 }
@@ -191,8 +199,9 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.7.2"
+        const val VERSION = "0.8.0"
         const val DEVICE_ID = "local"
+        private val DYNAMIC_TEXT_RE = Regex("^[\\d:.,%/\\-\\s]+$")
         private val KEY_PATTERN = Regex("^[a-z0-9_]{1,48}$")
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
         private val BLOCKED_PACKAGES = setOf(
@@ -397,7 +406,7 @@ internal class McpEngine(
                 "a11y" to ("input" in caps),
                 "ime" to false,
                 "clipboard" to false,
-                "editor_action" to false
+                "editor_action" to ("input" in caps)
             ),
             "app" to jObj(
                 "list" to ("apps" in caps),
@@ -441,7 +450,7 @@ internal class McpEngine(
         val (xml, info) = backend.tree(deadline)
         val parsed = UiEngine.parseHierarchy(xml)
         return if (compact) {
-            val summary = UiEngine.summary(info.effectivePkg, info.effectiveActivity, null, parsed.root, null)
+            val summary = UiEngine.summary(info.effectivePkg, info.effectiveActivity, info.keyboard, parsed.root, null)
             wrapDataResult(summary)
         } else {
             jObj(
@@ -520,6 +529,7 @@ internal class McpEngine(
         }
 
         override fun currentActivity(): String = currentInfo().effectiveActivity
+        override fun keyboardVisible(): Boolean? = currentInfo().keyboard
     }
 
     private fun protectedError(info: DeviceInfoSnapshot): McpToolError {
@@ -619,21 +629,31 @@ internal class McpEngine(
             if (timeoutMs > 0 && clockMs() >= deadline) {
                 throw McpToolError("wait_timeout", "wait_timeout")
             }
-            val ok = if (pkg != null) {
-                val active = backend.info(max(clockMs() + 4000L, deadline)).effectivePkg
-                active.isNotEmpty() && ((active == pkg) == (condition == "foreground"))
-            } else {
-                val (xml, _) = backend.tree(max(clockMs() + 5000L, deadline))
-                val parsed = UiEngine.parseHierarchy(xml)
-                if (parsed.root.iterNodes().none(UiEngine::visible)) {
-                    throw UiEngineError("hierarchy_unavailable", "hierarchy unavailable")
+            val ok = try {
+                if (pkg != null) {
+                    val active = backend.info(max(clockMs() + 4000L, deadline)).effectivePkg
+                    active.isNotEmpty() && ((active == pkg) == (condition == "foreground"))
+                } else {
+                    val (xml, _) = backend.tree(max(clockMs() + 5000L, deadline))
+                    val parsed = UiEngine.parseHierarchy(xml)
+                    if (parsed.root.iterNodes().none(UiEngine::visible)) {
+                        false
+                    } else {
+                        val nodes = UiEngine.match(parsed, selector, xpath)
+                        when (condition) {
+                            "visible" -> nodes.isNotEmpty()
+                            "gone" -> nodes.isEmpty()
+                            "focused" -> nodes.any { it.attr("focused") == "true" }
+                            else -> false
+                        }
+                    }
                 }
-                val nodes = UiEngine.match(parsed, selector, xpath)
-                when (condition) {
-                    "visible" -> nodes.isNotEmpty()
-                    "gone" -> nodes.isEmpty()
-                    "focused" -> nodes.any { it.attr("focused") == "true" }
-                    else -> false
+            } catch (e: Rejected) {
+                val transient = e.code in setOf("not_ready", "no_focused_app_window", "display_changed")
+                if (transient && deadline - clockMs() > 0L) {
+                    false
+                } else {
+                    throw e
                 }
             }
             val remaining = deadline - clockMs()
@@ -691,6 +711,38 @@ internal class McpEngine(
         return wrapFrameResult(out, null)
     }
 
+    private fun resolveAppMatch(
+        catalog: List<Pair<String, String>>,
+        name: String?,
+        pkg: String?
+    ): Pair<String, String> {
+        if (pkg != null) {
+            val exact = catalog.filter { it.first == pkg }
+            if (exact.size == 1) return exact[0]
+            throw McpToolError("ambiguous_or_missing_app")
+        }
+        val raw = name?.trim().orEmpty()
+        if (raw.isEmpty()) throw McpToolError("ambiguous_or_missing_app")
+        val exact = catalog.filter { it.second == raw }
+        if (exact.size == 1) return exact[0]
+        val exactCi = catalog.filter { it.second.equals(raw, ignoreCase = true) }
+        if (exactCi.size == 1) return exactCi[0]
+        val normNeedle = raw.lowercase().replace(Regex("\\s+"), "")
+        val fuzzy = catalog.filter { (p, label) ->
+            val normLabel = label.lowercase().replace(Regex("\\s+"), "")
+            normLabel.contains(normNeedle) || p.lowercase().contains(normNeedle)
+        }
+        if (fuzzy.size == 1) return fuzzy[0]
+        val suggestions = (if (fuzzy.isNotEmpty()) fuzzy else catalog).take(6)
+            .joinToString(", ") { (p, label) -> "$label ($p)" }
+        val msg = if (suggestions.isNotEmpty()) {
+            "ambiguous_or_missing_app: candidates=[$suggestions]"
+        } else {
+            "ambiguous_or_missing_app"
+        }
+        throw McpToolError("ambiguous_or_missing_app", msg)
+    }
+
     private fun runApp(args: JObj): JObj {
         val action = args.str("action")
         val query = args.strOrNull("query")
@@ -734,16 +786,12 @@ internal class McpEngine(
             }
             "info" -> {
                 val catalog = backend.apps(deadline)
-                val matches = catalog.filter { (p, label) -> if (name != null) label == name else p == pkg }
-                if (matches.size != 1) throw McpToolError("ambiguous_or_missing_app")
-                val (p, label) = matches[0]
-                wrapDataResult(jObj("package" to p, "labels" to jArr(label)))
+                val resolved = resolveAppMatch(catalog, name, pkg)
+                wrapDataResult(jObj("package" to resolved.first, "labels" to jArr(resolved.second)))
             }
             "open" -> {
                 val targetPkg = if (name != null) {
-                    val matches = backend.apps(deadline).filter { it.second == name }
-                    if (matches.size != 1) throw McpToolError("ambiguous_or_missing_app")
-                    matches[0].first
+                    resolveAppMatch(backend.apps(deadline), name, null).first
                 } else {
                     pkg!!
                 }
@@ -755,7 +803,16 @@ internal class McpEngine(
                 snapshots.clear()
                 onVisualEvent(VisualEvent.Action("打开应用", name ?: targetPkg.substringAfterLast('.')))
                 backend.openApp(targetPkg, deadline)
-                observeAfterAction(jObj("ok" to true, "package" to targetPkg), obs)
+                val baseRes = jObj("ok" to true, "package" to targetPkg)
+                if (obs == null && info.effectivePkg == "io.manoe.agent") {
+                    sleeper(350L)
+                    val after = runCatching { backend.info(clockMs() + 3_000L) }.getOrNull()
+                    if (after != null && after.protectedDetail == "package=io.manoe.agent") {
+                        baseRes.put("launch_unverified", true)
+                        baseRes.put("hint", "Foreground is still Manoe; on Xiaomi/OPPO/vivo please grant 'Display pop-up windows while running in the background' or press key('home') first.")
+                    }
+                }
+                observeAfterAction(baseRes, obs)
             }
             "running", "stop", "restart", "install" ->
                 throw McpToolError("unsupported_agent_capability")
@@ -897,16 +954,22 @@ internal class McpEngine(
                 throw IllegalArgumentException("invalid directional gesture")
             }
             val vertical = direction == "up" || direction == "down"
-            val axis = if (vertical) info.height else info.width
+            val safeBottom = if (vertical && info.imeBounds != null && info.imeBounds.top > 120) {
+                min(info.height, info.imeBounds.top - 12)
+            } else {
+                info.height
+            }
+            val axis = if (vertical) safeBottom else info.width
             val dist = distance ?: max(1, axis * 3 / 5)
-            if (dist !in 1 until axis) throw McpToolError("distance_outside_display")
-            var a = (axis - dist) / 2
-            var b = a + dist
+            if (dist !in 1 until (if (vertical) info.height else info.width)) throw McpToolError("distance_outside_display")
+            val clampedDist = min(dist, max(1, axis - 2))
+            var a = (axis - clampedDist) / 2
+            var b = a + clampedDist
             if (direction == "up" || direction == "left") {
                 val tmp = a; a = b; b = tmp
             }
-            first = if (vertical) info.width / 2 to a else a to info.height / 2
-            last = if (vertical) info.width / 2 to b else b to info.height / 2
+            first = if (vertical) info.width / 2 to a else a to safeBottom / 2
+            last = if (vertical) info.width / 2 to b else b to safeBottom / 2
         } else {
             if (x1 == null || y1 == null || x2 == null || y2 == null || distance != null || scrollSelector != null) {
                 throw IllegalArgumentException("expected four coordinates or direction")
@@ -950,9 +1013,19 @@ internal class McpEngine(
                 val res = jObj("ok" to true, "found" to true, "swipes" to count, "target" to UiEngine.compact(found[0]))
                 return observeAfterAction(res, obs)
             }
-            val sig = parsed.root.iter().joinToString("|") {
-                "${it.attr("resource-id").orEmpty()}:${it.attr("bounds").orEmpty()}:${it.attr("text").orEmpty()}"
-            }
+            val sig = parsed.root.iter()
+                .filter(UiEngine::visible)
+                .mapNotNull { n ->
+                    val rawText = n.attr("text").orEmpty().trim()
+                    val stableText = if (rawText.isEmpty() || DYNAMIC_TEXT_RE.matches(rawText)) "" else rawText
+                    val stableDesc = n.attr("content-desc").orEmpty().trim().let {
+                        if (it.isEmpty() || DYNAMIC_TEXT_RE.matches(it)) "" else it
+                    }
+                    val rid = n.attr("resource-id").orEmpty()
+                    if (stableText.isEmpty() && stableDesc.isEmpty() && rid.isEmpty()) null
+                    else "$rid:${n.attr("bounds").orEmpty()}:$stableText:$stableDesc"
+                }
+                .joinToString("|")
             if (count == maxSwipes || sig == previousSig) {
                 val res = jObj("ok" to true, "found" to false, "swipes" to count)
                 return observeAfterAction(res, obs)
@@ -975,15 +1048,20 @@ internal class McpEngine(
         val editorAction = args.strOrNull("editor_action") ?: "none"
         if (editorAction !in EDITOR_ACTIONS) throw IllegalArgumentException("invalid editor_action")
         val obs = parseObserve(args)
-        if (method != "auto" || editorAction != "none") {
+        if (method != "auto") {
             throw McpToolError("unsupported_agent_capability")
         }
         val deadline = clockMs() + 15_000L
         val info = requireActiveTargetScreen(deadline)
         snapshots.clear()
         onVisualEvent(VisualEvent.Input(text.length, clear))
-        backend.input(text, clear, info.toTargetScreen(), deadline)
-        return observeAfterAction(jObj("ok" to true, "method" to "accessibility", "status" to "accepted"), obs)
+        val editorActionSent = backend.inputWithAction(text, clear, editorAction, info.toTargetScreen(), deadline)
+        val out = jObj("ok" to true, "method" to "accessibility", "status" to "accepted")
+        if (editorAction != "none") {
+            out.put("editor_action", editorAction)
+            out.put("editor_action_sent", editorActionSent)
+        }
+        return observeAfterAction(out, obs)
     }
 
     private fun runKey(args: JObj): JObj {
@@ -1054,6 +1132,12 @@ internal class McpEngine(
                     val norm = if (k == "notification") "notifications" else k
                     if (norm !in SUPPORTED_KEYS) throw McpToolError("unsupported_agent_capability")
                 }
+                "input_text" -> {
+                    val t = step.strOrNull("text") ?: throw IllegalArgumentException("input_text step requires text")
+                    if (t.length > 16384) throw McpToolError("invalid_length")
+                    val ea = step.strOrNull("editor_action") ?: "none"
+                    if (ea !in EDITOR_ACTIONS) throw IllegalArgumentException("invalid editor_action")
+                }
                 else -> throw IllegalArgumentException("invalid batch action '$action'")
             }
             parsedSteps.add(step)
@@ -1091,6 +1175,13 @@ internal class McpEngine(
                     "key" -> {
                         val k = step.str("key").let { if (it == "notification") "notifications" else it }
                         backend.key(k, deadline)
+                    }
+                    "input_text" -> {
+                        val t = step.str("text")
+                        val clr = step.boolOrNull("clear") ?: false
+                        val ea = step.strOrNull("editor_action") ?: "none"
+                        onVisualEvent(VisualEvent.Input(t.length, clr))
+                        backend.inputWithAction(t, clr, ea, expected, deadline)
                     }
                 }
                 completed++
@@ -1193,11 +1284,14 @@ internal class McpEngine(
             "additionalProperties" to false,
             "required" to jArr("action"),
             "properties" to jObj(
-                "action" to jObj("type" to "string", "enum" to jArr("tap", "swipe", "sleep", "key")),
+                "action" to jObj("type" to "string", "enum" to jArr("tap", "swipe", "sleep", "key", "input_text")),
                 "x" to pixel, "y" to pixel, "x1" to pixel, "y1" to pixel, "x2" to pixel, "y2" to pixel,
                 "duration_ms" to jObj("type" to "integer", "minimum" to 1, "maximum" to 5000),
                 "ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000),
                 "key" to jObj("type" to "string"),
+                "text" to jObj("type" to "string"),
+                "clear" to jObj("type" to "boolean", "default" to false),
+                "editor_action" to jObj("type" to "string", "enum" to jArr("none", "search", "done", "next", "go", "send", "enter"), "default" to "none"),
                 coordSpace
             )
         )
@@ -1317,7 +1411,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "batch",
-                "Run 1..20 tap/swipe/sleep/key steps in one round trip with optional final observation. Prefer this for deterministic multi-step sequences on a known screen (e.g. tapping multiple buttons using center [x, y] coordinates from ui_tree, repeated swipes, or tap->sleep->tap combos) to cut round trips. Stops safely on first error without replaying completed steps.",
+                "Run 1..20 tap/swipe/sleep/key/input_text steps in one round trip with optional final observation. Prefer this for deterministic multi-step sequences on a known screen (e.g. tapping multiple buttons using center [x, y] coordinates from ui_tree, tap->sleep->input_text with editor_action, repeated swipes, or tap->sleep->tap combos) to cut round trips. Stops safely on first error without replaying completed steps.",
                 withObs(
                     devId,
                     "steps" to jObj("type" to "array", "minItems" to 1, "maxItems" to 20, "items" to batchStepSchema)

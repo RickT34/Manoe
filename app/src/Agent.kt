@@ -27,8 +27,24 @@ internal val capabilities = sessionCapabilities(Build.VERSION.SDK_INT)
 class Stop : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val agent = context.applicationContext as Agent
-        agent.stopHarness()
-        agent.stop("已通过通知栏停止 MCP 服务。", userInitiated = true)
+        if (agent.harnessRunning && !agent.running) {
+            agent.stopHarness()
+        } else {
+            agent.stopHarness()
+            agent.stop("已通过通知栏停止 MCP 服务。", userInitiated = true)
+        }
+    }
+}
+
+class PauseToggle : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val agent = context.applicationContext as Agent
+        if (!agent.harnessRunning) return
+        if (agent.harnessWaitingUser) {
+            agent.resumeHarnessHandover("")
+        } else {
+            agent.pauseHarness()
+        }
     }
 }
 
@@ -52,8 +68,9 @@ class Agent : Application() {
         private set
     @Volatile internal var config: ServerConfig = ServerConfig()
         private set
-    @Volatile internal var llmConfig: LlmConfig = LlmConfig()
+    @Volatile internal var llmProfiles: LlmProfileStore = LlmProfileStore()
         private set
+    internal val llmConfig: LlmConfig get() = llmProfiles.activeConfig
     @Volatile internal var desiredActive: Boolean = false
         private set
     @Volatile internal var onboardingDone: Boolean = false
@@ -114,7 +131,7 @@ class Agent : Application() {
         )
         policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.STRICT)
         config = runCatching { vault.loadConfig() }.getOrDefault(ServerConfig())
-        llmConfig = runCatching { vault.loadLlmConfig() }.getOrDefault(LlmConfig())
+        llmProfiles = runCatching { vault.loadLlmProfiles() }.getOrDefault(LlmProfileStore())
         desiredActive = runCatching { vault.loadDesiredActive() }.getOrDefault(false)
         onboardingDone = runCatching { vault.loadOnboardingDone() }.getOrDefault(false)
         overlayEnabled = runCatching { vault.loadOverlayEnabled() }.getOrDefault(true)
@@ -194,7 +211,7 @@ class Agent : Application() {
         currentHarnessStep = displayEntry.step
         bridge?.hud?.onAiStep(displayEntry.step, displayEntry.kind, displayEntry.summary)
         handler.post {
-            if (running) nm.notify(NOTICE, buildNotification())
+            if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
         }
     }
@@ -219,7 +236,7 @@ class Agent : Application() {
         }
         bridge?.hud?.onAiPaused(step, prompt, fromAskUser, wrappedResume)
         handler.post {
-            if (running) nm.notify(NOTICE, buildNotification())
+            if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
         }
     }
@@ -230,7 +247,7 @@ class Agent : Application() {
         h.requestPause()
         harnessStatus = "正在暂停任务…"
         handler.post {
-            if (running) nm.notify(NOTICE, buildNotification())
+            if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
         }
     }
@@ -300,14 +317,43 @@ class Agent : Application() {
     }
 
     internal fun updateLlmConfig(next: LlmConfig): Boolean {
+        val active = llmProfiles.activeProfile
+        val nextName = if (active.name == "默认模型" && next.model.isNotBlank()) next.model.trim().take(28) else active.name
+        return saveLlmProfile(active.copy(name = nextName, config = next), activate = true)
+    }
+
+    internal fun saveLlmProfile(profile: LlmProfile, activate: Boolean = true): Boolean {
         if (harnessRunning) return false
-        if (runCatching { vault.saveLlmConfig(next) }.isFailure) {
+        val updated = llmProfiles.upsert(profile, activate = activate)
+        if (runCatching { vault.saveLlmProfiles(updated) }.isFailure) {
             message = "无法加密保存模型 API 配置。"
             changed?.invoke()
             return false
         }
-        llmConfig = next
-        message = "模型配置已加密保存。"
+        llmProfiles = updated
+        message = "模型预设「${profile.name}」已加密保存。"
+        changed?.invoke()
+        return true
+    }
+
+    internal fun selectLlmProfile(id: String): Boolean {
+        if (harnessRunning) return false
+        val updated = llmProfiles.select(id)
+        if (updated == llmProfiles) return false
+        if (runCatching { vault.saveLlmProfiles(updated) }.isFailure) return false
+        llmProfiles = updated
+        message = "已切换模型预设：${updated.activeProfile.name}"
+        changed?.invoke()
+        return true
+    }
+
+    internal fun deleteLlmProfile(id: String): Boolean {
+        if (harnessRunning || llmProfiles.profiles.size <= 1) return false
+        val updated = llmProfiles.delete(id)
+        if (updated == llmProfiles) return false
+        if (runCatching { vault.saveLlmProfiles(updated) }.isFailure) return false
+        llmProfiles = updated
+        message = "已删除模型预设。"
         changed?.invoke()
         return true
     }
@@ -413,25 +459,46 @@ class Agent : Application() {
         val immutable = PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         val halt = PendingIntent.getBroadcast(this, 1, Intent(this, Stop::class.java), immutable)
         val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
+        val pauseToggle = PendingIntent.getBroadcast(this, 3, Intent(this, PauseToggle::class.java), immutable)
         val title = when {
+            harnessRunning && harnessWaitingUser -> "Manoe AI 已暂停 · 等待操作"
             harnessRunning -> "Manoe AI 任务执行中"
             bridge == null -> "Manoe MCP · 等待无障碍服务"
             else -> "Manoe MCP 服务运行中"
         }
         val text = when {
             harnessRunning && harnessStatus.isNotEmpty() -> harnessStatus
+            !running -> "本地 AI 任务后台保活中（未开放 MCP 端口）"
             config.bindAll -> "${primaryLanUrl()} · 127.0.0.1:$boundPort"
             else -> loopbackUrl()
         }
-        return Notification.Builder(this, CHANNEL)
+        val builder = Notification.Builder(this, CHANNEL)
             .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
             .setContentTitle(title)
             .setContentText(text)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(open)
             .setOngoing(true)
-            .addAction(Notification.Action.Builder(null, "立即停止", halt).build())
-            .build()
+        if (harnessRunning) {
+            val toggleLabel = if (harnessWaitingUser) "继续" else "暂停"
+            builder.addAction(Notification.Action.Builder(null, toggleLabel, pauseToggle).build())
+        }
+        builder.addAction(Notification.Action.Builder(null, "立即停止", halt).build())
+        return builder.build()
+    }
+
+    private fun syncForegroundService() {
+        val keepAlive = running || harnessRunning
+        if (keepAlive) {
+            if (notifications()) {
+                runCatching { startForegroundService(Intent(this, ServerService::class.java)) }
+                    .onFailure { nm.notify(NOTICE, buildNotification()) }
+                nm.notify(NOTICE, buildNotification())
+            }
+        } else if (!stopping) {
+            runCatching { stopService(Intent(this, ServerService::class.java)) }
+            nm.cancel(NOTICE)
+        }
     }
 
     internal fun start(fromAuto: Boolean = false) {
@@ -574,9 +641,6 @@ class Agent : Application() {
         priorTurns: List<TaskTurn>,
         stepOffset: Int
     ) {
-        if (!running && notifications()) {
-            start(fromAuto = false)
-        }
         synchronized(harnessLogsLock) { harnessLogs.clear() }
         val taskId = record.id
         val harness = MiniHarness(
@@ -598,7 +662,8 @@ class Agent : Application() {
         currentHarnessStep = stepOffset
         harnessStatus = if (stepOffset > 0) "继续执行追加指令…" else "准备执行任务…"
         bridge?.hud?.onAiStart(prompt)
-        if (running) nm.notify(NOTICE, buildNotification())
+        // Keep foreground service alive without silently opening the LAN MCP HTTP port
+        syncForegroundService()
         changed?.invoke()
 
         harnessExecutor.execute {
@@ -618,7 +683,11 @@ class Agent : Application() {
                     cancelled = result.cancelled,
                     finalText = result.finalText,
                     stepsUsedInRound = result.stepsUsed,
-                    stepOffset = stepOffset
+                    stepOffset = stepOffset,
+                    promptTokensDelta = result.promptTokens,
+                    completionTokensDelta = result.completionTokens,
+                    keyFacts = result.keyFacts,
+                    lastAppPackage = result.lastAppPackage
                 )
                 val totalSteps = finished?.stepsUsed ?: (stepOffset + result.stepsUsed)
                 lastHarnessResult = result.copy(stepsUsed = totalSteps)
@@ -627,7 +696,7 @@ class Agent : Application() {
                 bridge?.hud?.onAiEnd(result.ok, result.cancelled, totalSteps, result.finalText, taskId = taskId)
                 message = if (result.ok) "AI 任务完成（${totalSteps} 步）：${result.finalText}"
                 else result.finalText
-                if (running) nm.notify(NOTICE, buildNotification())
+                syncForegroundService()
                 changed?.invoke()
             }
         }
@@ -687,7 +756,11 @@ class Agent : Application() {
             policy = obj.optString("policy", policy.wire),
             canOpen = obj.optBoolean("canOpen", false),
             protectedReason = if (obj.has("protectedReason")) obj.optString("protectedReason") else null,
-            protectedDetail = if (obj.has("protectedDetail")) obj.optString("protectedDetail") else null
+            protectedDetail = if (obj.has("protectedDetail")) obj.optString("protectedDetail") else null,
+            keyboard = if (obj.has("keyboard")) obj.optBoolean("keyboard") else null,
+            imeBounds = obj.optJSONArray("imeBounds")?.takeIf { it.length() == 4 }?.let { arr ->
+                Box(arr.optInt(0), arr.optInt(1), arr.optInt(2), arr.optInt(3))
+            }
         )
 
         override fun isAccessibilityReady(): Boolean = bridge != null
@@ -768,10 +841,22 @@ class Agent : Application() {
         }
 
         override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {
+            inputWithAction(text, clear, "none", expected, deadlineMs)
+        }
+
+        override fun inputWithAction(
+            text: String,
+            clear: Boolean,
+            editorAction: String,
+            expected: TargetScreen,
+            deadlineMs: Long
+        ): Boolean {
             val service = activeBridge()
             val d = toElapsedDeadline(deadlineMs)
             val args = json("expected" to expectedJson(expected), "text" to text, "clear" to clear)
-            service.execute("input", args, d) { checkLive(service, d) }
+            if (editorAction != "none") args.put("editor_action", editorAction)
+            val res = service.execute("input", args, d) { checkLive(service, d) }
+            return res.optBoolean("editorActionSent", false)
         }
 
         override fun key(keyName: String, deadlineMs: Long) {

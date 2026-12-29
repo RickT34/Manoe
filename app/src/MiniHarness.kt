@@ -11,13 +11,16 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal object ModelContextResolver {
     const val DEFAULT_FALLBACK_WINDOW = 128_000
     const val MIN_WINDOW = 4_096
     const val MAX_WINDOW = 10_000_000
 
-    private val cache = ConcurrentHashMap<String, Int>()
+    private const val CACHE_TTL_MS = 10 * 60_000L
+    private data class CacheEntry(val window: Int?, val fetchedAtMs: Long)
+    private val cache = ConcurrentHashMap<String, CacheEntry>()
     private val SHORTHAND_RE = Regex("^(\\d+(?:\\.\\d+)?)\\s*([kKmM])?$")
     private val ERROR_LIMIT_PATTERNS = listOf(
         Regex("maximum context length is\\s+(\\d{4,8})", RegexOption.IGNORE_CASE),
@@ -104,18 +107,108 @@ internal object ModelContextResolver {
         }
         val model = config.model.trim()
         val cacheKey = "${config.modelsEndpoint()}|$model"
-        cache[cacheKey]?.let { return it to "api" }
+        val now = System.currentTimeMillis()
+        val cached = cache[cacheKey]
+        if (cached != null && now - cached.fetchedAtMs in 0L..CACHE_TTL_MS) {
+            cached.window?.let { return it to "api" }
+            val guessed = guessByModelName(model)
+            return if (guessed != null) guessed to "model" else DEFAULT_FALLBACK_WINDOW to "default"
+        }
 
         if (probeApi && config.baseUrl.isNotBlank() && model.isNotEmpty()) {
             val probed = probeModelsEndpoint(config)
+            cache[cacheKey] = CacheEntry(probed, now)
             if (probed != null) {
-                cache[cacheKey] = probed
                 return probed to "api"
             }
         }
         val guessed = guessByModelName(model)
         if (guessed != null) return guessed to "model"
         return DEFAULT_FALLBACK_WINDOW to "default"
+    }
+
+    fun resolveFastAndProbeAsync(config: LlmConfig, onUpdated: (Int) -> Unit): Pair<Int, String> {
+        if (config.contextWindow > 0) {
+            return config.contextWindow.coerceIn(MIN_WINDOW, MAX_WINDOW) to "user"
+        }
+        val model = config.model.trim()
+        val cacheKey = "${config.modelsEndpoint()}|$model"
+        val now = System.currentTimeMillis()
+        val cached = cache[cacheKey]
+        if (cached != null && now - cached.fetchedAtMs in 0L..CACHE_TTL_MS) {
+            cached.window?.let { return it to "api" }
+            val guessed = guessByModelName(model)
+            return if (guessed != null) guessed to "model" else DEFAULT_FALLBACK_WINDOW to "default"
+        }
+        if (config.baseUrl.isNotBlank() && model.isNotEmpty()) {
+            Thread({
+                val probed = probeModelsEndpoint(config)
+                cache[cacheKey] = CacheEntry(probed, System.currentTimeMillis())
+                if (probed != null) onUpdated(probed)
+            }, "manoe-model-probe").apply { isDaemon = true }.start()
+        }
+        val guessed = guessByModelName(model)
+        return if (guessed != null) guessed to "model" else DEFAULT_FALLBACK_WINDOW to "default"
+    }
+
+    data class RemoteModelInfo(val id: String, val contextWindow: Int?)
+
+    fun fetchModels(config: LlmConfig): Result<List<RemoteModelInfo>> {
+        val endpoint = config.modelsEndpoint()
+            ?: return Result.failure(IllegalArgumentException("请先填写 API 地址"))
+        return runCatching {
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                connectTimeout = 5_000
+                readTimeout = 8_000
+                setRequestProperty("Accept", "application/json")
+                val key = config.apiKey.trim()
+                if (key.isNotEmpty()) setRequestProperty("Authorization", "Bearer $key")
+            }
+            try {
+                val code = conn.responseCode
+                val stream = if (code in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
+                val raw = stream.use { s ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(8192)
+                    while (true) {
+                        val n = s.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        if (out.size() > 2_000_000) break
+                    }
+                    out.toString("UTF-8")
+                }
+                if (code !in 200..299) {
+                    val err = runCatching { JsonCodec.parseObject(raw).objOrNull("error")?.strOrNull("message") }.getOrNull()
+                        ?: raw.take(180)
+                    throw IOException("HTTP $code: $err")
+                }
+                val root = JsonCodec.parseObject(raw)
+                val data = root.arrOrNull("data") ?: root.arrOrNull("models")
+                val out = ArrayList<RemoteModelInfo>()
+                if (data != null) {
+                    for (i in 0 until data.size) {
+                        val item = data[i] as? JObj ?: continue
+                        val id = item.strOrNull("id") ?: item.strOrNull("name") ?: continue
+                        val win = extractWindowFromModelObj(item)
+                        out.add(RemoteModelInfo(id, win))
+                        if (win != null) {
+                            cache["$endpoint|$id"] = CacheEntry(win, System.currentTimeMillis())
+                        }
+                    }
+                } else {
+                    val id = root.strOrNull("id") ?: config.model.trim()
+                    if (id.isNotEmpty()) {
+                        val win = extractWindowFromModelObj(root)
+                        out.add(RemoteModelInfo(id, win))
+                    }
+                }
+                out.sortedBy { it.id.lowercase() }
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
     }
 
     internal fun clearCache() = cache.clear()
@@ -176,6 +269,9 @@ internal object ContextCompactor {
     const val KEEP_LATEST_IMAGES = 2
     const val KEEP_LATEST_TOOLS = 6
     const val TOOL_COMPACT_MIN_CHARS = 400
+    private const val OMITTED_SCREENSHOT = "[Earlier screenshot compacted to preserve context]"
+
+    fun estimateTextTokens(chars: Int): Int = (chars * 2 + 4) / 5
 
     fun estimateMessageTokens(m: JObj): Int {
         var chars = 0
@@ -192,9 +288,10 @@ internal object ContextCompactor {
                 }
             }
         }
+        chars += m.strOrNull("reasoning_content")?.length ?: 0
         m.arrOrNull("tool_calls")?.let { chars += JsonCodec.stringify(it).length }
         // Conservative ~2.5 chars/token for mixed Chinese + English + JSON
-        return ((chars * 2 + 4) / 5) + images * IMAGE_TOKEN_ESTIMATE + 8
+        return estimateTextTokens(chars) + images * IMAGE_TOKEN_ESTIMATE + 8
     }
 
     fun estimateTokens(messages: List<JObj>, fromIndex: Int = 0): Int {
@@ -213,36 +310,31 @@ internal object ContextCompactor {
         return count
     }
 
-    fun maxImagesForWindow(contextWindow: Int): Int =
-        (contextWindow / 16_000).coerceIn(6, 40)
-
-    fun maxMessagesForWindow(contextWindow: Int): Int =
-        (contextWindow / 2_500).coerceIn(40, 240)
-
     fun triggerTokensForWindow(contextWindow: Int, ratio: Double = DEFAULT_TRIGGER_RATIO): Int =
         (contextWindow * ratio).toInt().coerceAtLeast(3_000)
 
     fun effectiveTokens(
         messages: List<JObj>,
         observedPromptTokens: Int = 0,
-        observedAtMessageCount: Int = 0
+        observedAtMessageCount: Int = 0,
+        estimatedToolTokens: Int = 0
     ): Int {
+        // The provider's last input count already includes the tools and the entire sent prefix.
         if (observedPromptTokens > 0 && observedAtMessageCount in 1..messages.size) {
             return observedPromptTokens + estimateTokens(messages, fromIndex = observedAtMessageCount)
         }
-        return estimateTokens(messages)
+        return estimatedToolTokens + estimateTokens(messages)
     }
 
     fun shouldCompact(
         messages: List<JObj>,
         contextWindow: Int = ModelContextResolver.DEFAULT_FALLBACK_WINDOW,
         observedPromptTokens: Int = 0,
-        observedAtMessageCount: Int = 0
+        observedAtMessageCount: Int = 0,
+        estimatedToolTokens: Int = 0
     ): Boolean {
         val window = contextWindow.coerceIn(ModelContextResolver.MIN_WINDOW, ModelContextResolver.MAX_WINDOW)
-        if (messages.size >= maxMessagesForWindow(window)) return true
-        if (countInlineImages(messages) > maxImagesForWindow(window)) return true
-        val usedTokens = effectiveTokens(messages, observedPromptTokens, observedAtMessageCount)
+        val usedTokens = effectiveTokens(messages, observedPromptTokens, observedAtMessageCount, estimatedToolTokens)
         return usedTokens >= triggerTokensForWindow(window)
     }
 
@@ -257,9 +349,10 @@ internal object ContextCompactor {
         contextWindow: Int = ModelContextResolver.DEFAULT_FALLBACK_WINDOW,
         observedPromptTokens: Int = 0,
         observedAtMessageCount: Int = 0,
-        force: Boolean = false
+        force: Boolean = false,
+        estimatedToolTokens: Int = 0
     ): Boolean {
-        if (!force && !shouldCompact(messages, contextWindow, observedPromptTokens, observedAtMessageCount)) {
+        if (!force && !shouldCompact(messages, contextWindow, observedPromptTokens, observedAtMessageCount, estimatedToolTokens)) {
             return false
         }
         var changed = false
@@ -274,7 +367,18 @@ internal object ContextCompactor {
         val dropImages = imageIndices.size - KEEP_LATEST_IMAGES
         if (dropImages > 0) {
             for (idx in imageIndices.take(dropImages)) {
-                messages[idx] = jObj("role" to "user", "content" to "[Earlier screenshot compacted to preserve context]")
+                messages[idx] = jObj("role" to "user", "content" to OMITTED_SCREENSHOT)
+                changed = true
+            }
+        }
+
+        // 1b. Strip reasoning_content from older assistant messages during compaction to save tokens
+        for (i in 0 until maxOf(0, messages.size - 2)) {
+            val m = messages[i]
+            if (m.strOrNull("role") == "assistant" && m.has("reasoning_content")) {
+                val copy = m.copy()
+                copy.remove("reasoning_content")
+                messages[i] = copy
                 changed = true
             }
         }
@@ -299,30 +403,31 @@ internal object ContextCompactor {
             }
         }
 
-        // 3. If still above ~45% of context window (or oversized message count), drop oldest complete turn group(s)
+        // 3. Drop complete old groups toward the token target, keeping the original goal and recent history.
         val window = contextWindow.coerceIn(ModelContextResolver.MIN_WINDOW, ModelContextResolver.MAX_WINDOW)
         val targetTokens = (window * if (force) 0.35 else 0.45).toInt().coerceAtLeast(2_000)
-        val targetMaxMessages = if (force) minOf(24, maxMessagesForWindow(window) / 2) else (maxMessagesForWindow(window) * 3) / 4
-        if ((messages.size > targetMaxMessages || estimateTokens(messages) > targetTokens) && messages.size > 6) {
+        var remainingTokens = estimatedToolTokens + estimateTokens(messages)
+        if (remainingTokens > targetTokens) {
             var cut = 2
             val minKeepTail = 10
             val maxCut = messages.size - minKeepTail
-            var dropped = 0
-            while (cut < maxCut && (messages.size - dropped > targetMaxMessages || estimateTokens(messages, cut) > targetTokens)) {
+            while (cut < maxCut && remainingTokens > targetTokens) {
                 val role = messages[cut].strOrNull("role")
                 var next = cut + 1
                 if (role == "assistant" && messages[cut].arrOrNull("tool_calls") != null) {
-                    while (next < maxCut && messages[next].strOrNull("role") == "tool") next++
-                    if (next < maxCut && messages[next].strOrNull("role") == "user" &&
-                        messages[next].strOrNull("content")?.contains("screenshot") == true
+                    while (next < messages.size && messages[next].strOrNull("role") == "tool") next++
+                    if (next < messages.size && messages[next].strOrNull("role") == "user" &&
+                        (messages[next]["content"] is JArr || messages[next].strOrNull("content") == OMITTED_SCREENSHOT)
                     ) {
                         next++
                     }
                 }
-                dropped += (next - cut)
+                if (next > maxCut) break
+                for (i in cut until next) remainingTokens -= estimateMessageTokens(messages[i])
                 cut = next
             }
             if (cut > 2) {
+                val dropped = cut - 2
                 val summary = jObj(
                     "role" to "user",
                     "content" to "[Context compacted: $dropped earlier messages omitted to stay within ${ModelContextResolver.formatTokens(window)} context budget. Continue from the latest screen state below.]"
@@ -435,6 +540,88 @@ internal data class LlmConfig(
     }
 }
 
+internal data class LlmProfile(
+    val id: String,
+    val name: String,
+    val config: LlmConfig
+) {
+    fun toJson(): JObj = jObj(
+        "id" to id,
+        "name" to name,
+        "config" to config.toJson()
+    )
+
+    companion object {
+        fun fromJson(obj: JObj): LlmProfile = LlmProfile(
+            id = obj.strOrNull("id")?.takeIf { it.isNotEmpty() } ?: "default",
+            name = obj.strOrNull("name")?.takeIf { it.isNotEmpty() } ?: "默认模型",
+            config = obj.objOrNull("config")?.let(LlmConfig::fromJson) ?: LlmConfig()
+        )
+    }
+}
+
+internal data class LlmProfileStore(
+    val activeId: String = "default",
+    val profiles: List<LlmProfile> = listOf(LlmProfile("default", "默认模型", LlmConfig()))
+) {
+    val activeProfile: LlmProfile
+        get() = profiles.firstOrNull { it.id == activeId }
+            ?: profiles.firstOrNull()
+            ?: LlmProfile("default", "默认模型", LlmConfig())
+
+    val activeConfig: LlmConfig get() = activeProfile.config
+
+    fun upsert(profile: LlmProfile, activate: Boolean = true): LlmProfileStore {
+        val next = ArrayList<LlmProfile>(profiles.size + 1)
+        var replaced = false
+        for (p in profiles) {
+            if (p.id == profile.id) {
+                next.add(profile)
+                replaced = true
+            } else {
+                next.add(p)
+            }
+        }
+        if (!replaced) next.add(profile)
+        return copy(activeId = if (activate) profile.id else activeId, profiles = next)
+    }
+
+    fun select(id: String): LlmProfileStore =
+        if (profiles.any { it.id == id }) copy(activeId = id) else this
+
+    fun delete(id: String): LlmProfileStore {
+        if (profiles.size <= 1) return this
+        val next = profiles.filterNot { it.id == id }
+        val nextActive = if (activeId == id) next.first().id else activeId
+        return copy(activeId = nextActive, profiles = next)
+    }
+
+    fun toJson(): JObj = jObj(
+        "active_id" to activeId,
+        "profiles" to JArr().also { arr -> profiles.forEach { arr.add(it.toJson()) } }
+    )
+
+    companion object {
+        fun fromJson(obj: JObj): LlmProfileStore {
+            val arr = obj.arrOrNull("profiles")
+            if (arr == null) {
+                // Transparent migration from legacy single LlmConfig JSON
+                val legacy = LlmConfig.fromJson(obj)
+                val label = legacy.model.trim().ifEmpty { "默认模型" }
+                return LlmProfileStore("default", listOf(LlmProfile("default", label, legacy)))
+            }
+            val list = ArrayList<LlmProfile>(arr.size)
+            for (i in 0 until arr.size) {
+                val item = arr[i] as? JObj ?: continue
+                list.add(LlmProfile.fromJson(item))
+            }
+            if (list.isEmpty()) list.add(LlmProfile("default", "默认模型", LlmConfig()))
+            val active = obj.strOrNull("active_id")?.takeIf { id -> list.any { it.id == id } } ?: list.first().id
+            return LlmProfileStore(active, list)
+        }
+    }
+}
+
 internal data class HarnessStepEntry(
     val step: Int,
     val kind: String,
@@ -450,7 +637,11 @@ internal data class HarnessRunResult(
     val ok: Boolean,
     val finalText: String,
     val stepsUsed: Int,
-    val cancelled: Boolean = false
+    val cancelled: Boolean = false,
+    val promptTokens: Int = 0,
+    val completionTokens: Int = 0,
+    val keyFacts: String = "",
+    val lastAppPackage: String = ""
 )
 
 internal class MiniHarness(
@@ -492,41 +683,71 @@ internal class MiniHarness(
         if (!config.isConfigured) return HarnessRunResult(false, "请先配置模型 API 地址与模型名称。", 0)
 
         val tools = loadOpenAiTools()
+        val estimatedToolTokens = ContextCompactor.estimateTextTokens(JsonCodec.stringify(tools).length)
         val messages = ArrayList<JObj>()
         messages.add(jObj("role" to "system", "content" to buildSystemPrompt()))
         val completedTurns = priorTurns.filter { it.userPrompt.isNotBlank() && (it.assistantOutput.isNotBlank() || it.stepDigest.isNotBlank()) }
         for (turn in completedTurns.takeLast(12)) {
             messages.add(jObj("role" to "user", "content" to turn.userPrompt))
             val replyBody = buildString {
+                if (turn.lastAppPackage.isNotBlank()) {
+                    append("[Last app: ").append(turn.lastAppPackage).append("]\n")
+                }
                 if (turn.stepDigest.isNotBlank()) {
                     append("[Actions taken: ").append(turn.stepDigest).append("]\n")
+                }
+                if (turn.keyFacts.isNotBlank()) {
+                    append("[Observed facts: ").append(turn.keyFacts).append("]\n")
                 }
                 append(turn.assistantOutput.ifBlank { "(Stopped before final summary)" })
             }
             messages.add(jObj("role" to "assistant", "content" to replyBody))
         }
-        val preflight = buildPreflightContext()
+        val (preflight, initialPkg) = buildPreflightContext()
         val initialUserMsg = if (preflight.isNotEmpty()) "$trimmedGoal\n\n$preflight" else trimmedGoal
         messages.add(jObj("role" to "user", "content" to initialUserMsg))
 
         val maxSteps = config.maxSteps.coerceAtLeast(0)
-        var effectiveContextWindow = ModelContextResolver.resolve(config).first
+        val asyncWindow = AtomicInteger(0)
+        var effectiveContextWindow = ModelContextResolver.resolveFastAndProbeAsync(config) { probed ->
+            asyncWindow.set(probed)
+        }.first
         var observedPromptTokens = 0
         var observedAtMsgCount = 0
+        var totalPromptTokens = 0
+        var totalCompletionTokens = 0
+        var lastKnownPkg = initialPkg
+        val collectedFacts = ArrayList<String>()
         var step = 0
         var lastToolSig = ""
         var sameToolStreak = 0
         var errorStreak = 0
 
+        fun finishResult(ok: Boolean, text: String, cancelledRun: Boolean = false): HarnessRunResult =
+            HarnessRunResult(
+                ok = ok,
+                finalText = text,
+                stepsUsed = step,
+                cancelled = cancelledRun,
+                promptTokens = totalPromptTokens,
+                completionTokens = totalCompletionTokens,
+                keyFacts = collectedFacts.takeLast(6).joinToString(" | ").take(900),
+                lastAppPackage = lastKnownPkg
+            )
+
         try {
             while (maxSteps == 0 || step < maxSteps) {
+                val probedWin = asyncWindow.getAndSet(0)
+                if (probedWin > 0 && probedWin != effectiveContextWindow) {
+                    effectiveContextWindow = probedWin
+                }
                 if (cancelled.get()) {
-                    return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                    return finishResult(false, "已手动停止任务。", cancelledRun = true)
                 }
                 if (pauseRequested.get()) {
                     val (resumed, reply) = awaitPause(step, "已暂停，可手动操作或输入补充指令后点击「继续」。", fromAskUser = false)
                     if (!resumed || cancelled.get()) {
-                        return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                        return finishResult(false, "已手动停止任务。", cancelledRun = true)
                     }
                     if (reply.isNotEmpty()) {
                         onProgress(HarnessStepEntry(step, "note", "补充指令：$reply"))
@@ -541,7 +762,8 @@ internal class MiniHarness(
                         messages = messages,
                         contextWindow = effectiveContextWindow,
                         observedPromptTokens = observedPromptTokens,
-                        observedAtMessageCount = observedAtMsgCount
+                        observedAtMessageCount = observedAtMsgCount,
+                        estimatedToolTokens = estimatedToolTokens
                     )
                 ) {
                     observedPromptTokens = 0
@@ -550,36 +772,45 @@ internal class MiniHarness(
                         HarnessStepEntry(
                             step,
                             "note",
-                            "上下文达到 ${ModelContextResolver.formatTokens(effectiveContextWindow)} 窗口阈值，已自动压缩历史"
+                            "上下文占用达到窗口的 75%，已自动压缩历史"
                         )
                     )
                 }
                 onProgress(HarnessStepEntry(step, "think", "$stepLabel：请求模型决策…"))
 
-                val msgCountSent = messages.size
-                val (resp, updatedWindow) = postChatWithRetry(messages, tools, step, effectiveContextWindow)
-                if (updatedWindow != effectiveContextWindow) {
-                    effectiveContextWindow = updatedWindow
+                val (resp, updatedWindow, compactedOnRetry) = postChatWithRetry(
+                    messages, tools, step, effectiveContextWindow, estimatedToolTokens
+                )
+                effectiveContextWindow = updatedWindow
+                if (compactedOnRetry) {
                     observedPromptTokens = 0
                     observedAtMsgCount = 0
                 }
-                val promptTokens = resp.objOrNull("usage")?.let { u ->
+                val usage = resp.objOrNull("usage")
+                val promptTokens = usage?.let { u ->
                     u.intOrNull("prompt_tokens") ?: u.intOrNull("input_tokens")
+                } ?: 0
+                val completionTokens = usage?.let { u ->
+                    u.intOrNull("completion_tokens") ?: u.intOrNull("output_tokens")
                 } ?: 0
                 if (promptTokens > 0) {
                     observedPromptTokens = promptTokens
-                    observedAtMsgCount = minOf(msgCountSent, messages.size)
+                    observedAtMsgCount = messages.size
+                    totalPromptTokens += promptTokens
+                }
+                if (completionTokens > 0) {
+                    totalCompletionTokens += completionTokens
                 }
                 if (cancelled.get()) {
-                    return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                    return finishResult(false, "已手动停止任务。", cancelledRun = true)
                 }
                 val choices = resp.arrOrNull("choices")
                 if (choices == null || choices.size == 0) {
                     val errMsg = resp.objOrNull("error")?.strOrNull("message") ?: "模型返回空结果"
-                    return HarnessRunResult(false, "模型接口错误：$errMsg", step)
+                    return finishResult(false, "模型接口错误：$errMsg")
                 }
                 val msg = (choices[0] as? JObj)?.objOrNull("message")
-                    ?: return HarnessRunResult(false, "模型响应缺少 message 字段。", step)
+                    ?: return finishResult(false, "模型响应缺少 message 字段。")
 
                 val assistantText = extractMessageText(msg)
                 val reasoningText = msg.strOrNull("reasoning_content")
@@ -595,6 +826,9 @@ internal class MiniHarness(
 
                 val assistantRecord = jObj("role" to "assistant")
                 assistantRecord.put("content", assistantText.ifEmpty { null })
+                if (reasoningText.isNotEmpty()) {
+                    assistantRecord.put("reasoning_content", reasoningText)
+                }
                 if (toolCalls != null && toolCalls.size > 0) {
                     assistantRecord.put("tool_calls", toolCalls)
                 }
@@ -604,7 +838,7 @@ internal class MiniHarness(
                     val doneText = assistantText.ifEmpty { "任务已完成。" }
                     val doneSnippet = ThoughtSummarizer.extractOpeningSnippet(doneText, 96).ifEmpty { doneText.take(96) }
                     onProgress(HarnessStepEntry(step, "done", doneSnippet, detail = doneText, ok = true))
-                    return HarnessRunResult(true, doneText, step)
+                    return finishResult(true, doneText)
                 }
 
                 val fullNoteDetail = buildString {
@@ -734,6 +968,13 @@ internal class MiniHarness(
                     val toolMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
                     if (isToolError) errorStreak++ else errorStreak = 0
 
+                    if (!isToolError) {
+                        extractObservedFacts(fnName, argsObj, toolText)?.let { (pkgHit, fact) ->
+                            if (!pkgHit.isNullOrBlank()) lastKnownPkg = pkgHit
+                            if (!fact.isNullOrBlank()) collectedFacts.add(fact)
+                        }
+                    }
+
                     val toolDetail = buildString {
                         append("工具：").append(fnName).append('\n')
                         append("参数：").append(JsonCodec.stringify(argsObj).take(800)).append('\n')
@@ -795,15 +1036,46 @@ internal class MiniHarness(
             }
             val limitMsg = "已达到最大步数上限（$maxSteps 步），任务暂停。"
             onProgress(HarnessStepEntry(step, "done", limitMsg))
-            return HarnessRunResult(false, limitMsg, step)
+            return finishResult(false, limitMsg)
         } catch (e: Exception) {
             if (cancelled.get()) {
-                return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                return finishResult(false, "已手动停止任务。", cancelledRun = true)
             }
             val msg = "执行失败：${e.message ?: e.javaClass.simpleName}"
             onProgress(HarnessStepEntry(step, "error", msg, detail = msg, ok = false))
-            return HarnessRunResult(false, msg, step)
+            return finishResult(false, msg)
         }
+    }
+
+    private fun extractObservedFacts(toolName: String, argsObj: JObj, toolText: String): Pair<String?, String?>? {
+        val parsed = runCatching { JsonCodec.parseObject(toolText) }.getOrNull() ?: return null
+        val pkg = parsed.strOrNull("currentPackageName")
+            ?.takeIf { it.isNotEmpty() }
+            ?: parsed.strOrNull("package")?.takeIf { it.isNotEmpty() }
+            ?: parsed.objOrNull("ui")?.strOrNull("package")?.takeIf { it.isNotEmpty() }
+        val fact = when (toolName) {
+            "app" -> {
+                val act = argsObj.strOrNull("action")
+                if (act == "open" && pkg != null) "opened $pkg" else null
+            }
+            "device_info" -> if (pkg != null) "app=$pkg" else null
+            "ui_tree", "find" -> {
+                val targets = parsed.arrOrNull("targets") ?: parsed.arrOrNull("result")
+                if (targets != null && targets.size > 0) {
+                    val labels = ArrayList<String>()
+                    for (i in 0 until minOf(targets.size, 8)) {
+                        val item = targets[i] as? JObj ?: continue
+                        val lbl = item.strOrNull("text")?.takeIf { it.isNotBlank() }
+                            ?: item.strOrNull("description")?.takeIf { it.isNotBlank() }
+                            ?: continue
+                        labels.add(lbl.take(32))
+                    }
+                    if (labels.isNotEmpty()) "${pkg ?: "screen"}: ${labels.joinToString(", ")}" else null
+                } else null
+            }
+            else -> null
+        }
+        return if (pkg != null || fact != null) pkg to fact else null
     }
 
     private fun awaitPause(step: Int, message: String, fromAskUser: Boolean): Pair<Boolean, String> {
@@ -832,35 +1104,65 @@ internal class MiniHarness(
         }
     }
 
-    private fun buildPreflightContext(): String {
+    private fun buildPreflightContext(): Pair<String, String> {
         return runCatching {
             val rpc = """{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"device_info","arguments":{}}}"""
             val (respStr, _) = engine.handleJsonRpc(rpc)
-            val resp = JsonCodec.parseObject(respStr ?: return "")
-            val sc = resp.objOrNull("result")?.objOrNull("structuredContent") ?: return ""
-            val w = sc.intOrNull("width") ?: return ""
-            val h = sc.intOrNull("height") ?: return ""
+            val resp = JsonCodec.parseObject(respStr ?: return "" to "")
+            val sc = resp.objOrNull("result")?.objOrNull("structuredContent") ?: return "" to ""
+            val w = sc.intOrNull("width") ?: return "" to ""
+            val h = sc.intOrNull("height") ?: return "" to ""
             val policy = sc.strOrNull("securityPolicy") ?: "strict"
             val pkg = sc.strOrNull("currentPackageName").orEmpty()
             val protected = sc.boolOrNull("foregroundProtected") == true
             val reason = sc.strOrNull("protectedReason").orEmpty()
             val detail = sc.strOrNull("protectedDetail").orEmpty()
+            val keyboard = sc.boolOrNull("keyboard")
             val fgText = when {
                 pkg.isNotEmpty() -> "foreground=$pkg"
                 detail.contains("io.manoe.agent") -> "foreground=protected(Manoe screen; call app(action='open') or key(key='home') first)"
                 protected -> "foreground=protected($reason)"
                 else -> "foreground=unknown"
             }
-            "[Device state: ${w}x${h}, policy=$policy, $fgText]"
-        }.getOrDefault("")
+            val kbPart = if (keyboard != null) ", keyboard=$keyboard" else ""
+            val header = "[Device state: ${w}x${h}, policy=$policy, $fgText$kbPart]"
+            if (pkg.isNotEmpty() && !protected) {
+                val treeDigest = runCatching {
+                    val tRpc = """{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"ui_tree","arguments":{"compact":true}}}"""
+                    val (tRespStr, _) = engine.handleJsonRpc(tRpc)
+                    val tSc = JsonCodec.parseObject(tRespStr ?: return@runCatching "")
+                        .objOrNull("result")?.objOrNull("structuredContent") ?: return@runCatching ""
+                    val targets = tSc.arrOrNull("targets") ?: return@runCatching ""
+                    val parts = ArrayList<String>()
+                    for (i in 0 until minOf(targets.size, 18)) {
+                        val item = targets[i] as? JObj ?: continue
+                        val lbl = item.strOrNull("text")?.takeIf { it.isNotBlank() }
+                            ?: item.strOrNull("description")?.takeIf { it.isNotBlank() }
+                            ?: item.strOrNull("hint")?.takeIf { it.isNotBlank() }
+                            ?: continue
+                        val center = item.arrOrNull("center")
+                        val cx = if (center != null && center.size >= 2) (center[0] as? Number)?.toInt() else null
+                        val cy = if (center != null && center.size >= 2) (center[1] as? Number)?.toInt() else null
+                        if (cx != null && cy != null) parts.add("\"${lbl.take(24)}\"@[$cx,$cy]")
+                    }
+                    if (parts.isEmpty()) "" else "\n[Visible UI digest: ${parts.joinToString(", ")}]"
+                }.getOrDefault("")
+                (header + treeDigest) to pkg
+            } else {
+                header to pkg
+            }
+        }.getOrDefault("" to "")
     }
+
+    private data class ChatResult(val response: JObj, val window: Int, val compactedOnRetry: Boolean)
 
     private fun postChatWithRetry(
         messages: MutableList<JObj>,
         tools: JArr,
         step: Int,
-        initialWindow: Int
-    ): Pair<JObj, Int> {
+        initialWindow: Int,
+        estimatedToolTokens: Int
+    ): ChatResult {
         val backoffs = longArrayOf(1000L, 2500L)
         var attempt = 0
         var compactedOnOverflow = false
@@ -874,12 +1176,15 @@ internal class MiniHarness(
                 "tool_choice" to "auto"
             )
             try {
-                return postChat(reqBody, step) to window
+                return ChatResult(postChat(reqBody, step), window, compactedOnOverflow)
             } catch (e: ContextLengthException) {
                 e.reportedLimit?.let { reported ->
                     if (reported < window) window = reported
                 }
-                if (!compactedOnOverflow && ContextCompactor.compactIfNeeded(messages, contextWindow = window, force = true)) {
+                if (!compactedOnOverflow && ContextCompactor.compactIfNeeded(
+                        messages, contextWindow = window, force = true, estimatedToolTokens = estimatedToolTokens
+                    )
+                ) {
                     compactedOnOverflow = true
                     onProgress(
                         HarnessStepEntry(
@@ -924,8 +1229,8 @@ internal class MiniHarness(
         append("Complete the user's request carefully and concisely.\n")
         append("Guidelines:\n")
         append("- Check the [Device state] header on turn 1; if on the Manoe screen, call app(action='open', ...) or key(key='home') right away instead of redundant device_info.\n")
-        append("- Prefer ui_tree(compact=true) and find(selector=...) + click(selector=...) for single UI actions.\n")
-        append("- Proactively use batch(steps=[...], observe=...) to combine 2..20 deterministic actions in one turn whenever coordinates or keys are already known — e.g. tapping multiple buttons on the same screen using their center [x, y] from ui_tree (calculator keys, dialpad, checkboxes), consecutive swipes/scrolls, repeated key presses, or tap->sleep->tap combos. Do not batch across unpredictable screen changes where you need to inspect the next screen first.\n")
+        append("- Prefer ui_tree(compact=true) and find(selector=...) + click(selector=...) for single UI actions. Use input_text(..., editor_action='search'|'enter'|'done') to submit search boxes/forms without tapping the soft keyboard; if keyboard=true blocks bottom buttons, call key(key='back') to dismiss it.\n")
+        append("- Proactively use batch(steps=[...], observe=...) to combine 2..20 deterministic actions (tap/swipe/sleep/key/input_text) in one turn whenever coordinates or keys are already known — e.g. tapping a search box -> sleep -> input_text with editor_action='search', tapping multiple buttons on the same screen using their center [x, y] from ui_tree (calculator keys, dialpad, checkboxes), consecutive swipes/scrolls, repeated key presses, or tap->sleep->tap combos. Do not batch across unpredictable screen changes where you need to inspect the next screen first.\n")
         if (config.vision) {
             append("- Vision is enabled: use screenshot(quality='low', annotate=true) or observe='screenshot' when visual inspection is needed.\n")
         } else {

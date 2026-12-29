@@ -159,6 +159,50 @@ internal class AndroidRenderer : ImageRenderer {
         }
     }
 
+    override fun encodeJpegBudget(image: PixelImage, level: Int, maxBytes: Int?): Pair<PixelImage, ByteArray> {
+        val baseBmp = toBitmap(image)
+        try {
+            baseBmp.setHasAlpha(false)
+            fun compressBmp(bmp: Bitmap, q: Int): ByteArray {
+                val out = ByteArrayOutputStream(16_384)
+                check(bmp.compress(Bitmap.CompressFormat.JPEG, q.coerceIn(10, 100), out))
+                return out.toByteArray()
+            }
+            var data = compressBmp(baseBmp, level)
+            if (maxBytes == null || data.size <= maxBytes) return image to data
+            for (q in listOf(42, 34, 26, 20).filter { it < level }) {
+                data = compressBmp(baseBmp, q)
+                if (data.size <= maxBytes) return image to data
+            }
+            var finalW = image.width
+            var finalH = image.height
+            for (scale in listOf(0.8, 0.65, 0.5)) {
+                val tw = max(64, (image.width * scale).toInt())
+                val th = max(64, (image.height * scale).toInt())
+                val scaled = Bitmap.createScaledBitmap(baseBmp, tw, th, true)
+                try {
+                    scaled.setHasAlpha(false)
+                    for (q in listOf(32, 24, 18)) {
+                        data = compressBmp(scaled, q)
+                        if (data.size <= maxBytes) {
+                            val outPixels = IntArray(tw * th)
+                            scaled.getPixels(outPixels, 0, tw, 0, 0, tw, th)
+                            return PixelImage(tw, th, outPixels) to data
+                        }
+                    }
+                    finalW = tw
+                    finalH = th
+                } finally {
+                    if (scaled !== baseBmp) scaled.recycle()
+                }
+            }
+            val fallback = if (finalW == image.width && finalH == image.height) image else resize(image, finalW, finalH)
+            return fallback to data
+        } finally {
+            baseBmp.recycle()
+        }
+    }
+
     override fun encodePng(image: PixelImage): ByteArray {
         val bmp = toBitmap(image)
         try {

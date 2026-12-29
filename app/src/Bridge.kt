@@ -70,10 +70,13 @@ class Bridge : AccessibilityService() {
         private set
     private var verified: ForegroundCheck? = null
     private var lastCapture = 0L
+    private data class CatalogEntry(val pkg: String, val label: String, val intent: Intent)
+    @Volatile private var cachedCatalog: Triple<SecurityPolicy, Long, List<CatalogEntry>>? = null
 
     internal fun newSession() {
         generation++
         foreground = null
+        cachedCatalog = null
     }
 
     override fun onServiceConnected() {
@@ -408,12 +411,19 @@ class Bridge : AccessibilityService() {
 
     private fun surfaceInfo(s: Surface): JSONObject {
         val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
-        return json(
+        val obj = json(
             "model" to Build.MODEL.take(80), "sdk" to Build.VERSION.SDK_INT,
             "width" to s.screen.width, "height" to s.screen.height, "rotation" to s.screen.rotation,
             "screenOn" to true, "package" to s.screen.pkg, "activity" to activity,
-            "policy" to agent.policy.wire
+            "policy" to agent.policy.wire,
+            "keyboard" to (s.ime != null)
         )
+        s.ime?.let { ime ->
+            obj.put("imeBounds", JSONArray().apply {
+                put(ime.left); put(ime.top); put(ime.right); put(ime.bottom)
+            })
+        }
+        return obj
     }
 
     internal fun capturePixelImage(deadline: Long, live: () -> Unit): Pair<PixelImage, JSONObject> {
@@ -499,19 +509,31 @@ class Bridge : AccessibilityService() {
         return candidates.singleOrNull()
     }
 
-    private fun catalog(): Map<String, Intent> {
+    private fun catalogEntries(): List<CatalogEntry> {
         val policy = agent.policy
+        val now = SystemClock.elapsedRealtime()
+        cachedCatalog?.let { (cachedPolicy, ts, list) ->
+            if (cachedPolicy == policy && now - ts in 0L..30_000L) return list
+        }
         val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-        val launchable = linkedMapOf<String, Intent>()
+        val launchable = linkedMapOf<String, CatalogEntry>()
         for (item in packageManager.queryIntentActivities(intent, 0)) {
             val activity = item.activityInfo
             val pkg = activity.packageName
             if (!activity.exported || !activity.enabled || protectedPackage(pkg, policy) || !packagePattern.matches(pkg)) continue
-            launchable[pkg] = Intent.makeMainActivity(android.content.ComponentName(pkg, activity.name))
+            if (pkg in launchable) continue
+            val label = runCatching { item.loadLabel(packageManager).toString() }.getOrDefault(pkg).take(256)
+            val launchIntent = Intent.makeMainActivity(android.content.ComponentName(pkg, activity.name))
+            launchable[pkg] = CatalogEntry(pkg, label, launchIntent)
             if (launchable.size >= 2048) break
         }
-        return launchable
+        val list = launchable.values.toList()
+        cachedCatalog = Triple(policy, now, list)
+        return list
     }
+
+    private fun catalogIntent(pkg: String): Intent? =
+        catalogEntries().firstOrNull { it.pkg == pkg }?.intent
 
     private fun diagnostics(deadline: Long, live: () -> Unit): JSONObject {
         val policy = agent.policy
@@ -539,7 +561,15 @@ class Bridge : AccessibilityService() {
                 val activity = foreground?.takeIf { it.first == s.screen.pkg }?.second.orEmpty()
                 surface(s, "info")
                 requireSafe(display.copy(pkg = s.screen.pkg) == s.screen, "display_changed", "geometry_changed")
-                return result.put("package", s.screen.pkg).put("activity", activity)
+                result.put("package", s.screen.pkg)
+                    .put("activity", activity)
+                    .put("keyboard", s.ime != null)
+                s.ime?.let { ime ->
+                    result.put("imeBounds", JSONArray().apply {
+                        put(ime.left); put(ime.top); put(ime.right); put(ime.bottom)
+                    })
+                }
+                return result
             } catch (e: Rejected) {
                 verified = null
                 lastRejected = e
@@ -572,9 +602,8 @@ class Bridge : AccessibilityService() {
         if (op == "apps") {
             args.exact()
             val rows = JSONArray()
-            for ((pkg, intent) in catalog()) {
-                val info = packageManager.getActivityInfo(intent.component!!, 0)
-                rows.put(json("package" to pkg, "name" to info.loadLabel(packageManager).toString().take(256)))
+            for (entry in catalogEntries()) {
+                rows.put(json("package" to entry.pkg, "name" to entry.label))
             }
             return json("apps" to rows)
         }
@@ -599,21 +628,54 @@ class Bridge : AccessibilityService() {
         if (op == "open" && policy == SecurityPolicy.FULL_ACCESS) {
             args.exact("package")
             requireSafe(agent.unlocked(), "screen_locked")
-            val intent = catalog()[args.string("package")] ?: throw Rejected("unsupported")
+            val intent = catalogIntent(args.string("package")) ?: throw Rejected("unsupported")
             live()
             startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED))
             return json("ok" to true)
         }
         val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
-        if (op == "tap" || op == "swipe") {
-            val activeHud = hud
-            if (activeHud != null) {
-                return activeHud.withCardHiddenForGesture {
+        val gestureRect = when (op) {
+            "tap" -> runCatching {
+                val x = args.num("x"); val y = args.num("y")
+                Rect(x - 1, y - 1, x + 1, y + 1)
+            }.getOrNull()
+            "swipe" -> runCatching {
+                val x1 = args.num("x1"); val y1 = args.num("y1")
+                val x2 = args.num("x2"); val y2 = args.num("y2")
+                Rect(minOf(x1, x2), minOf(y1, y2), maxOf(x1, x2) + 1, maxOf(y1, y2) + 1)
+            }.getOrNull()
+            else -> null
+        }
+        val runOnce: () -> JSONObject = {
+            if (op == "tap" || op == "swipe") {
+                val activeHud = hud
+                if (activeHud != null) {
+                    activeHud.withCardHiddenForGesture(gestureRect) {
+                        executeWithSurface(op, args, target, policy, deadline, live)
+                    }
+                } else {
                     executeWithSurface(op, args, target, policy, deadline, live)
                 }
+            } else {
+                executeWithSurface(op, args, target, policy, deadline, live)
             }
         }
-        return executeWithSurface(op, args, target, policy, deadline, live)
+        for (attempt in 0..1) {
+            try {
+                return runOnce()
+            } catch (e: Rejected) {
+                val retryable = e.code == "not_ready" &&
+                    e.detail in setOf("window_changed", "no_active_root", "node_recycled", "no_root_package")
+                if (attempt == 0 && retryable && SystemClock.elapsedRealtime() + 300 < deadline) {
+                    verified = null
+                    Thread.sleep(90)
+                    live()
+                    continue
+                }
+                throw e
+            }
+        }
+        return runOnce()
     }
 
     private fun executeWithSurface(
@@ -629,7 +691,7 @@ class Bridge : AccessibilityService() {
         if (target != null) requireSafe(screen.matches(target), "display_changed", "expected_mismatch")
         if (op == "open") {
             args.exact("package")
-            val intent = catalog()[args.string("package")] ?: throw Rejected("unsupported")
+            val intent = catalogIntent(args.string("package")) ?: throw Rejected("unsupported")
             if (screen.pkg != packageName) {
                 inspect(s, false)
                 capture(s, deadline, live, false, op = "open")
@@ -732,7 +794,10 @@ class Bridge : AccessibilityService() {
                 live()
             }
             "input" -> {
-                args.exact("text", "clear", "expected")
+                val allowedKeys = setOf("text", "clear", "expected", "editor_action")
+                require(args.has("text") && args.has("clear") && args.has("expected") &&
+                    args.keys().asSequence().all { it in allowedKeys })
+                val editorAction = args.optString("editor_action", "none")
                 val node = findFocusedEditor(checked().root) ?: throw Rejected("no_focus", "no_input_focus")
                 val isSensitiveField = node.isSensitiveInput(policy)
                 requireSafe(!isSensitiveField, "sensitive_field", "password_field")
@@ -762,6 +827,16 @@ class Bridge : AccessibilityService() {
                 if (!node.performAction(Node.ACTION_SET_TEXT, bundle)) {
                     throw Rejected("no_focus", "set_text_rejected")
                 }
+                var editorActionSent = false
+                if (editorAction != "none") {
+                    val imeEnterId = Node.AccessibilityAction.ACTION_IME_ENTER.id
+                    if (runCatching { node.refresh() }.getOrDefault(false) &&
+                        node.actionList.any { it.id == imeEnterId }
+                    ) {
+                        editorActionSent = runCatching { node.performAction(imeEnterId) }.getOrDefault(false)
+                    }
+                }
+                return json("ok" to true, "editorActionSent" to editorActionSent)
             }
             "key" -> {
                 val action = when (args.string("key")) {

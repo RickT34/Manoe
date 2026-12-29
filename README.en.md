@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="docs/assets/hero.svg" alt="Manoe — Autonomous Android Agent Control with an Open MCP Core" width="100%">
+<img src="docs/assets/hero-en.png" alt="Give Manoe an Android task or connect your agent via MCP" width="100%">
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.7.2-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.8.0-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/Android-11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -54,11 +54,11 @@
 ## 📱 Interface Preview
 
 <div align="center">
-  <img src="docs/assets/app-screens.png" alt="Manoe Real Android 15 App Screenshots: Task Workbench, MCP Connect, and Permissions & Security Settings" width="100%">
+  <img src="docs/assets/app-screens.png" alt="Manoe task entry and history search, local MCP connection, and permission and security settings" width="100%">
 </div>
 
 <p align="center">
-  <sub>Captured on Android 15 (left → right): <strong>Tasks</strong> (natural-language AI runner &amp; timeline) · <strong>Connect</strong> (loopback/LAN MCP endpoints, named API keys &amp; live call log) · <strong>Settings</strong> (permission checks, visual HUD toggle &amp; 3-tier local security policies)</sub>
+  <sub>Manoe v0.8.0 on Redroid 15. From left to right, <strong>Tasks</strong>, <strong>Connect</strong> and <strong>Settings</strong>. The key prefix is masked.</sub>
 </p>
 
 ---
@@ -69,7 +69,7 @@
 
 #### Step 1: Install the Manoe APK (Android 11–15)
 
-- Download `manoe-v0.7.2.apk` from [Releases](../../releases) and install it on your phone;
+- Download `manoe-v0.8.0.apk` from [Releases](../../releases) and install it on your phone;
 - Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -129,7 +129,9 @@ Control and safety boundaries stay **100% on your device**:
 Traditional phone automation often forces a trade-off: relying solely on the accessibility tree (going blind on canvas games and custom icons) or letting models guess raw pixel coordinates (missing targets easily). Manoe combines three targeting engines natively on the phone so agents see clearly before acting:
 
 <div align="center">
-  <img src="docs/assets/page-targeting.png" alt="Manoe Precision Page Targeting: T01-T05 accessibility controls + V01 visual contour fallback + 0-1000 normalized grid" width="100%">
+  <img src="docs/assets/page-targeting-en.png" alt="Clock app with region R05 enlarged to identify the 5 key as T02 and the resulting 15-minute timer" width="100%">
+  <br>
+  <sub>Clock screenshots from Redroid 15. The overlays show regions Manoe identified from the screenshot and accessibility tree. Labels vary by screen.</sub>
 </div>
 
 - **Hybrid Control + Visual Annotation (`annotate=true`)**:
@@ -140,8 +142,10 @@ Traditional phone automation often forces a trade-off: relying solely on the acc
 - **Drift Protection & Stability Wait (`wait_stable=true`)**: Verifies foreground and rotation before snapshot taps, waits for animations to settle, and uses adaptive lightweight JPEG compression by default (pass `quality="low"|"standard"|"high"|"original"` whenever higher detail is needed).
 
 ```text
-# Standard UI: tap directly by verified label
-screenshot(annotate=true)  →  click(snapshot_id="...", target_id="T05")
+# Tap the 5 key shown above using the zoomed snapshot ID
+screen = screenshot(annotate=true)
+zoom = screenshot(snapshot_id=screen.snapshot_id, region="R05", annotate=true)
+click(snapshot_id=zoom.snapshot_id, target_id="T02")
 
 # Pure Canvas / Game: overlay 0-1000 ruler + batch combo
 screenshot(grid=true)      →  batch(steps=[{action:"tap", x:500, y:620, coord_space:"norm1000"}, ...], observe="screenshot", wait_stable=true)

@@ -8,6 +8,7 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
@@ -22,6 +23,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -71,6 +73,7 @@ internal class OverlayHud(
     private var openHintView: TextView? = null
     private var replyRow: LinearLayout? = null
     private var replyInput: EditText? = null
+    private var quickReplyRow: LinearLayout? = null
 
     @Volatile private var enabled = true
     @Volatile private var attached = false
@@ -325,8 +328,20 @@ internal class OverlayHud(
         }
     }
 
-    internal fun <T> withCardHiddenForGesture(block: () -> T): T {
+    private fun cardIntersects(targetBounds: Rect?): Boolean {
+        if (targetBounds == null) return true
+        val lp = cardLayoutParams ?: return true
+        val card = cardRoot ?: return true
+        val w = if (card.width > 0) card.width else lp.width
+        val h = if (card.height > 0) card.height else dpx(120)
+        val pad = dpx(12)
+        val cardRect = Rect(lp.x - pad, lp.y - pad, lp.x + w + pad, lp.y + h + pad)
+        return Rect.intersects(cardRect, targetBounds)
+    }
+
+    internal fun <T> withCardHiddenForGesture(targetBounds: Rect? = null, block: () -> T): T {
         if (!enabled) return block()
+        if (!visible || !attached || !cardIntersects(targetBounds)) return block()
         var didHide = false
 
         val setHidden = { hide: Boolean ->
@@ -438,6 +453,7 @@ internal class OverlayHud(
         openHintView = null
         replyRow = null
         replyInput = null
+        quickReplyRow = null
         cardFocusable = false
     }
 
@@ -776,6 +792,20 @@ internal class OverlayHud(
             marginStart = dpx(6)
         })
 
+        val submitResume: (String) -> Unit = { replyText ->
+            val reply = replyText.trim()
+            val cb = pendingResume
+            waitingUser = false
+            pausePending = false
+            pendingResume = null
+            replyInput?.setText("")
+            setCardFocusable(false)
+            currentTitle = if (reply.isNotEmpty()) "AI 按补充指令继续…" else "AI 继续执行中…"
+            canvasView?.setBorderActive(true)
+            updateCardViews()
+            cb?.invoke(reply)
+        }
+
         val resume = TextView(service).apply {
             text = "▶ 继续"
             textSize = 11.5f
@@ -786,17 +816,7 @@ internal class OverlayHud(
             background = pillDrawable(Palette.EMERALD, 8f, 0xFF6EE7B7.toInt(), 1f)
             visibility = View.GONE
             setOnClickListener {
-                val reply = replyInput?.text?.toString()?.trim().orEmpty()
-                val cb = pendingResume
-                waitingUser = false
-                pausePending = false
-                pendingResume = null
-                replyInput?.setText("")
-                setCardFocusable(false)
-                currentTitle = if (reply.isNotEmpty()) "AI 按补充指令继续…" else "AI 继续执行中…"
-                canvasView?.setBorderActive(true)
-                updateCardViews()
-                cb?.invoke(reply)
+                submitResume(replyInput?.text?.toString().orEmpty())
             }
         }
         resumeBtn = resume
@@ -884,8 +904,15 @@ internal class OverlayHud(
             setTextColor(Palette.TEXT_PRIMARY)
             setHintTextColor(0xFF7D97A8.toInt())
             maxLines = 2
+            imeOptions = EditorInfo.IME_ACTION_SEND
             setPadding(dpx(10), dpx(7), dpx(10), dpx(7))
             background = pillDrawable(0xD9071118.toInt(), 9f, 0x99FBBF24.toInt(), 1f)
+            setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_SEND || actionId == EditorInfo.IME_ACTION_DONE) {
+                    submitResume(text?.toString().orEmpty())
+                    true
+                } else false
+            }
             setOnTouchListener { v, ev ->
                 if (ev.actionMasked == MotionEvent.ACTION_DOWN) {
                     setCardFocusable(true)
@@ -907,6 +934,30 @@ internal class OverlayHud(
             topMargin = dpx(7)
         })
 
+        // Quick handover reply chips (one-tap resume when waiting for user)
+        val qRow = LinearLayout(service).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+        }
+        for ((chipLabel, chipPayload) in listOf("已处理，继续" to "我已手动处理完成，请继续。", "跳过此步" to "请跳过当前步骤，换其他方式继续。")) {
+            val chip = TextView(service).apply {
+                text = chipLabel
+                textSize = 11f
+                setTextColor(Palette.EMERALD)
+                setPadding(dpx(9), dpx(4), dpx(9), dpx(4))
+                background = pillDrawable(0x8810332A.toInt(), 8f, 0x8834D399.toInt(), 1f)
+                setOnClickListener { submitResume(chipPayload) }
+            }
+            qRow.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = dpx(6)
+            })
+        }
+        quickReplyRow = qRow
+        box.addView(qRow, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = dpx(6)
+        })
+
         outer.addView(box, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         return outer
     }
@@ -922,6 +973,7 @@ internal class OverlayHud(
         thoughtBox?.visibility = if (hasThought && (!collapsed || waitingUser || finishedMode)) View.VISIBLE else View.GONE
         openHintView?.visibility = if (finishedMode) View.VISIBLE else View.GONE
         replyRow?.visibility = if (waitingUser) View.VISIBLE else View.GONE
+        quickReplyRow?.visibility = if (waitingUser) View.VISIBLE else View.GONE
         if (hasThought) {
             thoughtTextView?.text = currentThought
         }
@@ -1209,8 +1261,12 @@ internal class OverlayHud(
                 drawMicroTag(canvas, fx.label, w * 0.5f, h * 0.80f - dp(10f) * p, w, h, fade)
             }
 
-            if (borderActive || taps.isNotEmpty() || swipes.isNotEmpty() || badges.isNotEmpty()) {
+            val hasActiveFx = taps.isNotEmpty() || swipes.isNotEmpty() || badges.isNotEmpty()
+            if (hasActiveFx) {
                 postInvalidateOnAnimation()
+            } else if (borderActive) {
+                // Idle breathing border only: throttle to ~20fps to save GPU/battery during LLM waits
+                postInvalidateDelayed(50L)
             }
         }
 

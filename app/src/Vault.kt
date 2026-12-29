@@ -120,22 +120,30 @@ internal class Vault(private val context: Context) {
         return out
     }
 
-    fun saveLlmConfig(config: LlmConfig) {
-        val plaintext = JsonCodec.stringify(config.toJson()).toByteArray(Charsets.UTF_8)
+    fun saveLlmProfiles(store: LlmProfileStore) {
+        val plaintext = JsonCodec.stringify(store.toJson()).toByteArray(Charsets.UTF_8)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
         val encrypted = cipher.iv + cipher.doFinal(plaintext)
         check(keyPrefs.edit().putString("llm_enc", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
     }
 
-    fun loadLlmConfig(): LlmConfig {
-        val encoded = keyPrefs.getString("llm_enc", null) ?: return LlmConfig()
+    fun loadLlmProfiles(): LlmProfileStore {
+        val encoded = keyPrefs.getString("llm_enc", null) ?: return LlmProfileStore()
         val bytes = Base64.decode(encoded, Base64.NO_WRAP)
-        if (bytes.size <= 12) return LlmConfig()
-        val key = store().getKey(alias, null) as? SecretKey ?: return LlmConfig()
+        if (bytes.size <= 12) return LlmProfileStore()
+        val key = store().getKey(alias, null) as? SecretKey ?: return LlmProfileStore()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
         val raw = String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
-        return LlmConfig.fromJson(JsonCodec.parseObject(raw))
+        return LlmProfileStore.fromJson(JsonCodec.parseObject(raw))
     }
+
+    fun saveLlmConfig(config: LlmConfig) {
+        val current = runCatching { loadLlmProfiles() }.getOrDefault(LlmProfileStore())
+        val active = current.activeProfile
+        saveLlmProfiles(current.upsert(active.copy(config = config), activate = true))
+    }
+
+    fun loadLlmConfig(): LlmConfig = loadLlmProfiles().activeConfig
 }
