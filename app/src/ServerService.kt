@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.app.Service
 import android.content.Intent

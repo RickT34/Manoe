@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.graphics.Bitmap
 import android.graphics.Canvas

@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
@@ -59,6 +59,8 @@ class Bridge : AccessibilityService() {
     private val agent get() = application as Agent
     @Volatile private var foreground: Pair<String, String>? = null
     @Volatile private var generation = 0L
+    @Volatile internal var hud: OverlayHud? = null
+        private set
     private var verified: ForegroundCheck? = null
     private var lastCapture = 0L
 
@@ -68,30 +70,47 @@ class Bridge : AccessibilityService() {
     }
 
     override fun onServiceConnected() {
+        hud?.detach()
+        hud = OverlayHud(this) { agent.stopFromOverlay() }.apply {
+            setEnabled(agent.overlayEnabled)
+        }
         agent.bridge = this
         agent.changed?.invoke()
         agent.onSystemTrigger("accessibility")
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
+        val pkg = event.packageName?.toString()
+        if (pkg == packageName && !agent.dashboardFocused) {
+            return
+        }
         generation++
         if (!agent.running) {
             foreground = null
         } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
-            val pkg = event.packageName?.toString() ?: return
+            val eventPkg = pkg ?: return
             val activity = event.className?.toString() ?: ""
-            foreground = pkg to activity.take(512)
+            foreground = eventPkg to activity.take(512)
         }
     }
 
     override fun onInterrupt() = agent.onBridgeLost("无障碍服务中断，会话已暂停。")
 
     private fun detach() {
+        hud?.detach()
+        hud = null
         if (agent.bridge === this) {
             agent.bridge = null
             agent.onBridgeLost("无障碍服务已断开，会话已暂停。")
             agent.changed?.invoke()
         }
+    }
+
+    private fun isSelfOverlayWindow(w: Window): Boolean {
+        if (w.type != Window.TYPE_ACCESSIBILITY_OVERLAY) return false
+        val rootPkg = runCatching { w.root?.packageName?.toString() }.getOrNull()
+        if (rootPkg != null) return rootPkg == packageName
+        return hud?.isVisible() == true && w.title?.toString() in OverlayHud.TITLES
     }
 
     override fun onUnbind(intent: Intent?): Boolean {
@@ -131,7 +150,8 @@ class Bridge : AccessibilityService() {
                 focused = w.isFocused,
                 displayId = w.displayId,
                 pip = w.isInPictureInPictureMode,
-                frame = Rect().also(w::getBoundsInScreen).frame()
+                frame = Rect().also(w::getBoundsInScreen).frame(),
+                selfOverlay = isSelfOverlayWindow(w)
             )
         }
         val (selected, missingDetail) = selectFocusedWindow(snapshots, policy)
@@ -281,12 +301,12 @@ class Bridge : AccessibilityService() {
         return Inspection(out.toString(), masks)
     }
 
-    private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean): Bitmap? {
+    private fun capture(s: Surface, deadline: Long, live: () -> Unit, pixels: Boolean, op: String = ""): Bitmap? {
         verified = null
         val policy = agent.policy
         for (attempt in 0..2) {
             val hardware = try {
-                captureOnce(s, deadline, live, attempt > 0)
+                captureOnce(s, deadline, live, attempt > 0, op)
             } catch (e: Rejected) {
                 if (e.code == "not_ready" && attempt < 2) continue
                 throw e
@@ -302,7 +322,7 @@ class Bridge : AccessibilityService() {
                         "secure_surface", "blank_or_secure_capture")
                 }
                 live()
-                surface(s)
+                surface(s, op)
                 verified = ForegroundCheck(s.key, lastCapture)
                 keep = pixels
                 return if (pixels) bmp else null
@@ -311,12 +331,12 @@ class Bridge : AccessibilityService() {
         throw Rejected("not_ready", "screenshot_interval")
     }
 
-    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean): Bitmap {
+    private fun captureOnce(s: Surface, deadline: Long, live: () -> Unit, retry: Boolean, op: String = ""): Bitmap {
         val delay = captureWait(lastCapture, SystemClock.elapsedRealtime(), deadline, retry)
             ?: throw Rejected("timeout")
         if (delay > 0) Thread.sleep(delay)
         live()
-        surface(s)
+        surface(s, op)
         val result = CompletableFuture<Bitmap>()
         val callback = object : TakeScreenshotCallback {
             override fun onFailure(errorCode: Int) {
@@ -342,13 +362,17 @@ class Bridge : AccessibilityService() {
             }
         }
         lastCapture = SystemClock.elapsedRealtime()
-        if (Build.VERSION.SDK_INT >= 34) {
-            takeScreenshotOfWindow(s.root.windowId, mainExecutor, callback)
-        } else {
-            takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+        val take = {
+            if (Build.VERSION.SDK_INT >= 34) {
+                takeScreenshotOfWindow(s.root.windowId, mainExecutor, callback)
+            } else {
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, callback)
+            }
+            result.get(minOf(4000L, maxOf(1L, deadline - SystemClock.elapsedRealtime())), TimeUnit.MILLISECONDS)
         }
         try {
-            return result.get(minOf(4000L, maxOf(1L, deadline - SystemClock.elapsedRealtime())), TimeUnit.MILLISECONDS)
+            val activeHud = hud
+            return if (activeHud != null) activeHud.withHiddenForCapture(take) else take()
         } catch (e: java.util.concurrent.ExecutionException) {
             throw (e.cause as? Rejected ?: Rejected("secure_surface", "capture_exception"))
         } catch (_: java.util.concurrent.TimeoutException) {
@@ -373,10 +397,10 @@ class Bridge : AccessibilityService() {
         val policy = agent.policy
         val s = surface(op = "screenshot")
         val pre = if (policy != SecurityPolicy.FULL_ACCESS) inspect(s, false) else null
-        val bmp = capture(s, deadline, live, true) ?: throw Rejected("not_ready", "empty_capture")
+        val bmp = capture(s, deadline, live, true, op = "screenshot") ?: throw Rejected("not_ready", "empty_capture")
         try {
             live()
-            val current = surface(s)
+            val current = surface(s, op = "screenshot")
             requireSafe(current.screen.fits(bmp.width, bmp.height), "display_changed", "image_size_mismatch")
             val inspected = pre ?: inspect(current, false)
             val area = s.bounds
@@ -391,16 +415,16 @@ class Bridge : AccessibilityService() {
             bmp.setHasAlpha(false)
             val pixels = IntArray(bmp.width * bmp.height)
             bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
-            val finalSurface = surface(s)
+            val finalSurface = surface(s, op = "screenshot")
             return PixelImage(bmp.width, bmp.height, pixels) to surfaceInfo(finalSurface)
         } finally { bmp.recycle() }
     }
 
     private fun screenshot(s: Surface, deadline: Long, live: () -> Unit, preInspected: Inspection? = null): JSONObject {
-        val bmp = capture(s, deadline, live, true) ?: throw Rejected("not_ready", "empty_capture")
+        val bmp = capture(s, deadline, live, true, op = "screenshot") ?: throw Rejected("not_ready", "empty_capture")
         try {
             live()
-            val current = surface(s)
+            val current = surface(s, op = "screenshot")
             requireSafe(current.screen.fits(bmp.width, bmp.height), "display_changed", "image_size_mismatch")
             val inspected = preInspected ?: inspect(current, false)
             // Never include system bars, keyboard suggestions, password fields or another window.
@@ -417,7 +441,7 @@ class Bridge : AccessibilityService() {
             val out = ByteArrayOutputStream()
             if (!bmp.compress(Bitmap.CompressFormat.PNG, 100, out) || out.size() > 8 shl 20)
                 throw Rejected("unsupported")
-            val finalSurface = surface(s)
+            val finalSurface = surface(s, op = "screenshot")
             return json(
                 "png" to Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP),
                 "info" to surfaceInfo(finalSurface)
@@ -480,7 +504,7 @@ class Bridge : AccessibilityService() {
                     surface(s, "info")
                     return result.put("canOpen", true)
                         .put("protectedReason", "protected_package")
-                        .put("protectedDetail", "package=io.droidbox.agent")
+                        .put("protectedDetail", "package=io.manoe.agent")
                 }
                 if (policy != SecurityPolicy.FULL_ACCESS) {
                     inspect(s, false)

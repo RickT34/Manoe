@@ -12,8 +12,7 @@ from mcp.client.streamable_http import streamablehttp_client
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CACHE_CANDIDATES = [
-    pathlib.Path.home() / ".cache" / "droidbox-toolchain",
-    pathlib.Path.home() / ".cache" / "droidbox-ime",
+    pathlib.Path.home() / ".cache" / "manoe-toolchain",
 ]
 
 
@@ -30,8 +29,8 @@ async def verify_mcp(port: int, token: str) -> None:
     async with streamablehttp_client(url, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             init = await session.initialize()
-            assert init.serverInfo.name == "DroidBox", init.serverInfo
-            assert init.serverInfo.version == "0.6.0", init.serverInfo
+            assert init.serverInfo.name == "Manoe", init.serverInfo
+            assert init.serverInfo.version == "0.7.0", init.serverInfo
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
@@ -99,7 +98,7 @@ def main() -> None:
         runner_kt = td_path / "SdkProbe.kt"
         runner_kt.write_text(
             """
-package io.droidbox.agent
+package io.manoe.agent
 fun main(args: Array<String>) {
     val port = args[0].toInt()
     val token = args[1]
@@ -155,9 +154,9 @@ fun main(args: Array<String>) {
             check=True,
         )
 
-        token = "dbx_interop_test_token_0123456789"
+        token = "mn_interop_test_token_0123456789"
         proc = subprocess.Popen(
-            ["java", "-cp", f"{td_path / 'probe.jar'}:{stdlib}", "io.droidbox.agent.SdkProbeKt", "0", token],
+            ["java", "-cp", f"{td_path / 'probe.jar'}:{stdlib}", "io.manoe.agent.SdkProbeKt", "0", token],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,

@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import java.net.URI
 import java.net.URL
@@ -91,7 +91,8 @@ internal data class WindowInfoData(
     val focused: Boolean,
     val displayId: Int,
     val pip: Boolean,
-    val frame: Frame
+    val frame: Frame,
+    val selfOverlay: Boolean = false
 )
 
 internal data class OverlapResult(
@@ -104,19 +105,20 @@ internal fun selectFocusedWindow(
     windows: List<WindowInfoData>,
     policy: SecurityPolicy = SecurityPolicy.STRICT
 ): Pair<WindowInfoData?, String?> {
-    val focusedApp = windows.singleOrNull { it.active && it.focused && it.type == WIN_APPLICATION }
+    val candidates = windows.filterNot { it.type == WIN_ACCESSIBILITY_OVERLAY && it.selfOverlay }
+    val focusedApp = candidates.singleOrNull { it.active && it.focused && it.type == WIN_APPLICATION }
     if (focusedApp != null) return focusedApp to null
     if (policy == SecurityPolicy.BALANCED) {
-        windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }?.let { return it to null }
-        windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }?.let { return it to null }
+        candidates.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }?.let { return it to null }
+        candidates.singleOrNull { it.focused && it.type == WIN_APPLICATION }?.let { return it to null }
     } else if (policy == SecurityPolicy.FULL_ACCESS) {
-        val fallback = windows.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }
-            ?: windows.singleOrNull { it.active && it.type == WIN_APPLICATION }
-            ?: windows.singleOrNull { it.focused && it.type == WIN_APPLICATION }
+        val fallback = candidates.singleOrNull { it.active && it.focused && it.type == WIN_SYSTEM }
+            ?: candidates.singleOrNull { it.active && it.type == WIN_APPLICATION }
+            ?: candidates.singleOrNull { it.focused && it.type == WIN_APPLICATION }
         if (fallback != null) return fallback to null
     }
-    val active = windows.firstOrNull { it.active && it.focused } ?: windows.firstOrNull { it.active }
-    val detail = if (active != null) "active_type=${windowTypeName(active.type)}" else "windows=${windows.size}"
+    val active = candidates.firstOrNull { it.active && it.focused } ?: candidates.firstOrNull { it.active }
+    val detail = if (active != null) "active_type=${windowTypeName(active.type)}" else "windows=${candidates.size}"
     return null to detail
 }
 
@@ -137,6 +139,7 @@ internal fun evaluateOverlaps(
 
     for (other in others) {
         if (other.id == window.id) continue
+        if (other.type == WIN_ACCESSIBILITY_OVERLAY && other.selfOverlay) continue
         val rect = other.frame
         if (other.type == WIN_INPUT_METHOD) {
             if (policy == SecurityPolicy.STRICT) {
@@ -216,7 +219,10 @@ internal fun acceptsWindow(
     dashboardFocused: Boolean,
     policy: SecurityPolicy = SecurityPolicy.STRICT
 ): Boolean = when {
-    pkg == "io.droidbox.agent" -> dashboardFocused && (op == "open" || op == "info")
+    pkg == "io.manoe.agent" -> dashboardFocused && (
+        op == "open" || op == "info" ||
+            (policy == SecurityPolicy.FULL_ACCESS && op == "screenshot")
+        )
     policy == SecurityPolicy.FULL_ACCESS -> true
     policy == SecurityPolicy.BALANCED && isSystemUiPackage(pkg) ->
         op in setOf("info", "tree", "screenshot", "key", "open")
@@ -232,7 +238,7 @@ internal fun acceptsNodePackage(
     return when (policy) {
         SecurityPolicy.STRICT -> false
         SecurityPolicy.BALANCED -> !protectedPackage(nodePkg, policy)
-        SecurityPolicy.FULL_ACCESS -> nodePkg.lowercase() != "io.droidbox.agent"
+        SecurityPolicy.FULL_ACCESS -> nodePkg.lowercase() != "io.manoe.agent"
     }
 }
 
@@ -385,7 +391,7 @@ internal class Target(val origin: String, val pin: String? = null) {
 internal class Invite(val target: Target, val code: String) {
     companion object {
         fun parse(raw: String): Invite {
-            require(raw.length in 1..2048 && raw.startsWith("droidbox://pair?"))
+            require(raw.length in 1..2048 && raw.startsWith("manoe://pair?"))
             require(raw.all { it in '!'..'~' } && '#' !in raw && raw.count { it == '?' } == 1)
             val parts = raw.substringAfter('?').split('&')
             require(parts.size in 2..3 && parts.all { '=' in it })
@@ -445,7 +451,7 @@ internal fun replacement(old: String, start: Int, end: Int, text: String, clear:
 
 internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean {
     val p = pkg.lowercase()
-    if (p == "io.droidbox.agent") return true
+    if (p == "io.manoe.agent") return true
     if (policy == SecurityPolicy.FULL_ACCESS) return false
     if (policy == SecurityPolicy.BALANCED && isSystemUiPackage(p)) return false
     return p == "android" || "settings" in p.split('.') ||
@@ -459,7 +465,7 @@ internal fun safeDiagnosticPackage(pkg: String): String {
     if (!packagePattern.matches(pkg)) return "redacted"
     val nonSensitivePrefixes = listOf(
         "android", "com.android.", "com.google.android.", "com.miui.", "com.xiaomi.",
-        "com.lbe.", "io.droidbox."
+        "com.lbe.", "io.manoe."
     )
     val privateHints = listOf("password", "wallet", "authenticator", "keychain", "credential", "bank")
     return if (nonSensitivePrefixes.any { p == it || p.startsWith(it) } &&

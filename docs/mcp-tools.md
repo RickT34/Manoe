@@ -1,13 +1,15 @@
 # MCP 内核与 12 工具参考
 
-DroidBox 以 **MCP（Model Context Protocol）作为手机端操控内核与对外开放接口**。内置 AI 执行器通过进程内调用该内核完成自主操控；同时开启服务后，在 `/mcp` 路径提供标准 **Streamable HTTP**（无状态 JSON-RPC 2.0）供本机 Harness（`http://127.0.0.1:18080/mcp`）或局域网 Agent（`http://<手机IP>:18080/mcp`）直接接入，并强制校验 `Authorization: Bearer <API Key>`。
+**Manoe** 以 **MCP（Model Context Protocol）作为手机端操控内核与对外开放接口**。内置 AI 执行器通过进程内调用该内核完成自主操控；同时开启服务后，在 `/mcp` 路径提供标准 **Streamable HTTP**（无状态 JSON-RPC 2.0）供本机 Harness（`http://127.0.0.1:18080/mcp`）、局域网 Agent（`http://<手机IP>:18080/mcp`）或 Tailscale 远程客户端（`http://<Tailscale-IP>:18080/mcp`）直接接入，并强制校验 `Authorization: Bearer <API Key>`。
 
 ## 调用约定
 
 - **设备标识（`device_id`）**：本机固定为 `"local"`，除 `device_list` 外所有工具的 `device_id` 均可省略。
 - **严格参数校验**：所有工具均设置 `additionalProperties: false`，拒绝未声明的多余参数；像素、毫秒、布尔值采用严格类型校验。
 - **安全与不重放原则**：遇到 `timeout`、`display_changed` 或 `observation_error`（此时 `action_completed: true`、`retry: false`）时，**不要自动重试原动作**，应先重新调用 `screenshot` 或 `ui_tree` 确认最新界面。
-- **能力边界**：支持 Android 11–15（API 30+）无障碍核心能力，不支持也不开放 Shell、文件读写、APK 安装/卸载、强制停止应用（`app(stop/restart/running/install)` 返回 `unsupported_agent_capability`）、剪贴板读取以及 `input_text` 的 `ime`/`clipboard`/`editor_action`。
+- **能力边界**：
+  - 支持 Android 11–15（API 30+）无障碍核心能力，不支持也不开放 Shell、文件读写、APK 安装/卸载、强制停止应用（`app(stop/restart/running/install)` 返回 `unsupported_agent_capability`）、剪贴板读取以及 `input_text` 的 `ime`/`clipboard`/`editor_action`。
+  - **文本输入边界**：`input_text` 基于无障碍 `ACTION_SET_TEXT`，在标准原生输入框中稳定工作；在部分**复杂 WebView、游戏自绘输入框或银行/自定义安全键盘**中可能不被目标控件响应（密码框亦被安全策略拦截），请引导用户手动完成输入或通过点击控件交互。
 
 ## 12 个核心 MCP 工具
 
@@ -40,9 +42,9 @@ DroidBox 以 **MCP（Model Context Protocol）作为手机端操控内核与对�
   - `"tiny"`（默认）：长边 ≤ 512、自适应压图至 ≤ 9.5 KB，并启用低干扰 0–1000 网格，兼顾极速传输与各类客户端内联上限。
   - `"low"`（长边 ≤ 768，JPEG 70）、`"standard"`（长边 ≤ 1280，JPEG 80）、`"high"`（长边 ≤ 1920，JPEG 90）、`"original"`（原始分辨率无损 PNG）。
 - **标注模式（`annotate=true`）**：
-  - `T*`（青色）：无障碍控件框；点击 `target_id="T05"` 前自动重核控件签名与边界。
-  - `V*`（金色）：端侧边缘轮廓检测补全框；点击前自动校验局部像素变化。
-  - `R*`（蓝色）：元素超过 24 个时自动退化为 3×3 分区，仅供 `screenshot(snapshot_id=..., region="R05")` 局部放大，不可直接点击。
+  - `T*`（精准青）：无障碍控件框；点击 `target_id="T05"` 前自动重核控件签名与边界。
+  - `V*`（视觉金）：端侧边缘轮廓检测补全框；点击前自动校验局部像素变化。
+  - `R*`（分区蓝）：元素超过 24 个时自动退化为 3×3 分区，仅供 `screenshot(snapshot_id=..., region="R05")` 局部放大，不可直接点击。
 - **动作后观察（`observe` + `wait_stable`）**：
   - 支持 `observe="none" | "screenshot" | "annotated" | "grid"`，`wait_ms` 范围 `0..5000`（默认 `500`）。
   - 开启 `wait_stable=true` 时，端侧对缩略图做快速像素差采样，画面稳定即提前返回（上限 3 秒）。
@@ -52,5 +54,5 @@ DroidBox 以 **MCP（Model Context Protocol）作为手机端操控内核与对�
 
 - `GET http://<地址>:18080/health`（无需 Token，不泄露任何密钥）：
   ```json
-  {"ok":true,"server":"droidbox-standalone","version":"0.6.0","accessibility_ready":true,"policy":"balanced"}
+  {"ok":true,"server":"manoe-standalone","version":"0.7.0","accessibility_ready":true,"policy":"balanced"}
   ```

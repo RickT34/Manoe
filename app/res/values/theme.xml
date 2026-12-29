@@ -1,12 +1,14 @@
 <resources>
-    <string name="access_description">允许本机运行或局域网授权的 AI Agent 通过 DroidBox 本地 MCP 服务器查看屏幕与控件树，并模拟点击、滑动、按键、输入文字及打开应用。所有安全策略仅本机可改，可随时一键停止。</string>
-    <style name="AgentTheme" parent="android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#F2F5F7</item>
-        <item name="android:colorAccent">#0A7C66</item>
-        <item name="android:windowLightStatusBar">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
-        <item name="android:navigationBarColor">#F2F5F7</item>
-        <item name="android:statusBarColor">#F2F5F7</item>
+    <string name="access_description">允许本机运行或局域网授权的 AI Agent 通过 Manoe 本地 MCP 内核查看屏幕与控件树，并模拟点击、滑动、按键、输入文字及打开应用。所有安全策略仅本机可改，可随时一键停止。</string>
+    <style name="AgentTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0B141A</item>
+        <item name="android:colorPrimary">#34D399</item>
+        <item name="android:colorPrimaryDark">#0B141A</item>
+        <item name="android:colorAccent">#34D399</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:navigationBarColor">#0E1A22</item>
+        <item name="android:statusBarColor">#0B141A</item>
         <item name="android:fontFamily">sans-serif</item>
     </style>
 </resources>

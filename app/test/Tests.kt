@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 fun main() {
     checkWindowGuards()
@@ -24,7 +24,7 @@ fun main() {
     check(replacement("abc", -1, -1, "", true) == "")
     check(replacement("a\uD83D\uDE00b", 2, 2, "z", false) == null)
     check(replacement("text", -1, -1, "x", false) == null)
-    check(protectedPackage("com.google.android.permissioncontroller") && protectedPackage("io.droidbox.agent"))
+    check(protectedPackage("com.google.android.permissioncontroller") && protectedPackage("io.manoe.agent"))
     check(sensitive("ConfirmPassword") && sensitive("验证码") && !sensitive("Search"))
-    println("All DroidBox Standalone MCP JVM tests passed")
+    println("All Manoe Standalone MCP JVM tests passed")
 }

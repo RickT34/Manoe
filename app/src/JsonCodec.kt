@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 internal class JsonSyntaxError(message: String) : IllegalArgumentException(message)
 

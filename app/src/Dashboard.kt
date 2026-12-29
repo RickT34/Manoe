@@ -1,6 +1,8 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.Manifest
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -8,22 +10,24 @@ import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
 import android.provider.Settings
-import android.text.InputFilter
+import android.text.Editable
 import android.text.InputType
+import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
@@ -33,79 +37,83 @@ import java.util.Locale
 
 class Dashboard : Activity() {
     private val agent get() = application as Agent
+    private lateinit var kit: UiKit
 
-    // Palette
-    private val pageBg = 0xffF2F5F7.toInt()
-    private val cardBg = 0xffFFFFFF.toInt()
-    private val cardBorder = 0xffE2E8EE.toInt()
-    private val teal = 0xff0A7C66.toInt()
-    private val tealSoft = 0xffE6F4F1.toInt()
-    private val blue = 0xff1565C0.toInt()
-    private val blueSoft = 0xffE8F1FC.toInt()
-    private val ink = 0xff14222B.toInt()
-    private val muted = 0xff5A6B77.toInt()
-    private val danger = 0xffC62828.toInt()
-    private val dangerSoft = 0xffFDECEC.toInt()
-    private val warn = 0xffB26A00.toInt()
-    private val warnSoft = 0xffFFF4E0.toInt()
-    private val slateSoft = 0xffEDF1F4.toInt()
-    private val terminalBg = 0xff111B24.toInt()
-    private val terminalInk = 0xffDFF2EC.toInt()
-    private val white = 0xffffffff.toInt()
-
-    private enum class Tab(val label: String) {
-        OVERVIEW("概览"),
-        AI("AI 任务"),
-        CONFIG("密钥与设置"),
-        TOOLS("权限与工具")
+    private enum class Tab(val label: String, val iconName: String) {
+        TASK("任务", "ic_sparkles"),
+        CONNECT("连接", "ic_link"),
+        SETTINGS("设置", "ic_settings")
     }
 
-    private var activeTab = Tab.OVERVIEW
-    private lateinit var rootColumn: LinearLayout
-    private lateinit var taskInput: EditText
+    private var activeTab = Tab.TASK
+    private var showingOnboarding = false
+    private var showLanEndpoint = true
+    private var showRestrictedDiagram = false
+    private var showToolsList = false
+    private var showAllLogs = false
     private var askedNotice = false
-    private val update = { render() }
+    private var lastRenderStamp = ""
+
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
+    private val update = { refreshUi() }
+
+    // Persistent top-level chrome
+    private lateinit var rootLayout: LinearLayout
+    private lateinit var headerBar: LinearLayout
+    private lateinit var headerPill: UiKit.PillHolder
+    private lateinit var pageStack: FrameLayout
+    private lateinit var runningBar: LinearLayout
+    private lateinit var runningBarDot: View
+    private lateinit var runningBarText: TextView
+    private var runningBarPulse: ObjectAnimator? = null
+    private lateinit var bottomNav: LinearLayout
+    private val navItems = LinkedHashMap<Tab, NavHolder>()
+
+    // Persistent 4 pages
+    private lateinit var taskPage: ScrollView
+    private lateinit var connectPage: ScrollView
+    private lateinit var settingsPage: ScrollView
+    private lateinit var onboardingPage: ScrollView
+
+    // Task page persistent widgets (preserving EditText focus & scroll)
+    private lateinit var taskPermBanner: LinearLayout
+    private lateinit var taskInput: EditText
+    private lateinit var taskCounter: TextView
+    private lateinit var taskModelSlot: FrameLayout
+    private lateinit var taskPrimarySlot: FrameLayout
+    private lateinit var taskCaption: TextView
+    private lateinit var taskRunningCard: LinearLayout
+    private lateinit var taskRunningStep: TextView
+    private lateinit var taskTimelineCard: LinearLayout
+
+    // Connect / Settings / Onboarding dynamic inner containers
+    private lateinit var connectColumn: LinearLayout
+    private lateinit var settingsColumn: LinearLayout
+    private lateinit var onboardingColumn: LinearLayout
+
+    private data class NavHolder(
+        val root: LinearLayout,
+        val pill: LinearLayout,
+        val icon: ImageView,
+        val label: TextView
+    )
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        syncWindowSecureFlag()
         window.setDecorFitsSystemWindows(false)
+        kit = UiKit(this)
 
-        val scroll = ScrollView(this).apply {
-            isFillViewport = true
-            setBackgroundColor(pageBg)
-            setOnApplyWindowInsetsListener { view, insets ->
-                val bars = insets.getInsets(
-                    WindowInsets.Type.systemBars() or
-                        WindowInsets.Type.ime() or
-                        WindowInsets.Type.displayCutout()
-                )
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom)
-                insets
-            }
-        }
-        rootColumn = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(16), dp(12), dp(16), dp(28))
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
-            importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
-        }
-        scroll.addView(rootColumn)
-        setContentView(scroll)
-
-        taskInput = inputField("输入自然语言任务（例如：打开计算器算 365 乘以 24）", 1000).apply {
-            setSingleLine(false)
-            minLines = 2
-            maxLines = 4
-            gravity = Gravity.TOP or Gravity.START
-        }
+        showingOnboarding = !agent.onboardingDone && !permissionStatus().coreReady
+        buildChrome()
+        setContentView(rootLayout)
+        refreshUi(force = true)
     }
 
     override fun onResume() {
         super.onResume()
         agent.changed = update
-        render()
+        refreshUi(force = true)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -116,143 +124,1349 @@ class Dashboard : Activity() {
     override fun onPause() {
         agent.dashboardFocused = false
         agent.changed = null
+        headerPill.stopAnimation()
+        runningBarPulse?.cancel()
         super.onPause()
     }
 
     override fun onRequestPermissionsResult(code: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(code, permissions, results)
-        render()
+        refreshUi(force = true)
     }
 
-    private fun dp(n: Int) = (n * resources.displayMetrics.density).toInt()
-
-    private fun shape(fill: Int, radiusDp: Int = 12, strokeColor: Int = 0, strokeDp: Int = 0) =
-        GradientDrawable().apply {
-            setColor(fill)
-            cornerRadius = dp(radiusDp).toFloat()
-            if (strokeDp > 0) setStroke(dp(strokeDp), strokeColor)
-        }
-
-    private fun inputField(hintText: String, max: Int) = EditText(this).apply {
-        hint = hintText
-        textSize = 14f
-        setTextColor(ink)
-        setHintTextColor(muted)
-        setSingleLine()
-        isSaveEnabled = false
-        filters = arrayOf(InputFilter.LengthFilter(max))
-        setPadding(dp(12), dp(10), dp(12), dp(10))
-        background = shape(slateSoft, 10, cardBorder, 1)
-    }
-
-    private fun card(marginTop: Int = 12, block: LinearLayout.() -> Unit) {
-        val box = LinearLayout(this).apply {
+    private fun buildChrome() {
+        rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = shape(cardBg, 14, cardBorder, 1)
-            setPadding(dp(16), dp(14), dp(16), dp(14))
-            elevation = dp(1).toFloat()
+            setBackgroundColor(Palette.BG)
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            importantForContentCapture = View.IMPORTANT_FOR_CONTENT_CAPTURE_NO_EXCLUDE_DESCENDANTS
         }
-        box.block()
-        rootColumn.addView(box, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(marginTop) })
+
+        // 1. Header Bar
+        headerBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(kit.dp(18), kit.dp(12), kit.dp(18), kit.dp(10))
+            setBackgroundColor(Palette.BG)
+        }
+        val brandIcon = kit.icon("mark", 28, tint = null)
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(kit.text("Manoe", 19f, Palette.TEXT_PRIMARY, bold = true, maxLines = 1))
+            addView(kit.text("Agent 手机操控 · v${McpEngine.VERSION}", 11.5f, Palette.TEXT_SECONDARY, maxLines = 1))
+        }
+        headerPill = kit.pill("已就绪", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD)
+        headerBar.addView(brandIcon)
+        headerBar.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) })
+        headerBar.addView(headerPill.root)
+        rootLayout.addView(headerBar, LinearLayout.LayoutParams(-1, -2))
+        rootLayout.addView(kit.divider())
+
+        // 2. Persistent 4-Page Stack
+        pageStack = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
+        }
+        buildTaskPage()
+        connectColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
+        }
+        connectPage = wrapScroll(connectColumn)
+        settingsColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
+        }
+        settingsPage = wrapScroll(settingsColumn)
+        onboardingColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(18), kit.dp(16), kit.dp(18), kit.dp(28))
+        }
+        onboardingPage = wrapScroll(onboardingColumn)
+
+        pageStack.addView(taskPage, FrameLayout.LayoutParams(-1, -1))
+        pageStack.addView(connectPage, FrameLayout.LayoutParams(-1, -1))
+        pageStack.addView(settingsPage, FrameLayout.LayoutParams(-1, -1))
+        pageStack.addView(onboardingPage, FrameLayout.LayoutParams(-1, -1))
+        rootLayout.addView(pageStack)
+
+        // 3. Global Floating Running AI Bar (shown on non-Task tabs while AI is running)
+        runningBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Palette.AI_BLUE_BG)
+            setPadding(kit.dp(16), kit.dp(10), kit.dp(14), kit.dp(10))
+            visibility = View.GONE
+            setOnClickListener {
+                activeTab = Tab.TASK
+                refreshUi(force = true)
+            }
+        }
+        runningBarDot = View(this).apply {
+            background = kit.shape(Palette.AI_BLUE, 8)
+            layoutParams = LinearLayout.LayoutParams(kit.dp(8), kit.dp(8)).apply { marginEnd = kit.dp(10) }
+        }
+        runningBarText = kit.text("AI 任务执行中…", 13f, Palette.TEXT_PRIMARY, bold = true, maxLines = 1)
+        val stopMini = kit.compactChipButton("停止", "ic_stop", Palette.CRIMSON_SOLID, Palette.WHITE, 0) {
+            agent.stopHarness()
+        }
+        runningBar.addView(runningBarDot)
+        runningBar.addView(runningBarText, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(8) })
+        runningBar.addView(stopMini)
+        rootLayout.addView(runningBar, LinearLayout.LayoutParams(-1, -2))
+
+        // 4. Fixed Bottom 3-Tab Navigation Bar
+        bottomNav = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Palette.NAV_BG)
+            setPadding(kit.dp(8), kit.dp(8), kit.dp(8), kit.dp(8))
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val navDivider = kit.divider()
+        rootLayout.addView(navDivider)
+        for (tab in Tab.entries) {
+            val itemRoot = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                minimumHeight = kit.dp(52)
+                setOnClickListener {
+                    if (activeTab != tab) {
+                        activeTab = tab
+                        refreshUi(force = true)
+                    }
+                }
+            }
+            val pill = LinearLayout(this).apply {
+                gravity = Gravity.CENTER
+                layoutParams = LinearLayout.LayoutParams(kit.dp(56), kit.dp(30))
+            }
+            val iconView = kit.icon(tab.iconName, 20, Palette.TEXT_MUTED)
+            pill.addView(iconView)
+            val labelView = kit.text(tab.label, 11.5f, Palette.TEXT_MUTED, bold = true, maxLines = 1)
+            itemRoot.addView(pill)
+            itemRoot.addView(labelView, LinearLayout.LayoutParams(-2, -2).apply { topMargin = kit.dp(3) })
+            bottomNav.addView(itemRoot, LinearLayout.LayoutParams(0, -2, 1f))
+            navItems[tab] = NavHolder(itemRoot, pill, iconView, labelView)
+        }
+        rootLayout.addView(bottomNav, LinearLayout.LayoutParams(-1, -2))
+
+        // Handle System Bars & IME cleanly (hide bottom nav when keyboard is open)
+        rootLayout.setOnApplyWindowInsetsListener { _, insets ->
+            val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
+            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            val ime = insets.getInsets(WindowInsets.Type.ime())
+            headerBar.setPadding(
+                sys.left + kit.dp(18),
+                sys.top + kit.dp(10),
+                sys.right + kit.dp(18),
+                kit.dp(10)
+            )
+            val bottomPad = if (imeVisible) ime.bottom else sys.bottom
+            if (imeVisible) {
+                bottomNav.visibility = View.GONE
+                navDivider.visibility = View.GONE
+                rootLayout.setPadding(0, 0, 0, bottomPad)
+            } else {
+                val showNav = !showingOnboarding
+                bottomNav.visibility = if (showNav) View.VISIBLE else View.GONE
+                navDivider.visibility = if (showNav) View.VISIBLE else View.GONE
+                bottomNav.setPadding(kit.dp(8), kit.dp(8), kit.dp(8), sys.bottom + kit.dp(8))
+                rootLayout.setPadding(0, 0, 0, 0)
+            }
+            insets
+        }
     }
 
-    private fun LinearLayout.title(text: String, top: Int = 0) {
-        addView(TextView(this@Dashboard).apply {
-            this.text = text
-            textSize = 16f
-            setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+    private fun wrapScroll(child: View): ScrollView = ScrollView(this).apply {
+        isFillViewport = true
+        setBackgroundColor(Palette.BG)
+        addView(child)
     }
 
-    private fun LinearLayout.body(text: String, color: Int = muted, size: Float = 13f, top: Int = 6, bold: Boolean = false) {
-        addView(TextView(this@Dashboard).apply {
-            this.text = text
-            textSize = size
-            setTextColor(color)
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setLineSpacing(0f, 1.2f)
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
-    }
+    private fun buildTaskPage() {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
+        }
 
-    private fun badgeView(text: String, bg: Int, fg: Int): TextView = TextView(this).apply {
-        this.text = text
-        textSize = 12f
-        setTextColor(fg)
-        setTypeface(typeface, Typeface.BOLD)
-        setPadding(dp(10), dp(4), dp(10), dp(4))
-        background = shape(bg, 20)
-    }
+        // Actionable inline permission alert (hidden when ready)
+        taskPermBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = kit.ripple(Palette.AMBER_BG, 12, Palette.AMBER, 1)
+            setPadding(kit.dp(14), kit.dp(11), kit.dp(14), kit.dp(11))
+            visibility = View.GONE
+            addView(kit.icon("ic_alert_triangle", 18, Palette.AMBER))
+            addView(
+                kit.text("无障碍服务未连接，点击前往开启", 13f, Palette.AMBER, bold = true, maxLines = 1),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+            )
+            addView(kit.icon("ic_chevron_right", 16, Palette.AMBER))
+            setOnClickListener {
+                activeTab = Tab.SETTINGS
+                refreshUi(force = true)
+            }
+        }
+        col.addView(taskPermBanner, kit.lpMatchWrap(0).apply { bottomMargin = kit.dp(12) })
 
-    private fun LinearLayout.terminal(text: String, top: Int = 10) {
-        addView(TextView(this@Dashboard).apply {
-            this.text = text
-            textSize = 12.5f
-            setTextColor(terminalInk)
-            typeface = Typeface.MONOSPACE
-            setPadding(dp(12), dp(10), dp(12), dp(10))
-            background = shape(terminalBg, 10)
-            setLineSpacing(0f, 1.24f)
-            setTextIsSelectable(true)
-        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
-    }
+        // Active AI Execution Glow Card (shown while harnessRunning)
+        taskRunningCard = kit.card(Palette.AI_BLUE_BG, Palette.AI_BLUE, 16, 15, 14).apply {
+            visibility = View.GONE
+        }
+        val runHead = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.icon("ic_sparkles", 18, Palette.AI_BLUE))
+            addView(
+                kit.text("正在后台自主执行任务", 15f, Palette.TEXT_PRIMARY, bold = true),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) }
+            )
+        }
+        taskRunningStep = kit.text("准备中…", 13.5f, Palette.AI_BLUE, bold = true, maxLines = 2)
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            isIndeterminate = true
+            indeterminateTintList = android.content.res.ColorStateList.valueOf(Palette.AI_BLUE)
+            layoutParams = LinearLayout.LayoutParams(-1, kit.dp(6)).apply { topMargin = kit.dp(10) }
+        }
+        val stopBtn = kit.button("停止 AI 任务", Palette.CRIMSON_SOLID, Palette.WHITE, "ic_stop", 0, 46, true) {
+            agent.stopHarness()
+        }
+        taskRunningCard.addView(runHead)
+        taskRunningCard.addView(taskRunningStep, kit.lpMatchWrap(6))
+        taskRunningCard.addView(progress)
+        taskRunningCard.addView(stopBtn, kit.lpMatchWrap(12))
+        col.addView(taskRunningCard, kit.lpMatchWrap(0).apply { bottomMargin = kit.dp(12) })
 
-    private fun makeButton(
-        title: String,
-        fill: Int,
-        fg: Int,
-        enabled: Boolean = true,
-        border: Int = 0,
-        action: () -> Unit
-    ): Button = Button(this).apply {
-        text = title
-        textSize = 14f
-        isAllCaps = false
-        isEnabled = enabled && !agent.busy
-        val activeFill = if (isEnabled) fill else slateSoft
-        val activeFg = if (isEnabled) fg else muted
-        background = shape(activeFill, 10, if (isEnabled) border else 0, if (border != 0) 1 else 0)
-        setTextColor(activeFg)
-        setTypeface(typeface, Typeface.BOLD)
-        minHeight = dp(44)
-        minimumHeight = dp(44)
-        setPadding(dp(12), dp(8), dp(12), dp(8))
-        filterTouchesWhenObscured = true
-        setOnClickListener { action() }
-    }
+        // Main Task Composer Card
+        val composer = kit.card(Palette.SURFACE, Palette.BORDER, 16, 16, 14)
+        composer.addView(kit.text("今天想让手机做什么？", 19f, Palette.TEXT_PRIMARY, bold = true))
+        composer.addView(
+            kit.text("描述你的目标，Manoe 会自动切到后台看屏、决策并一步步完成。", 12.5f, Palette.TEXT_SECONDARY),
+            kit.lpMatchWrap(4)
+        )
 
-    private fun LinearLayout.primaryButton(title: String, fill: Int = teal, enabled: Boolean = true, top: Int = 10, action: () -> Unit) {
-        addView(makeButton(title, fill, white, enabled, 0, action), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
-    }
-
-    private fun LinearLayout.softButton(
-        title: String,
-        fill: Int = slateSoft,
-        fg: Int = ink,
-        enabled: Boolean = true,
-        border: Int = cardBorder,
-        top: Int = 8,
-        action: () -> Unit
-    ) {
-        addView(makeButton(title, fill, fg, enabled, border, action), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
-    }
-
-    private fun LinearLayout.buttonRow(top: Int = 8, items: List<Triple<String, Int, () -> Unit>>) {
-        val row = LinearLayout(this@Dashboard).apply { orientation = LinearLayout.HORIZONTAL }
-        items.forEachIndexed { idx, (label, fill, onClick) ->
-            val fg = if (fill == teal || fill == blue || fill == danger) white else ink
-            val border = if (fill == white || fill == slateSoft) cardBorder else 0
-            val btn = makeButton(label, fill, fg, true, border, onClick)
-            row.addView(btn, LinearLayout.LayoutParams(0, -2, 1f).apply {
-                if (idx > 0) marginStart = dp(8)
+        taskInput = kit.inputField("例如：打开计算器算 365 乘以 24，或者打开笔记查找今天的待办…", 1000, singleLine = false).apply {
+            minLines = 3
+            maxLines = 5
+            gravity = Gravity.TOP or Gravity.START
+            addTextChangedListener(object : TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                    taskCounter.text = "${s?.length ?: 0}/1000"
+                }
+                override fun afterTextChanged(s: Editable?) {}
             })
         }
-        addView(row, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) })
+        composer.addView(taskInput, kit.lpMatchWrap(12))
+
+        taskCounter = kit.text("0/1000", 11.5f, Palette.TEXT_MUTED, mono = true).apply {
+            gravity = Gravity.END
+        }
+        composer.addView(taskCounter, kit.lpMatchWrap(4))
+
+        taskModelSlot = FrameLayout(this)
+        composer.addView(taskModelSlot, kit.lpMatchWrap(10))
+
+        taskPrimarySlot = FrameLayout(this)
+        composer.addView(taskPrimarySlot, kit.lpMatchWrap(12))
+
+        taskCaption = kit.text("", 11.5f, Palette.TEXT_MUTED).apply { gravity = Gravity.CENTER }
+        composer.addView(taskCaption, kit.lpMatchWrap(8))
+        col.addView(composer, kit.lpMatchWrap(0))
+
+        // Recent Execution Timeline Card
+        taskTimelineCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
+        col.addView(taskTimelineCard, kit.lpMatchWrap(12))
+
+        taskPage = wrapScroll(col)
     }
 
+    private fun syncWindowSecureFlag() {
+        if (agent.policy == SecurityPolicy.FULL_ACCESS) {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun refreshUi(force: Boolean = false) {
+        syncWindowSecureFlag()
+        val perms = permissionStatus()
+        val policy = agent.policy
+        val cfg = agent.config
+        val llm = agent.llmConfig
+        val active = agent.running
+        val aiRunning = agent.harnessRunning
+        val keys = agent.keyManager.list()
+        val calls = agent.recentCalls()
+        val steps = agent.recentHarnessSteps()
+
+        // Toggle Onboarding vs Main Workspace
+        headerBar.visibility = if (showingOnboarding) View.GONE else View.VISIBLE
+        onboardingPage.visibility = if (showingOnboarding) View.VISIBLE else View.GONE
+        taskPage.visibility = if (!showingOnboarding && activeTab == Tab.TASK) View.VISIBLE else View.GONE
+        connectPage.visibility = if (!showingOnboarding && activeTab == Tab.CONNECT) View.VISIBLE else View.GONE
+        settingsPage.visibility = if (!showingOnboarding && activeTab == Tab.SETTINGS) View.VISIBLE else View.GONE
+        bottomNav.visibility = if (showingOnboarding) View.GONE else View.VISIBLE
+
+        // Header Status Pill
+        when {
+            aiRunning -> {
+                val st = if (agent.currentHarnessStep > 0) "AI 第 ${agent.currentHarnessStep} 步" else "AI 执行中"
+                headerPill.update(st, Palette.AI_BLUE_BG, Palette.AI_BLUE, Palette.AI_BLUE, kit, breathe = true)
+            }
+            !perms.coreReady -> {
+                headerPill.update("待授权", Palette.AMBER_BG, Palette.AMBER, Palette.AMBER, kit, breathe = false)
+            }
+            active -> {
+                headerPill.update("MCP :${agent.boundPort}", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD, kit, breathe = true)
+            }
+            else -> {
+                headerPill.update("已就绪", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD, kit, breathe = false)
+            }
+        }
+
+        // Global Floating AI Bar (visible when AI is running on Connect / Settings tab)
+        val showFloating = !showingOnboarding && aiRunning && activeTab != Tab.TASK
+        runningBar.visibility = if (showFloating) View.VISIBLE else View.GONE
+        if (showFloating) {
+            runningBarText.text = agent.harnessStatus.ifBlank { "AI 任务执行中…" }
+            if (runningBarPulse == null) {
+                runningBarPulse = ObjectAnimator.ofFloat(runningBarDot, View.ALPHA, 1f, 0.3f, 1f).apply {
+                    duration = 1400L
+                    repeatCount = ValueAnimator.INFINITE
+                }
+            }
+            if (runningBarPulse?.isStarted != true) runningBarPulse?.start()
+        } else {
+            runningBarPulse?.cancel()
+            runningBarDot.alpha = 1f
+        }
+
+        // Bottom Navigation Highlight
+        for ((tab, holder) in navItems) {
+            val sel = tab == activeTab
+            holder.pill.background = if (sel) kit.shape(Palette.EMERALD_BG, 16) else null
+            holder.icon.setColorFilter(if (sel) Palette.EMERALD else Palette.TEXT_MUTED)
+            holder.label.setTextColor(if (sel) Palette.EMERALD else Palette.TEXT_MUTED)
+        }
+
+        val stamp = listOf(
+            showingOnboarding, activeTab, perms, policy, cfg, llm, active, aiRunning, agent.overlayEnabled,
+            agent.harnessStatus, agent.lastHarnessResult, keys.size, keys.firstOrNull()?.lastUsed,
+            calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
+            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.message
+        ).joinToString("|")
+        if (!force && stamp == lastRenderStamp) return
+        lastRenderStamp = stamp
+
+        if (showingOnboarding) {
+            renderOnboardingPage(perms)
+        } else {
+            when (activeTab) {
+                Tab.TASK -> updateTaskPage(perms, cfg, llm, aiRunning, steps)
+                Tab.CONNECT -> renderConnectPage(perms, cfg, active, aiRunning, keys, calls)
+                Tab.SETTINGS -> renderSettingsPage(perms, policy, cfg, active, aiRunning)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Page 1: Task Homepage (Default)
+    // -------------------------------------------------------------------------
+    private fun updateTaskPage(
+        perms: PermissionStatus,
+        cfg: ServerConfig,
+        llm: LlmConfig,
+        aiRunning: Boolean,
+        steps: List<HarnessStepEntry>
+    ) {
+        taskPermBanner.visibility = if (!perms.accessibility) View.VISIBLE else View.GONE
+        taskRunningCard.visibility = if (aiRunning) View.VISIBLE else View.GONE
+        if (aiRunning) {
+            taskRunningStep.text = agent.harnessStatus.ifBlank { "正在请求模型决策…" }
+        }
+
+        // Model config row
+        taskModelSlot.removeAllViews()
+        val modelRow = if (llm.isConfigured) {
+            val stepText = if (llm.maxSteps == 0) "不限步数" else "上限 ${llm.maxSteps} 步"
+            val visionText = if (llm.vision) "多模态视觉开" else "仅控件树"
+            kit.actionRow(
+                iconName = "ic_cpu",
+                iconTint = Palette.EMERALD,
+                iconBg = Palette.EMERALD_BG,
+                title = llm.model,
+                subtitle = "$visionText · $stepText",
+                badgeText = "已配置",
+                badgeBg = Palette.EMERALD_BG,
+                badgeFg = Palette.EMERALD,
+                showChevron = true,
+                enabled = !aiRunning
+            ) { showLlmConfigDialog() }
+        } else {
+            kit.actionRow(
+                iconName = "ic_cpu",
+                iconTint = Palette.AMBER,
+                iconBg = Palette.AMBER_BG,
+                title = "配置模型 API（OpenAI 兼容）",
+                subtitle = "接入 OpenAI / DeepSeek / 通义千问 / Ollama 即可开始",
+                badgeText = "未配置",
+                badgeBg = Palette.AMBER_BG,
+                badgeFg = Palette.AMBER,
+                showChevron = true,
+                enabled = !aiRunning
+            ) { showLlmConfigDialog() }
+        }
+        taskModelSlot.addView(modelRow, FrameLayout.LayoutParams(-1, -2))
+
+        // Primary CTA button
+        taskPrimarySlot.removeAllViews()
+        val canRun = perms.accessibility && llm.isConfigured && !aiRunning
+        val runBtn = when {
+            aiRunning -> kit.button("任务正在执行中…", Palette.SURFACE_ALT, Palette.TEXT_MUTED, "ic_sparkles", Palette.BORDER, 50, false) {}
+            !llm.isConfigured -> kit.button("先配置模型 API", Palette.EMERALD, Palette.EMERALD_INK, "ic_cpu", 0, 50, true) {
+                showLlmConfigDialog()
+            }
+            !perms.accessibility -> kit.button("先开启无障碍权限", Palette.AMBER, Palette.EMERALD_INK, "ic_accessibility", 0, 50, true) {
+                openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            }
+            else -> kit.button("执行 AI 任务", Palette.EMERALD, Palette.EMERALD_INK, "ic_play", 0, 50, canRun) {
+                val goal = taskInput.text.toString().trim()
+                if (goal.isEmpty()) {
+                    Toast.makeText(this, "请先输入要执行的任务", Toast.LENGTH_SHORT).show()
+                } else {
+                    agent.runHarnessTask(goal)
+                    moveTaskToBack(true)
+                }
+            }
+        }
+        taskPrimarySlot.addView(runBtn, FrameLayout.LayoutParams(-1, -2))
+
+        val scopeText = if (cfg.bindAll) "MCP 监听 0.0.0.0:${cfg.port}" else "MCP 仅本机 127.0.0.1:${cfg.port}"
+        taskCaption.text = "执行时自动切到后台 · $scopeText · 通知栏可随时停止"
+
+        // Execution Timeline Card
+        taskTimelineCard.removeAllViews()
+        val lastResult = agent.lastHarnessResult
+        val headerBadge = when {
+            aiRunning -> kit.pill("执行中", Palette.AI_BLUE_BG, Palette.AI_BLUE, Palette.AI_BLUE).root
+            lastResult == null -> null
+            lastResult.ok -> kit.pill("已完成 · ${lastResult.stepsUsed} 步", Palette.EMERALD_BG, Palette.EMERALD).root
+            lastResult.cancelled -> kit.pill("已停止 · ${lastResult.stepsUsed} 步", Palette.AMBER_BG, Palette.AMBER).root
+            else -> kit.pill("未完成", Palette.CRIMSON_BG, Palette.CRIMSON).root
+        }
+        taskTimelineCard.addView(kit.sectionHeader("最近一次执行轨迹", headerBadge))
+
+        if (steps.isEmpty()) {
+            val emptyRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(kit.dp(4), kit.dp(12), kit.dp(4), kit.dp(4))
+                addView(kit.iconBadge("ic_sparkles", Palette.TEXT_MUTED, Palette.SURFACE_ALT, 38, 18))
+                val c = LinearLayout(this@Dashboard).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(kit.text("暂无执行记录", 13.5f, Palette.TEXT_SECONDARY, bold = true))
+                    addView(kit.text("下达任务后，每一步决策与工具调用会按时间线实时展示。", 12f, Palette.TEXT_MUTED))
+                }
+                addView(c, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(12) })
+            }
+            taskTimelineCard.addView(emptyRow)
+        } else {
+            if (agent.lastHarnessGoal.isNotEmpty()) {
+                taskTimelineCard.addView(
+                    kit.text("目标：${agent.lastHarnessGoal}", 12.5f, Palette.TEXT_SECONDARY, maxLines = 2),
+                    kit.lpMatchWrap(8)
+                )
+            }
+            val ordered = steps.take(10).reversed()
+            ordered.forEachIndexed { idx, entry ->
+                val isLast = idx == ordered.lastIndex
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                    setPadding(0, kit.dp(8), 0, kit.dp(2))
+                }
+                val (icName, icTint) = when (entry.kind) {
+                    "done" -> "ic_check_circle" to Palette.EMERALD
+                    "error" -> "ic_error_circle" to Palette.CRIMSON
+                    "tool" -> "ic_terminal" to Palette.AI_BLUE
+                    else -> "ic_sparkles" to if (isLast && aiRunning) Palette.AI_BLUE else Palette.TEXT_MUTED
+                }
+                val marker = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    addView(kit.icon(icName, 16, icTint))
+                    if (!isLast) {
+                        addView(View(this@Dashboard).apply {
+                            setBackgroundColor(Palette.BORDER_BRIGHT)
+                            layoutParams = LinearLayout.LayoutParams(kit.dp(1), kit.dp(16)).apply { topMargin = kit.dp(3) }
+                        })
+                    }
+                }
+                val textColor = when (entry.kind) {
+                    "done" -> Palette.EMERALD
+                    "error" -> Palette.CRIMSON
+                    "tool" -> Palette.TEXT_PRIMARY
+                    else -> Palette.TEXT_SECONDARY
+                }
+                row.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(2) })
+                row.addView(
+                    kit.text(entry.summary, 13f, textColor, bold = entry.kind == "done" || entry.kind == "error"),
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+                )
+                taskTimelineCard.addView(row)
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Page 2: Connect (MCP Core & Keys)
+    // -------------------------------------------------------------------------
+    private fun renderConnectPage(
+        perms: PermissionStatus,
+        cfg: ServerConfig,
+        active: Boolean,
+        aiRunning: Boolean,
+        keys: List<ApiKeyRecord>,
+        calls: List<McpCallLog>
+    ) {
+        connectColumn.removeAllViews()
+
+        // Card 1: MCP Service Control
+        val svcCard = kit.card(
+            if (active) Palette.SURFACE else Palette.SURFACE,
+            if (active) Palette.EMERALD_DARK else Palette.BORDER
+        )
+        val statusBadge = if (active) {
+            kit.pill("运行中 · :${agent.boundPort}", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD).root
+        } else {
+            kit.pill("已停止", Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.TEXT_MUTED).root
+        }
+        svcCard.addView(kit.sectionHeader("MCP 内核服务", statusBadge))
+        svcCard.addView(
+            kit.text(
+                if (cfg.bindAll) "监听 0.0.0.0:${agent.boundPort}（本机回环 + 局域网均可直连）"
+                else "仅监听本机回环 127.0.0.1:${agent.boundPort}",
+                12.5f, Palette.TEXT_SECONDARY
+            ),
+            kit.lpMatchWrap(5)
+        )
+        if (active) {
+            val stopLabel = if (aiRunning) "停止 MCP 服务（同时停止 AI 任务）" else "停止 MCP 服务"
+            svcCard.addView(
+                kit.button(stopLabel, Palette.CRIMSON_SOLID, Palette.WHITE, "ic_stop", 0, 48, true) {
+                    if (aiRunning) {
+                        confirm("同时停止 AI 任务？", "停止 MCP 服务也会中止当前正在执行的 AI 任务，确认停止？", "确认停止") {
+                            agent.stop()
+                        }
+                    } else {
+                        agent.stop()
+                    }
+                },
+                kit.lpMatchWrap(12)
+            )
+        } else {
+            svcCard.addView(
+                kit.button("启动 MCP 服务", Palette.EMERALD, Palette.EMERALD_INK, "ic_play", 0, 48, perms.notifications) {
+                    agent.start()
+                },
+                kit.lpMatchWrap(12)
+            )
+            if (!perms.notifications) {
+                svcCard.addView(
+                    kit.text("请先在「设置」中开启前台通知权限后再启动服务。", 12.5f, Palette.AMBER, bold = true),
+                    kit.lpMatchWrap(8)
+                )
+            }
+        }
+        connectColumn.addView(svcCard, kit.lpMatchWrap(0))
+
+        // Card 2: Streamable HTTP Endpoint Terminal (clean, no copy buttons here per user preference)
+        val epCard = kit.card()
+        epCard.addView(kit.sectionHeader("Streamable HTTP 接入地址"))
+        epCard.addView(
+            kit.text("无需电脑后端，手机本机 dsh / Termux 或局域网电脑 Agent 均可直连。", 12.5f, Palette.TEXT_SECONDARY),
+            kit.lpMatchWrap(4)
+        )
+
+        val segBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = kit.shape(Palette.TERMINAL_BG, 10, Palette.BORDER, 1)
+            setPadding(kit.dp(3), kit.dp(3), kit.dp(3), kit.dp(3))
+        }
+        fun segOption(label: String, iconName: String, selected: Boolean, onTap: () -> Unit): LinearLayout =
+            LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+                isClickable = true
+                setPadding(kit.dp(8), kit.dp(8), kit.dp(8), kit.dp(8))
+                background = if (selected) kit.shape(Palette.EMERALD_BG, 8, Palette.EMERALD_DARK, 1) else null
+                addView(kit.icon(iconName, 15, if (selected) Palette.EMERALD else Palette.TEXT_MUTED).apply {
+                    (layoutParams as LinearLayout.LayoutParams).marginEnd = kit.dp(6)
+                })
+                addView(kit.text(label, 12.5f, if (selected) Palette.EMERALD else Palette.TEXT_SECONDARY, bold = true))
+                setOnClickListener { onTap() }
+            }
+        segBar.addView(
+            segOption("局域网电脑", "ic_monitor", showLanEndpoint) {
+                if (!showLanEndpoint) { showLanEndpoint = true; refreshUi(force = true) }
+            },
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        segBar.addView(
+            segOption("手机本机 (dsh)", "ic_phone", !showLanEndpoint) {
+                if (showLanEndpoint) { showLanEndpoint = false; refreshUi(force = true) }
+            },
+            LinearLayout.LayoutParams(0, -2, 1f)
+        )
+        epCard.addView(segBar, kit.lpMatchWrap(10))
+
+        val lanIps = agent.lanAddresses()
+        val termText = if (showLanEndpoint) {
+            if (!cfg.bindAll) {
+                "局域网访问已关闭（仅监听 127.0.0.1）\n前往「设置 → 服务与网络」可开启 0.0.0.0"
+            } else if (lanIps.isEmpty()) {
+                "未检测到局域网 Wi-Fi IP\n请连接 Wi-Fi 后刷新查看"
+            } else {
+                buildString {
+                    lanIps.forEachIndexed { idx, ip ->
+                        if (idx > 0) append('\n')
+                        append("http://$ip:${agent.boundPort}/mcp")
+                    }
+                    append("\nAuthorization: Bearer <API Key>")
+                }
+            }
+        } else {
+            "${agent.loopbackUrl()}\nAuthorization: Bearer <API Key>"
+        }
+        epCard.addView(kit.terminalBox(termText), kit.lpMatchWrap(10))
+        connectColumn.addView(epCard, kit.lpMatchWrap(12))
+
+        // Card 3: API Keys Management (tap any key -> 3-button dialog)
+        val keyCard = kit.card()
+        val addKeyBtn = kit.compactChipButton("新建", "ic_plus", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD_DARK) {
+            showCreateKeyDialog()
+        }
+        keyCard.addView(kit.sectionHeader("接入密钥（${keys.size} 把）", addKeyBtn))
+        keyCard.addView(
+            kit.text("点击任意密钥可复制 Token、复制 Agent 配置 Prompt 或独立吊销。", 12.5f, Palette.TEXT_SECONDARY),
+            kit.lpMatchWrap(4)
+        )
+        for (k in keys) {
+            val used = k.lastUsed > 0L
+            val badgeText = if (used) timeFmt.format(Date(k.lastUsed)) else "未使用"
+            keyCard.addView(
+                kit.actionRow(
+                    iconName = "ic_key",
+                    iconTint = if (used) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                    iconBg = if (used) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                    title = k.name,
+                    subtitle = k.prefix,
+                    badgeText = badgeText,
+                    badgeBg = if (used) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                    badgeFg = if (used) Palette.EMERALD else Palette.TEXT_MUTED,
+                    showChevron = true
+                ) { showKeyActionsDialog(k) },
+                kit.lpMatchWrap(8)
+            )
+        }
+        connectColumn.addView(keyCard, kit.lpMatchWrap(12))
+
+        // Card 4: Recent MCP Calls
+        val logCard = kit.card()
+        val toggleLogBtn = if (calls.size > 4) {
+            kit.compactChipButton(if (showAllLogs) "收起" else "展开 (${calls.size})") {
+                showAllLogs = !showAllLogs
+                refreshUi(force = true)
+            }
+        } else null
+        logCard.addView(kit.sectionHeader("最近 MCP 调用", toggleLogBtn))
+        if (calls.isEmpty()) {
+            logCard.addView(
+                kit.text("等待外部 Agent 发来第一次调用…", 12.5f, Palette.TEXT_MUTED),
+                kit.lpMatchWrap(8)
+            )
+        } else {
+            val visible = if (showAllLogs) calls.take(12) else calls.take(4)
+            for (c in visible) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(kit.dp(10), kit.dp(8), kit.dp(10), kit.dp(8))
+                    background = kit.shape(Palette.TERMINAL_BG, 9, Palette.BORDER, 1)
+                    addView(kit.icon(if (c.ok) "ic_check_circle" else "ic_error_circle", 16, if (c.ok) Palette.EMERALD else Palette.CRIMSON))
+                    addView(
+                        kit.text(c.tool, 13f, Palette.TEXT_PRIMARY, bold = true, mono = true, maxLines = 1),
+                        LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) }
+                    )
+                    addView(kit.text("${c.keyName} · ${c.durationMs}ms", 11.5f, Palette.TEXT_MUTED, mono = true))
+                }
+                logCard.addView(row, kit.lpMatchWrap(7))
+            }
+        }
+        connectColumn.addView(logCard, kit.lpMatchWrap(12))
+    }
+
+    // -------------------------------------------------------------------------
+    // Page 3: Settings (Permissions, Security Policy, Network, Tools, Guide)
+    // -------------------------------------------------------------------------
+    private fun renderSettingsPage(
+        perms: PermissionStatus,
+        policy: SecurityPolicy,
+        cfg: ServerConfig,
+        active: Boolean,
+        aiRunning: Boolean
+    ) {
+        settingsColumn.removeAllViews()
+        val locked = active || aiRunning
+
+        // Card 1: Permissions
+        val permCard = kit.card()
+        val readyCount = (if (perms.accessibility) 1 else 0) + (if (perms.notifications) 1 else 0)
+        permCard.addView(
+            kit.sectionHeader(
+                "权限与运行",
+                kit.pill(
+                    "$readyCount/2 必需",
+                    if (perms.coreReady) Palette.EMERALD_BG else Palette.AMBER_BG,
+                    if (perms.coreReady) Palette.EMERALD else Palette.AMBER
+                ).root
+            )
+        )
+        permCard.addView(
+            kit.actionRow(
+                iconName = "ic_accessibility",
+                iconTint = if (perms.accessibility) Palette.EMERALD else Palette.CRIMSON,
+                iconBg = if (perms.accessibility) Palette.EMERALD_BG else Palette.CRIMSON_BG,
+                title = "无障碍服务（必需）",
+                subtitle = "读取屏幕控件树并执行点击、滑动与输入",
+                badgeText = if (perms.accessibility) "已连接" else "去开启",
+                badgeBg = if (perms.accessibility) Palette.EMERALD_BG else Palette.CRIMSON_BG,
+                badgeFg = if (perms.accessibility) Palette.EMERALD else Palette.CRIMSON
+            ) { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) },
+            kit.lpMatchWrap(10)
+        )
+        permCard.addView(
+            kit.actionRow(
+                iconName = "ic_bell",
+                iconTint = if (perms.notifications) Palette.EMERALD else Palette.CRIMSON,
+                iconBg = if (perms.notifications) Palette.EMERALD_BG else Palette.CRIMSON_BG,
+                title = "前台通知（必需）",
+                subtitle = "执行任务时可随时从通知栏一键叫停",
+                badgeText = if (perms.notifications) "已开启" else "去开启",
+                badgeBg = if (perms.notifications) Palette.EMERALD_BG else Palette.CRIMSON_BG,
+                badgeFg = if (perms.notifications) Palette.EMERALD else Palette.CRIMSON
+            ) { notificationSettings() },
+            kit.lpMatchWrap(8)
+        )
+        permCard.addView(
+            kit.actionRow(
+                iconName = "ic_battery",
+                iconTint = if (perms.batteryUnrestricted) Palette.EMERALD else Palette.AMBER,
+                iconBg = if (perms.batteryUnrestricted) Palette.EMERALD_BG else Palette.AMBER_BG,
+                title = "电池优化（推荐）",
+                subtitle = "关闭省电限制，防止后台冻结本地 MCP 服务",
+                badgeText = if (perms.batteryUnrestricted) "无限制" else "建议调整",
+                badgeBg = if (perms.batteryUnrestricted) Palette.EMERALD_BG else Palette.AMBER_BG,
+                badgeFg = if (perms.batteryUnrestricted) Palette.EMERALD else Palette.AMBER
+            ) { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetailsIntent()) },
+            kit.lpMatchWrap(8)
+        )
+        permCard.addView(
+            kit.button("打开应用详情（允许受限设置 / 自启动）", Palette.SURFACE_ALT, Palette.EMERALD, "ic_settings", Palette.BORDER_BRIGHT, 42, true) {
+                openSettings(appDetailsIntent())
+            },
+            kit.lpMatchWrap(10)
+        )
+        settingsColumn.addView(permCard, kit.lpMatchWrap(0))
+
+        // Card 2: Security Policy (3-tier with live detail box)
+        val polCard = kit.card()
+        val polTrailing = if (locked) {
+            kit.pill("运行中锁定", Palette.AMBER_BG, Palette.AMBER).root
+        } else {
+            kit.pill("仅本机可改", Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root
+        }
+        polCard.addView(kit.sectionHeader("安全策略", polTrailing))
+        if (locked) {
+            polCard.addView(
+                kit.text("MCP 服务或 AI 任务运行中已锁定策略，停止后可切换。", 12.5f, Palette.AMBER),
+                kit.lpMatchWrap(6)
+            )
+        }
+        for (p in SecurityPolicy.entries) {
+            val selected = p == policy
+            val isFull = p == SecurityPolicy.FULL_ACCESS
+            val tint = when {
+                selected && isFull -> Palette.CRIMSON
+                selected -> Palette.EMERALD
+                else -> Palette.TEXT_MUTED
+            }
+            val bg = when {
+                selected && isFull -> Palette.CRIMSON_BG
+                selected -> Palette.EMERALD_BG
+                else -> Palette.SURFACE_ALT
+            }
+            val stroke = when {
+                selected && isFull -> Palette.CRIMSON
+                selected -> Palette.EMERALD_DARK
+                else -> Palette.BORDER
+            }
+            val tag = when (p) {
+                SecurityPolicy.STRICT -> "默认"
+                SecurityPolicy.BALANCED -> "推荐"
+                SecurityPolicy.FULL_ACCESS -> "高风险"
+            }
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = kit.dp(50)
+                setPadding(kit.dp(12), kit.dp(10), kit.dp(12), kit.dp(10))
+                isClickable = !locked
+                isFocusable = !locked
+                background = if (!locked) kit.ripple(bg, 12, stroke, 1) else kit.shape(bg, 12, stroke, 1)
+                addView(kit.icon(if (isFull) "ic_shield_alert" else "ic_shield_check", 19, tint))
+                addView(
+                    kit.text(policyLabel(p), 14f, if (selected) Palette.TEXT_PRIMARY else Palette.TEXT_SECONDARY, bold = selected),
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+                )
+                addView(
+                    kit.pill(
+                        tag,
+                        if (isFull) Palette.CRIMSON_BG else Palette.TERMINAL_BG,
+                        if (isFull) Palette.CRIMSON else if (selected) Palette.EMERALD else Palette.TEXT_MUTED
+                    ).root
+                )
+                if (!locked) setOnClickListener { selectPolicy(p) }
+            }
+            polCard.addView(row, kit.lpMatchWrap(8))
+        }
+
+        // Live Selected Policy Detail Panel
+        val (detailTitle, detailBody) = policyDetailBox(policy)
+        val isFull = policy == SecurityPolicy.FULL_ACCESS
+        val detailPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = kit.shape(
+                if (isFull) Palette.CRIMSON_BG else Palette.TERMINAL_BG,
+                11,
+                if (isFull) Palette.CRIMSON else Palette.EMERALD_DARK,
+                1
+            )
+            setPadding(kit.dp(13), kit.dp(11), kit.dp(13), kit.dp(11))
+            addView(kit.text(detailTitle, 13f, if (isFull) Palette.CRIMSON else Palette.EMERALD, bold = true))
+            addView(kit.text(detailBody, 12.5f, Palette.TEXT_PRIMARY), kit.lpMatchWrap(5))
+        }
+        polCard.addView(detailPanel, kit.lpMatchWrap(10))
+        settingsColumn.addView(polCard, kit.lpMatchWrap(12))
+
+        // Card 3: Service & Network
+        val netCard = kit.card()
+        netCard.addView(
+            kit.sectionHeader(
+                "服务与网络",
+                if (active) kit.pill("运行中锁定", Palette.AMBER_BG, Palette.AMBER).root else null
+            )
+        )
+        netCard.addView(
+            kit.actionRow(
+                iconName = "ic_sparkles",
+                iconTint = if (agent.overlayEnabled) Palette.EMERALD else Palette.TEXT_MUTED,
+                iconBg = if (agent.overlayEnabled) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                title = "屏幕操作可视化",
+                subtitle = "实时显示边缘微光、点击涟漪、滑动轨迹与 AI 思考浮窗",
+                badgeText = if (agent.overlayEnabled) "已开启" else "已关闭",
+                badgeBg = if (agent.overlayEnabled) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                badgeFg = if (agent.overlayEnabled) Palette.EMERALD else Palette.TEXT_MUTED,
+                showChevron = false,
+                enabled = true
+            ) { agent.setOverlayEnabled(!agent.overlayEnabled) },
+            kit.lpMatchWrap(10)
+        )
+        netCard.addView(
+            kit.actionRow(
+                iconName = "ic_terminal",
+                iconTint = Palette.EMERALD,
+                iconBg = Palette.TERMINAL_BG,
+                title = "监听端口",
+                subtitle = "默认 18080，停止服务后可修改",
+                badgeText = cfg.port.toString(),
+                badgeBg = Palette.TERMINAL_BG,
+                badgeFg = Palette.EMERALD,
+                showChevron = !active,
+                enabled = !active
+            ) { showPortDialog() },
+            kit.lpMatchWrap(8)
+        )
+        netCard.addView(
+            kit.actionRow(
+                iconName = "ic_wifi",
+                iconTint = if (cfg.bindAll) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                iconBg = if (cfg.bindAll) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                title = "监听范围",
+                subtitle = if (cfg.bindAll) "0.0.0.0（本机 + 局域网）" else "127.0.0.1（仅本机回环）",
+                badgeText = if (cfg.bindAll) "本机+局域网" else "仅本机",
+                badgeBg = if (cfg.bindAll) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                badgeFg = if (cfg.bindAll) Palette.EMERALD else Palette.TEXT_SECONDARY,
+                showChevron = false,
+                enabled = !active
+            ) { agent.updateConfig(cfg.copy(bindAll = !cfg.bindAll)) },
+            kit.lpMatchWrap(8)
+        )
+        netCard.addView(
+            kit.actionRow(
+                iconName = "ic_lock",
+                iconTint = if (cfg.keepOnLock) Palette.EMERALD else Palette.TEXT_MUTED,
+                iconBg = Palette.TERMINAL_BG,
+                title = "息屏保持运行",
+                subtitle = "锁屏期间操作仍会被安全策略拦截",
+                badgeText = if (cfg.keepOnLock) "已开启" else "已关闭",
+                badgeBg = if (cfg.keepOnLock) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                badgeFg = if (cfg.keepOnLock) Palette.EMERALD else Palette.TEXT_MUTED,
+                showChevron = false,
+                enabled = !active
+            ) { agent.updateConfig(cfg.copy(keepOnLock = !cfg.keepOnLock)) },
+            kit.lpMatchWrap(8)
+        )
+        netCard.addView(
+            kit.actionRow(
+                iconName = "ic_play",
+                iconTint = if (cfg.autoStart) Palette.EMERALD else Palette.TEXT_MUTED,
+                iconBg = Palette.TERMINAL_BG,
+                title = "开机 / 恢复自启动",
+                subtitle = "重启手机或无障碍恢复后自动恢复 MCP 服务",
+                badgeText = if (cfg.autoStart) "已开启" else "已关闭",
+                badgeBg = if (cfg.autoStart) Palette.EMERALD_BG else Palette.TERMINAL_BG,
+                badgeFg = if (cfg.autoStart) Palette.EMERALD else Palette.TEXT_MUTED,
+                showChevron = false,
+                enabled = !active
+            ) { agent.updateConfig(cfg.copy(autoStart = !cfg.autoStart)) },
+            kit.lpMatchWrap(8)
+        )
+        settingsColumn.addView(netCard, kit.lpMatchWrap(12))
+
+        // Card 4: Tools & Guide
+        val extraCard = kit.card()
+        val tools = evaluateTools(perms, policy, Build.VERSION.SDK_INT)
+        val readyGroups = tools.count { it.available }
+        extraCard.addView(
+            kit.actionRow(
+                iconName = "ic_terminal",
+                iconTint = Palette.AI_BLUE,
+                iconBg = Palette.AI_BLUE_BG,
+                title = "内置 12 个 MCP 工具能力",
+                subtitle = if (showToolsList) "点击收起工具能力明细" else "点击查看各工具当前权限就绪状态",
+                badgeText = "$readyGroups/${tools.size} 组",
+                badgeBg = if (readyGroups == tools.size) Palette.EMERALD_BG else Palette.AMBER_BG,
+                badgeFg = if (readyGroups == tools.size) Palette.EMERALD else Palette.AMBER,
+                showChevron = true
+            ) {
+                showToolsList = !showToolsList
+                refreshUi(force = true)
+            }
+        )
+        if (showToolsList) {
+            for (t in tools) {
+                val r = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(kit.dp(10), kit.dp(7), kit.dp(10), kit.dp(7))
+                    background = kit.shape(Palette.TERMINAL_BG, 9)
+                    addView(kit.icon(if (t.available) "ic_check_circle" else "ic_alert_triangle", 15, if (t.available) Palette.EMERALD else Palette.AMBER))
+                    val c = LinearLayout(this@Dashboard).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(kit.text(t.name, 13f, Palette.TEXT_PRIMARY, bold = true, mono = true))
+                        addView(kit.text(t.summary, 11.5f, Palette.TEXT_SECONDARY))
+                    }
+                    addView(c, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) })
+                }
+                extraCard.addView(r, kit.lpMatchWrap(6))
+            }
+        }
+        extraCard.addView(
+            kit.actionRow(
+                iconName = "ic_book",
+                iconTint = Palette.EMERALD,
+                iconBg = Palette.EMERALD_BG,
+                title = "新手使用引导",
+                subtitle = "重新查看权限配置向导与小米/Android 13+ 受限设置图解",
+                showChevron = true
+            ) {
+                showingOnboarding = true
+                refreshUi(force = true)
+            },
+            kit.lpMatchWrap(8)
+        )
+        extraCard.addView(
+            kit.text(
+                "安全底线：不开放 Shell、文件读写、APK 安装/卸载、强停应用与剪贴板读取；Manoe 自身界面始终受保护。",
+                11.5f, Palette.TEXT_MUTED
+            ),
+            kit.lpMatchWrap(10)
+        )
+        settingsColumn.addView(extraCard, kit.lpMatchWrap(12))
+    }
+
+    // -------------------------------------------------------------------------
+    // Page 4: First-Run Guided Onboarding Wizard
+    // -------------------------------------------------------------------------
+    private fun renderOnboardingPage(perms: PermissionStatus) {
+        onboardingColumn.removeAllViews()
+
+        val doneSteps = (if (perms.accessibility) 1 else 0) + (if (perms.notifications) 1 else 0)
+
+        // Top row: brand + skip
+        val top = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.icon("mark", 28, tint = null))
+            addView(
+                kit.text("Manoe", 19f, Palette.TEXT_PRIMARY, bold = true),
+                LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+            )
+            addView(kit.compactChipButton("跳过引导") {
+                agent.setOnboardingDone(true)
+                showingOnboarding = false
+                refreshUi(force = true)
+            })
+        }
+        onboardingColumn.addView(top, kit.lpMatchWrap(6))
+
+        // Progress bar
+        val progRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        val barTrack = FrameLayout(this).apply {
+            background = kit.shape(Palette.SURFACE_ALT, 6)
+            layoutParams = LinearLayout.LayoutParams(0, kit.dp(8), 1f)
+        }
+        val barFill = View(this).apply {
+            background = kit.shape(Palette.EMERALD, 6)
+            layoutParams = FrameLayout.LayoutParams(0, -1)
+        }
+        barTrack.addView(barFill)
+        barTrack.post {
+            val targetW = (barTrack.width * doneSteps / 2f).toInt()
+            barFill.layoutParams = FrameLayout.LayoutParams(maxOf(kit.dp(12), targetW), -1)
+        }
+        progRow.addView(barTrack)
+        progRow.addView(
+            kit.text("$doneSteps/2", 13f, Palette.EMERALD, bold = true, mono = true),
+            LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(10) }
+        )
+        onboardingColumn.addView(
+            kit.text(
+                if (perms.coreReady) "手机已准备好" else "先完成 2 项简单授权",
+                23f, Palette.TEXT_PRIMARY, bold = true
+            ),
+            kit.lpMatchWrap(18)
+        )
+        onboardingColumn.addView(progRow, kit.lpMatchWrap(10))
+
+        if (!perms.accessibility) {
+            // Step 1: Accessibility
+            val card = kit.card(Palette.SURFACE, Palette.BORDER_BRIGHT, 18, 18, 16)
+            card.addView(kit.iconBadge("ic_accessibility", Palette.EMERALD, Palette.EMERALD_BG, 48, 26))
+            card.addView(kit.text("第 1 步 · 让 Manoe 看懂并操作屏幕", 17f, Palette.TEXT_PRIMARY, bold = true), kit.lpMatchWrap(12))
+            card.addView(
+                kit.text("AI 需要通过无障碍服务读取界面控件并执行点击。密码框与敏感页面始终自动脱敏遮黑。", 13.5f, Palette.TEXT_SECONDARY),
+                kit.lpMatchWrap(6)
+            )
+            card.addView(
+                kit.terminalBox("① 打开系统无障碍设置\n② 找到「已下载的应用」\n③ 选择 Manoe 并打开开关"),
+                kit.lpMatchWrap(12)
+            )
+            card.addView(
+                kit.button("去开启无障碍服务", Palette.EMERALD, Palette.EMERALD_INK, "ic_accessibility", 0, 50, true) {
+                    openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                },
+                kit.lpMatchWrap(14)
+            )
+            card.addView(
+                kit.button(
+                    if (showRestrictedDiagram) "收起受限设置图解" else "提示「受限设置」？点这里看 3 步图解",
+                    Palette.SURFACE_ALT, Palette.AMBER, "ic_alert_triangle", Palette.BORDER_BRIGHT, 44, true
+                ) {
+                    showRestrictedDiagram = !showRestrictedDiagram
+                    refreshUi(force = true)
+                },
+                kit.lpMatchWrap(10)
+            )
+            if (showRestrictedDiagram) {
+                val diag = kit.card(Palette.TERMINAL_BG, Palette.AMBER, 14, 12, 12)
+                diag.addView(kit.text("Android 13+ / 小米 / 澎湃 OS 解除受限设置", 13f, Palette.AMBER, bold = true))
+                diag.addView(
+                    kit.text(
+                        "① 点击下方「打开应用详情」进入 Manoe 应用信息页\n" +
+                            "② 点击页面右上角「⋮」更多菜单 → 选择「允许受限设置」\n" +
+                            "③ 返回「无障碍设置」即可正常开启 Manoe",
+                        12.5f, Palette.TEXT_PRIMARY
+                    ),
+                    kit.lpMatchWrap(6)
+                )
+                diag.addView(
+                    kit.button("打开应用详情", Palette.AMBER_BG, Palette.AMBER, "ic_settings", Palette.AMBER, 42, true) {
+                        openSettings(appDetailsIntent())
+                    },
+                    kit.lpMatchWrap(10)
+                )
+                card.addView(diag, kit.lpMatchWrap(10))
+            }
+            card.addView(
+                kit.text("开启后切回 Manoe，将自动检测并进入下一步。", 12f, Palette.TEXT_MUTED).apply { gravity = Gravity.CENTER },
+                kit.lpMatchWrap(10)
+            )
+            onboardingColumn.addView(card, kit.lpMatchWrap(16))
+        } else if (!perms.notifications) {
+            // Step 2: Notifications
+            val card = kit.card(Palette.SURFACE, Palette.BORDER_BRIGHT, 18, 18, 16)
+            card.addView(kit.iconBadge("ic_bell", Palette.EMERALD, Palette.EMERALD_BG, 48, 26))
+            card.addView(kit.text("第 2 步 · 随时从通知栏一键叫停", 17f, Palette.TEXT_PRIMARY, bold = true), kit.lpMatchWrap(12))
+            card.addView(
+                kit.text("无障碍服务已连接 ✓\n开启通知后，任务或 MCP 运行期间状态栏会常驻紧急「立即停止」按钮，同时防止后台服务被系统冻结。", 13.5f, Palette.TEXT_SECONDARY),
+                kit.lpMatchWrap(6)
+            )
+            card.addView(
+                kit.button("开启前台通知权限", Palette.EMERALD, Palette.EMERALD_INK, "ic_bell", 0, 50, true) {
+                    notificationSettings()
+                },
+                kit.lpMatchWrap(16)
+            )
+            onboardingColumn.addView(card, kit.lpMatchWrap(16))
+        } else {
+            // Ready! Dual-mode launch choices
+            val okCard = kit.card(Palette.EMERALD_BG, Palette.EMERALD_DARK, 16, 14, 14)
+            val okRow = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(kit.icon("ic_check_circle", 24, Palette.EMERALD))
+                addView(
+                    kit.text("无障碍与前台通知均已就绪，选一种方式开始使用：", 14f, Palette.TEXT_PRIMARY, bold = true),
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(10) }
+                )
+            }
+            okCard.addView(okRow)
+            onboardingColumn.addView(okCard, kit.lpMatchWrap(14))
+
+            // Option A: Autonomous AI Tasks
+            val aiCard = kit.card(Palette.SURFACE, Palette.EMERALD_DARK, 16, 16, 14)
+            aiCard.addView(kit.iconBadge("ic_sparkles", Palette.EMERALD, Palette.EMERALD_BG, 40, 20))
+            aiCard.addView(kit.text("方式 A · 让手机自主完成任务（推荐）", 16f, Palette.TEXT_PRIMARY, bold = true), kit.lpMatchWrap(10))
+            aiCard.addView(
+                kit.text("填入任意 OpenAI 兼容模型 API，无需电脑或其他客户端，直接在手机输入需求即可自主执行。", 13f, Palette.TEXT_SECONDARY),
+                kit.lpMatchWrap(4)
+            )
+            aiCard.addView(
+                kit.button("配置模型并进入任务页", Palette.EMERALD, Palette.EMERALD_INK, "ic_sparkles", 0, 48, true) {
+                    agent.setOnboardingDone(true)
+                    showingOnboarding = false
+                    activeTab = Tab.TASK
+                    refreshUi(force = true)
+                    if (!agent.llmConfig.isConfigured) showLlmConfigDialog()
+                },
+                kit.lpMatchWrap(12)
+            )
+            onboardingColumn.addView(aiCard, kit.lpMatchWrap(12))
+
+            // Option B: External Agent via MCP
+            val mcpCard = kit.card(Palette.SURFACE, Palette.BORDER_BRIGHT, 16, 16, 14)
+            mcpCard.addView(kit.iconBadge("ic_link", Palette.AI_BLUE, Palette.AI_BLUE_BG, 40, 20))
+            mcpCard.addView(kit.text("方式 B · 连接已有的 AI Agent（MCP）", 16f, Palette.TEXT_PRIMARY, bold = true), kit.lpMatchWrap(10))
+            mcpCard.addView(
+                kit.text("启动本机 MCP 内核，一键复制配置 Prompt 接入手机本机 dsh / Termux 或局域网电脑端 Agent。", 13f, Palette.TEXT_SECONDARY),
+                kit.lpMatchWrap(4)
+            )
+            mcpCard.addView(
+                kit.button("前往 MCP 连接页", Palette.AI_BLUE_BG, Palette.AI_BLUE, "ic_link", Palette.AI_BLUE, 48, true) {
+                    agent.setOnboardingDone(true)
+                    showingOnboarding = false
+                    activeTab = Tab.CONNECT
+                    refreshUi(force = true)
+                },
+                kit.lpMatchWrap(12)
+            )
+            onboardingColumn.addView(mcpCard, kit.lpMatchWrap(12))
+
+            // Optional battery tip
+            if (!perms.batteryUnrestricted) {
+                onboardingColumn.addView(
+                    kit.actionRow(
+                        iconName = "ic_battery",
+                        iconTint = Palette.AMBER,
+                        iconBg = Palette.AMBER_BG,
+                        title = "推荐：关闭电池优化（可稍后设置）",
+                        subtitle = "避免息屏后系统冻结本地 MCP 服务",
+                        badgeText = "可选",
+                        badgeBg = Palette.AMBER_BG,
+                        badgeFg = Palette.AMBER
+                    ) { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetailsIntent()) },
+                    kit.lpMatchWrap(12)
+                )
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Dialogs (Dark Workbench Styled, FLAG_SECURE)
+    // -------------------------------------------------------------------------
+    private fun showKeyActionsDialog(key: ApiKeyRecord) {
+        lateinit var dialog: AlertDialog
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(20), kit.dp(14), kit.dp(20), kit.dp(8))
+            addView(
+                kit.button("复制 Token", Palette.EMERALD, Palette.EMERALD_INK, "ic_key", 0, 48, true) {
+                    copyText("${key.name} Token", key.token)
+                    dialog.dismiss()
+                },
+                kit.lpMatchWrap(0)
+            )
+            addView(
+                kit.button("复制 Agent 配置 Prompt", Palette.EMERALD_BG, Palette.EMERALD, "ic_sparkles", Palette.EMERALD_DARK, 48, true) {
+                    copyText("${key.name} Agent 配置 Prompt", agent.buildAgentConfigPrompt(key))
+                    dialog.dismiss()
+                },
+                kit.lpMatchWrap(10)
+            )
+            addView(
+                kit.button("吊销密钥", Palette.CRIMSON_BG, Palette.CRIMSON, "ic_stop", Palette.CRIMSON, 48, true) {
+                    dialog.dismiss()
+                    confirm("吊销密钥「${key.name}」？", "使用该密钥的客户端将立即失去访问权限。", "确认吊销") {
+                        agent.revokeApiKey(key.id)
+                    }
+                },
+                kit.lpMatchWrap(10)
+            )
+        }
+        dialog = AlertDialog.Builder(this)
+            .setTitle("${key.name} · ${key.prefix}")
+            .setView(box)
+            .setNegativeButton("关闭", null)
+            .create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+    }
+
+    private fun showCreateKeyDialog() {
+        val input = kit.inputField("客户端名称（如 dsh / claude / cursor）", 48)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(20), kit.dp(10), kit.dp(20), kit.dp(4))
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("新建 MCP API 密钥")
+            .setMessage("为每个接入的客户端分配独立密钥，便于审计和单独吊销。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("创建") { _, _ ->
+                val created = agent.createApiKey(input.text.toString())
+                showKeyActionsDialog(created)
+            }
+            .create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
+    }
+
+    private fun showPortDialog() {
+        val cfg = agent.config
+        val input = kit.inputField("端口号 (1024-65535)", 5).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setText(cfg.port.toString())
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(20), kit.dp(10), kit.dp(20), kit.dp(4))
+            addView(input)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("修改监听端口")
+            .setMessage("默认 18080，重启 MCP 服务后生效。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val p = input.text.toString().trim().toIntOrNull()
+                if (p == null || p !in 1024..65535) {
+                    Toast.makeText(this, "请输入 1024..65535 的端口", Toast.LENGTH_SHORT).show()
+                } else {
+                    agent.updateConfig(cfg.copy(port = p))
+                }
+            }
+            .create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
+    }
+
+    private fun showLlmConfigDialog() {
+        val cur = agent.llmConfig
+        val urlField = kit.inputField("Base URL（如 https://api.openai.com/v1）", 512).apply {
+            setText(cur.baseUrl)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        val keyField = kit.inputField("API Key（本地 Ollama 可留空）", 512).apply {
+            setText(cur.apiKey)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        val modelField = kit.inputField("模型名称（如 gpt-4o-mini / qwen-vl-max）", 128).apply {
+            setText(cur.model)
+        }
+        val stepsField = kit.inputField("最大步数（0 或留空为无限制）", 4).apply {
+            inputType = InputType.TYPE_CLASS_NUMBER
+            if (cur.maxSteps > 0) setText(cur.maxSteps.toString())
+        }
+        val visionCheck = CheckBox(this).apply {
+            text = "启用多模态视觉（发送屏幕截图给模型）"
+            setTextColor(Palette.TEXT_PRIMARY)
+            isChecked = cur.vision
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(kit.dp(20), kit.dp(10), kit.dp(20), kit.dp(4))
+            addView(urlField, kit.lpMatchWrap(4))
+            addView(keyField, kit.lpMatchWrap(8))
+            addView(modelField, kit.lpMatchWrap(8))
+            addView(stepsField, kit.lpMatchWrap(8))
+            addView(visionCheck, kit.lpMatchWrap(8))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("配置模型 API（OpenAI 兼容）")
+            .setMessage("支持 OpenAI、DeepSeek、通义千问、OpenRouter、Ollama 等。密钥经 Android Keystore 加密保存。")
+            .setView(box)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("保存") { _, _ ->
+                val url = urlField.text.toString().trim()
+                val model = modelField.text.toString().trim()
+                val steps = stepsField.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
+                if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+                    Toast.makeText(this, "Base URL 需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
+                    return@setPositiveButton
+                }
+                agent.updateLlmConfig(
+                    LlmConfig(
+                        baseUrl = url,
+                        apiKey = keyField.text.toString().trim(),
+                        model = model,
+                        vision = visionCheck.isChecked,
+                        maxSteps = steps
+                    )
+                )
+            }
+            .create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
+    }
+
+    // -------------------------------------------------------------------------
+    // Helpers
+    // -------------------------------------------------------------------------
     private fun copyText(label: String, text: String) {
-        val cm = getSystemService(ClipboardManager::class.java)
-        cm.setPrimaryClip(ClipData.newPlainText(label, text))
+        getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText(label, text))
         Toast.makeText(this, "已复制：$label", Toast.LENGTH_SHORT).show()
     }
 
@@ -313,26 +1527,26 @@ class Dashboard : Activity() {
     }
 
     private fun policyLabel(policy: SecurityPolicy) = when (policy) {
-        SecurityPolicy.STRICT -> "strict · 严格模式（主力机默认）"
-        SecurityPolicy.BALANCED -> "balanced · 平衡模式（推荐）"
+        SecurityPolicy.STRICT -> "strict · 严格模式"
+        SecurityPolicy.BALANCED -> "balanced · 平衡模式"
         SecurityPolicy.FULL_ACCESS -> "full-access · 完全控制"
     }
 
     private fun policyDetailBox(policy: SecurityPolicy): Pair<String, String> = when (policy) {
         SecurityPolicy.STRICT -> "当前策略详情 · strict（严格模式）" to (
             "· 适用场景：日常主力机，最高隐私保护\n" +
-                "· 放行范围：常规第三方应用；解锁状态下放行 home 脱困\n" +
-                "· 严格拦截：锁屏、系统设置/权限/支付等受保护包、通知栏、敏感词页面、叠加浮层、密码框与 DroidBox 自身界面"
+                "· 放行范围：常规第三方应用；解锁态放行 home 脱困\n" +
+                "· 严格拦截：锁屏、系统设置/权限/支付页、通知栏、敏感词、叠加浮层、密码框与 Manoe 自身界面"
             )
         SecurityPolicy.BALANCED -> "当前策略详情 · balanced（平衡模式）" to (
             "· 适用场景：日常主力机或常用机的自动化任务（推荐）\n" +
                 "· 放行范围：常规应用、桌面与通知栏读取、常规非全屏浮层，以及 home / back 脱困\n" +
-                "· 严格拦截：锁屏、权限/安装器/支付等受保护包、明确敏感授权弹窗、密码框脱敏遮黑与 DroidBox 自身界面"
+                "· 严格拦截：锁屏、权限/安装器/支付页、明确敏感授权弹窗、密码遮黑与 Manoe 自身界面"
             )
         SecurityPolicy.FULL_ACCESS -> "当前策略详情 · full-access（完全控制）" to (
-            "· 适用场景：专用测试机或完全受控环境，需要操作设置页/系统弹窗等场景\n" +
-                "· 放行范围：跳过应用包名黑名单、敏感词检查与叠加窗拦截，放行全部系统按键\n" +
-                "· 仍保留底线：锁屏基础校验、密码字段自动脱敏遮黑、以及 DroidBox 自身界面防操控保护"
+            "· 适用场景：受控或专用设备，需操作设置页与系统弹窗\n" +
+                "· 放行范围：跳过包名黑名单、敏感词与叠加窗拦截，放行全部系统按键，并允许在 Manoe 界面截屏\n" +
+                "· 仍保留底线：锁屏校验、密码字段脱敏遮黑，以及禁止点击/读取 Manoe 自身设置与密钥弹窗"
             )
     }
 
@@ -341,572 +1555,11 @@ class Dashboard : Activity() {
         if (next == SecurityPolicy.FULL_ACCESS) {
             confirm(
                 "开启完全控制（full-access）？",
-                "full-access 会跳过包名黑名单、敏感词与叠加窗拦截，允许操作设置页与系统弹窗。\n\n仍保留底线：锁屏校验、密码字段脱敏遮黑与 DroidBox 自身保护。\n\n请仅在受控或专用设备上开启。",
+                "full-access 会跳过包名黑名单、敏感词与叠加窗拦截，允许操作设置页与系统弹窗。\n\n仍保留底线：锁屏校验、密码字段脱敏遮黑与 Manoe 自身保护。\n\n请仅在受控或专用设备上开启。",
                 "确认开启 full-access"
             ) { agent.setPolicy(SecurityPolicy.FULL_ACCESS) }
         } else {
             agent.setPolicy(next)
-        }
-    }
-
-    private fun showPortDialog() {
-        val cfg = agent.config
-        val input = inputField("端口号 (1024-65535)", 5).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            setText(cfg.port.toString())
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("修改监听端口")
-            .setMessage("默认 18080，重启 MCP 服务后生效。")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                val p = input.text.toString().trim().toIntOrNull()
-                if (p == null || p !in 1024..65535) {
-                    Toast.makeText(this, "请输入 1024..65535 的端口", Toast.LENGTH_SHORT).show()
-                } else {
-                    agent.updateConfig(cfg.copy(port = p))
-                }
-            }
-            .create().apply {
-                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                show()
-            }
-    }
-
-    private fun showCreateKeyDialog() {
-        val input = inputField("客户端名称（如 dsh / claude / cursor）", 48)
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-            addView(input)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("新建 MCP API 密钥")
-            .setMessage("为每个接入的客户端分配独立密钥，便于审计和单独吊销。")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("创建") { _, _ ->
-                val created = agent.createApiKey(input.text.toString())
-                showKeyActionsDialog(created)
-            }
-            .create().apply {
-                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                show()
-            }
-    }
-
-    private fun showKeyActionsDialog(key: ApiKeyRecord) {
-        lateinit var dialog: AlertDialog
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(12), dp(20), dp(8))
-            addView(
-                makeButton("复制 Token", teal, white, true, 0) {
-                    copyText("${key.name} Token", key.token)
-                    dialog.dismiss()
-                },
-                LinearLayout.LayoutParams(-1, -2)
-            )
-            addView(
-                makeButton("复制 Agent 配置 Prompt", tealSoft, teal, true, 0) {
-                    copyText("${key.name} Agent 配置 Prompt", agent.buildAgentConfigPrompt(key))
-                    dialog.dismiss()
-                },
-                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
-            )
-            addView(
-                makeButton("吊销密钥", dangerSoft, danger, true, danger) {
-                    dialog.dismiss()
-                    confirm("吊销密钥「${key.name}」？", "使用该密钥的客户端将立即失去访问权限。", "确认吊销") {
-                        agent.revokeApiKey(key.id)
-                    }
-                },
-                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) }
-            )
-        }
-        dialog = AlertDialog.Builder(this)
-            .setTitle("${key.name} · ${key.prefix}")
-            .setView(box)
-            .setNegativeButton("关闭", null)
-            .create()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-    }
-
-    private fun showLlmConfigDialog() {
-        val cur = agent.llmConfig
-        val urlField = inputField("Base URL（如 https://api.openai.com/v1）", 512).apply {
-            setText(cur.baseUrl)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-        }
-        val keyField = inputField("API Key（本地 Ollama 可留空）", 512).apply {
-            setText(cur.apiKey)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        val modelField = inputField("模型名称（如 gpt-4o-mini / qwen-vl-max）", 128).apply {
-            setText(cur.model)
-        }
-        val stepsField = inputField("最大步数（0 或留空为无限制）", 4).apply {
-            inputType = InputType.TYPE_CLASS_NUMBER
-            if (cur.maxSteps > 0) setText(cur.maxSteps.toString())
-        }
-        val visionCheck = CheckBox(this).apply {
-            text = "启用多模态视觉（自动向支持看图的模型发送截图）"
-            isChecked = cur.vision
-        }
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(8), dp(20), dp(4))
-            addView(urlField, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
-            addView(keyField, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            addView(modelField, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            addView(stepsField, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            addView(visionCheck, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        }
-        AlertDialog.Builder(this)
-            .setTitle("配置模型 API（OpenAI 兼容）")
-            .setMessage("支持 OpenAI、DeepSeek、通义千问、OpenRouter、Ollama 等。密钥由 Android Keystore 加密保存。")
-            .setView(box)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("保存") { _, _ ->
-                val url = urlField.text.toString().trim()
-                val model = modelField.text.toString().trim()
-                val steps = stepsField.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
-                if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
-                    Toast.makeText(this, "Base URL 需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
-                }
-                agent.updateLlmConfig(
-                    LlmConfig(
-                        baseUrl = url,
-                        apiKey = keyField.text.toString().trim(),
-                        model = model,
-                        vision = visionCheck.isChecked,
-                        maxSteps = steps
-                    )
-                )
-            }
-            .create().apply {
-                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                show()
-            }
-    }
-
-    private fun render() {
-        (taskInput.parent as? LinearLayout)?.removeView(taskInput)
-        rootColumn.removeAllViews()
-
-        val active = agent.running
-        val perms = permissionStatus()
-        val policy = agent.policy
-        val cfg = agent.config
-
-        // Header Row
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val brandCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        brandCol.addView(TextView(this).apply {
-            text = "DroidBox"
-            textSize = 22f
-            setTextColor(ink)
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        brandCol.addView(TextView(this).apply {
-            text = "Agent 手机操控 · v${McpEngine.VERSION}"
-            textSize = 12f
-            setTextColor(muted)
-        })
-        header.addView(brandCol, LinearLayout.LayoutParams(0, -2, 1f))
-        val statusBadge = when {
-            agent.harnessRunning -> badgeView("● AI 执行中", blueSoft, blue)
-            active -> badgeView("● 运行中 :${agent.boundPort}", tealSoft, teal)
-            else -> badgeView("○ 已停止", slateSoft, muted)
-        }
-        header.addView(statusBadge)
-        rootColumn.addView(header, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-
-        // Hero Control Card
-        card(12) {
-            val chips = LinearLayout(this@Dashboard).apply { orientation = LinearLayout.HORIZONTAL }
-            chips.addView(
-                badgeView(
-                    if (perms.accessibility) "✓ 无障碍已连" else "✗ 无障碍未开",
-                    if (perms.accessibility) tealSoft else dangerSoft,
-                    if (perms.accessibility) teal else danger
-                )
-            )
-            chips.addView(
-                badgeView(
-                    if (perms.notifications) "✓ 通知已开" else "✗ 通知未开",
-                    if (perms.notifications) tealSoft else dangerSoft,
-                    if (perms.notifications) teal else danger
-                ),
-                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) }
-            )
-            chips.addView(
-                badgeView(
-                    "策略: ${policy.wire}",
-                    if (policy == SecurityPolicy.FULL_ACCESS) warnSoft else slateSoft,
-                    if (policy == SecurityPolicy.FULL_ACCESS) warn else ink
-                ),
-                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(6) }
-            )
-            addView(chips)
-
-            if (active) {
-                primaryButton("停止 MCP 服务", danger, top = 12) { agent.stop() }
-            } else {
-                primaryButton("启动 MCP 服务", teal, enabled = perms.notifications, top = 12) { agent.start() }
-            }
-            val statusHint = when {
-                !perms.coreReady -> "尚缺权限：${perms.missingCore.joinToString("、")}（前往「权限与工具」开启）"
-                agent.message.isNotBlank() -> agent.message
-                active -> "本机 127.0.0.1:${agent.boundPort} 与局域网均可直连"
-                else -> "点击上方按钮在手机本地启动 MCP 服务器"
-            }
-            addView(TextView(this@Dashboard).apply {
-                text = statusHint
-                textSize = 12.5f
-                setTextColor(if (!perms.coreReady) danger else muted)
-                if (!perms.coreReady) setTypeface(typeface, Typeface.BOLD)
-                setSingleLine(true)
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-        }
-
-        // Segmented 4-Tab Bar
-        val tabBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = shape(cardBg, 12, cardBorder, 1)
-            setPadding(dp(4), dp(4), dp(4), dp(4))
-        }
-        for (tab in Tab.entries) {
-            val selected = tab == activeTab
-            val tv = TextView(this).apply {
-                text = tab.label
-                textSize = 13f
-                gravity = Gravity.CENTER
-                setTextColor(if (selected) white else muted)
-                if (selected) setTypeface(typeface, Typeface.BOLD)
-                background = if (selected) shape(teal, 9) else null
-                setPadding(dp(4), dp(9), dp(4), dp(9))
-                setOnClickListener {
-                    if (activeTab != tab) {
-                        activeTab = tab
-                        render()
-                    }
-                }
-            }
-            tabBar.addView(tv, LinearLayout.LayoutParams(0, -2, 1f))
-        }
-        rootColumn.addView(tabBar, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
-
-        // Tab Content
-        when (activeTab) {
-            Tab.OVERVIEW -> renderOverviewTab(cfg, perms)
-            Tab.AI -> renderAiTab(perms)
-            Tab.CONFIG -> renderConfigTab(active, cfg, policy)
-            Tab.TOOLS -> renderToolsTab(perms, policy)
-        }
-    }
-
-    private fun renderOverviewTab(cfg: ServerConfig, perms: PermissionStatus) {
-        val lanIps = agent.lanAddresses()
-
-        card(12) {
-            title("Streamable HTTP 接入地址")
-            body("手机本地 Harness（如 dsh / Termux）与局域网电脑 Agent 均可直连，无需电脑端后端。", muted, 12.5f, 4)
-            val endpointText = buildString {
-                append("本机回环 (dsh / Termux)\n  ${agent.loopbackUrl()}\n")
-                if (cfg.bindAll) {
-                    append("局域网直连 (电脑 Agent)\n")
-                    if (lanIps.isEmpty()) append("  未检测到 Wi-Fi IP")
-                    else lanIps.forEachIndexed { idx, ip ->
-                        if (idx > 0) append('\n')
-                        append("  http://$ip:${agent.boundPort}/mcp")
-                    }
-                } else {
-                    append("局域网直连\n  已关闭（仅监听 127.0.0.1）")
-                }
-                append("\n鉴权\n  Authorization: Bearer <API Key>")
-            }
-            terminal(endpointText, 10)
-        }
-
-        card(12) {
-            title("首次使用指南")
-            val step1Done = perms.coreReady
-            val step2Done = agent.running
-            body(
-                if (step1Done) "✓ 1. 开启必需权限（已完成）" else "1. 开启必需权限",
-                if (step1Done) teal else ink, 13.5f, 8, true
-            )
-            body(
-                "前往「权限与工具」开启无障碍服务与前台通知（Android 13+ 或小米手机如提示受限，先点「打开应用详情」→ 右上角允许受限设置），建议关闭电池优化防止后台冻结。",
-                muted, 12.5f, 2
-            )
-            body(
-                if (step2Done) "✓ 2. 选择安全策略并启动服务（运行中）" else "2. 选择安全策略并启动服务",
-                if (step2Done) teal else ink, 13.5f, 10, true
-            )
-            body(
-                "在「密钥与设置」选择策略（主力机用 strict，日常自动化推荐 balanced，全权操控可选 full-access），然后点击顶部「启动 MCP 服务」。",
-                muted, 12.5f, 2
-            )
-            body("3. 连接 AI 助手或直接运行任务", ink, 13.5f, 10, true)
-            body(
-                "· 连接外部 Agent（电脑 / 手机 dsh）：在「密钥与设置」点击密钥 →「复制 Agent 配置 Prompt」发给 AI 即可自动接入。\n" +
-                    "· 免外部客户端：切到「AI 任务」填入任意 OpenAI 兼容模型 API，直接输入自然语言任务自主操控手机。",
-                muted, 12.5f, 2
-            )
-            buttonRow(
-                10,
-                listOf(
-                    Triple(if (step1Done) "查看权限与工具" else "第 1 步：去开权限", if (step1Done) slateSoft else teal) {
-                        activeTab = Tab.TOOLS
-                        render()
-                    },
-                    Triple("去复制密钥 / 配置", slateSoft) {
-                        activeTab = Tab.CONFIG
-                        render()
-                    }
-                )
-            )
-        }
-
-        val logs = agent.recentCalls()
-        card(12) {
-            title("最近 MCP 调用日志")
-            if (logs.isEmpty()) {
-                body("尚无调用记录。启动服务并用 dsh 或电脑 Agent 连接后将实时显示。", muted, 13f, 6)
-            } else {
-                val text = logs.take(10).joinToString("\n") { c ->
-                    val st = if (c.ok) "✓" else "✗"
-                    "[${timeFmt.format(Date(c.timestampMs))}] $st ${c.tool} · ${c.keyName} · ${c.durationMs}ms"
-                }
-                terminal(text, 8)
-            }
-        }
-    }
-
-    private fun renderAiTab(perms: PermissionStatus) {
-        val llm = agent.llmConfig
-        card(12) {
-            val row = LinearLayout(this@Dashboard).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            val infoCol = LinearLayout(this@Dashboard).apply { orientation = LinearLayout.VERTICAL }
-            infoCol.title("内置 AI 执行器（OpenAI 兼容）")
-            if (llm.isConfigured) {
-                val stepInfo = if (llm.maxSteps == 0) "不限步数" else "上限 ${llm.maxSteps} 步"
-                infoCol.body(
-                    "${llm.model} · ${if (llm.vision) "多模态视觉开" else "仅控件树"} · $stepInfo",
-                    teal, 12.5f, 3, true
-                )
-            } else {
-                infoCol.body("填入模型 API，免外部客户端直接自主控机", muted, 12.5f, 3)
-            }
-            row.addView(infoCol, LinearLayout.LayoutParams(0, -2, 1f))
-            row.addView(
-                makeButton(if (llm.isConfigured) "修改 API" else "配置 API", slateSoft, blue, !agent.harnessRunning, cardBorder) {
-                    showLlmConfigDialog()
-                },
-                LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) }
-            )
-            addView(row)
-        }
-
-        card(12) {
-            title("下达自主任务")
-            addView(taskInput, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
-            if (agent.harnessRunning) {
-                primaryButton("停止 AI 任务", danger, top = 10) { agent.stopHarness() }
-            } else {
-                primaryButton(
-                    "执行 AI 任务（切回后台自动操控）",
-                    blue,
-                    enabled = perms.accessibility && llm.isConfigured,
-                    top = 10
-                ) {
-                    val goal = taskInput.text.toString().trim()
-                    if (goal.isEmpty()) {
-                        Toast.makeText(this@Dashboard, "请先输入任务内容", Toast.LENGTH_SHORT).show()
-                    } else {
-                        agent.runHarnessTask(goal)
-                        moveTaskToBack(true)
-                    }
-                }
-            }
-            if (!perms.accessibility) {
-                body("请先在「权限与工具」中开启无障碍服务。", danger, 12.5f, 6)
-            }
-        }
-
-        val steps = agent.recentHarnessSteps()
-        card(12) {
-            title("任务执行轨迹")
-            if (steps.isEmpty()) {
-                body("任务开始后，每一步决策与 MCP 工具调用会实时记录在这里。", muted, 13f, 6)
-            } else {
-                val trace = steps.take(12).reversed().joinToString("\n") { s ->
-                    val icon = when (s.kind) {
-                        "tool" -> "⚙"
-                        "done" -> "✓"
-                        "error" -> "✗"
-                        else -> "·"
-                    }
-                    "$icon ${s.summary}"
-                }
-                terminal(trace, 8)
-            }
-        }
-    }
-
-    private fun renderConfigTab(active: Boolean, cfg: ServerConfig, policy: SecurityPolicy) {
-        val keys = agent.keyManager.list()
-        card(12) {
-            title("API 密钥管理（${keys.size} 把）")
-            body("所有 MCP 请求强制验证 Bearer Token，密钥经 Android Keystore AES-256-GCM 加密存储。", muted, 12.5f, 4)
-            for (k in keys) {
-                val used = if (k.lastUsed > 0L) "最近 ${timeFmt.format(Date(k.lastUsed))}" else "未使用"
-                softButton("🔑 ${k.name} · ${k.prefix} ($used)", white, ink, top = 8) {
-                    showKeyActionsDialog(k)
-                }
-            }
-            primaryButton("+ 创建新 API 密钥", teal, top = 10) { showCreateKeyDialog() }
-        }
-
-        card(12) {
-            title("服务与网络设置")
-            if (active) {
-                body("服务运行中已锁定配置，请先在顶部停止 MCP 服务后再修改。", warn, 13f, 6, true)
-                body(
-                    "端口：${cfg.port} · 监听：${cfg.bindHost}\n" +
-                        "息屏保持：${if (cfg.keepOnLock) "开" else "关"} · 开机/恢复自启：${if (cfg.autoStart) "开" else "关"}",
-                    muted, 13f, 6
-                )
-            } else {
-                softButton("监听端口：${cfg.port}（点击修改）", white, ink, top = 8) { showPortDialog() }
-                softButton(
-                    if (cfg.bindAll) "● 监听范围：本机 + 局域网 (0.0.0.0 · 默认)" else "○ 监听范围：仅本机回环 (127.0.0.1)",
-                    if (cfg.bindAll) tealSoft else white,
-                    if (cfg.bindAll) teal else ink,
-                    top = 8
-                ) { agent.updateConfig(cfg.copy(bindAll = !cfg.bindAll)) }
-                softButton(
-                    if (cfg.keepOnLock) "● 息屏保持运行：已开启（锁屏态仍拦截操作）" else "○ 息屏保持运行：已关闭",
-                    if (cfg.keepOnLock) tealSoft else white,
-                    if (cfg.keepOnLock) teal else ink,
-                    top = 8
-                ) { agent.updateConfig(cfg.copy(keepOnLock = !cfg.keepOnLock)) }
-                softButton(
-                    if (cfg.autoStart) "● 开机 / 无障碍恢复自动启动：已开启" else "○ 开机 / 无障碍恢复自动启动：已关闭",
-                    if (cfg.autoStart) tealSoft else white,
-                    if (cfg.autoStart) teal else ink,
-                    top = 8
-                ) { agent.updateConfig(cfg.copy(autoStart = !cfg.autoStart)) }
-            }
-        }
-
-        card(12) {
-            title("安全策略（仅本机可改 · MCP 不可修改）")
-            if (!active && !agent.harnessRunning) {
-                for (p in SecurityPolicy.entries) {
-                    val selected = p == policy
-                    val bg = when {
-                        selected && p == SecurityPolicy.FULL_ACCESS -> danger
-                        selected -> teal
-                        else -> white
-                    }
-                    val fg = if (selected) white else ink
-                    addView(
-                        makeButton((if (selected) "● " else "○ ") + policyLabel(p), bg, fg, true, if (selected) 0 else cardBorder) {
-                            selectPolicy(p)
-                        },
-                        LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) }
-                    )
-                }
-            } else {
-                body("当前生效：${policyLabel(policy)}（停止服务后可切换）", ink, 13f, 6, true)
-            }
-            val (detailTitle, detailBody) = policyDetailBox(policy)
-            val isFull = policy == SecurityPolicy.FULL_ACCESS
-            val detailBox = LinearLayout(this@Dashboard).apply {
-                orientation = LinearLayout.VERTICAL
-                background = shape(
-                    if (isFull) dangerSoft else tealSoft,
-                    10,
-                    if (isFull) danger else teal,
-                    1
-                )
-                setPadding(dp(12), dp(10), dp(12), dp(10))
-                addView(TextView(this@Dashboard).apply {
-                    text = detailTitle
-                    textSize = 13f
-                    setTextColor(if (isFull) danger else teal)
-                    setTypeface(typeface, Typeface.BOLD)
-                })
-                addView(TextView(this@Dashboard).apply {
-                    text = detailBody
-                    textSize = 12.5f
-                    setTextColor(ink)
-                    setLineSpacing(0f, 1.24f)
-                }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
-            }
-            addView(detailBox, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
-        }
-    }
-
-    private fun renderToolsTab(perms: PermissionStatus, policy: SecurityPolicy) {
-        val coreCount = (if (perms.accessibility) 1 else 0) + (if (perms.notifications) 1 else 0)
-        card(12) {
-            title("权限状态与引导（$coreCount/2 必需）")
-            softButton(
-                if (perms.accessibility) "✓ 无障碍服务 · 已连接（必需）" else "✗ 无障碍服务 · 未开启（点击前往开启）",
-                if (perms.accessibility) tealSoft else dangerSoft,
-                if (perms.accessibility) teal else danger,
-                top = 8
-            ) { openSettings(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-            softButton(
-                if (perms.notifications) "✓ 前台通知 · 已开启（必需）" else "✗ 前台通知 · 未开启（点击前往开启）",
-                if (perms.notifications) tealSoft else dangerSoft,
-                if (perms.notifications) teal else danger,
-                top = 8
-            ) { notificationSettings() }
-            softButton(
-                if (perms.batteryUnrestricted) "✓ 电池优化 · 已无限制（推荐）" else "○ 电池优化 · 建议关闭（防后台冻结 HTTP 服务）",
-                if (perms.batteryUnrestricted) tealSoft else slateSoft,
-                if (perms.batteryUnrestricted) teal else ink,
-                top = 8
-            ) { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetailsIntent()) }
-            if (!perms.accessibility || !perms.batteryUnrestricted) {
-                body("Android 13+ 或小米/MIUI 若提示「受限设置」或后台无法启动应用，请点击下方进入应用详情，打开「允许受限设置」「自启动」「后台弹出界面」。", muted, 12.5f, 8)
-                softButton("打开应用详情（受限设置 / 后台权限）", white, teal, top = 8) {
-                    openSettings(appDetailsIntent())
-                }
-            }
-        }
-
-        val tools = evaluateTools(perms, policy, Build.VERSION.SDK_INT)
-        val ready = tools.count { it.available }
-        card(12) {
-            title("内置 12 个 MCP 工具（$ready/${tools.size} 组就绪）")
-            for (t in tools) {
-                val mark = if (t.available) "●" else "○"
-                val suffix = if (t.available) "" else " [${t.requirement}]"
-                body("$mark ${t.name}$suffix", if (t.available) ink else muted, 13.5f, 8, true)
-                body("   ${t.summary}", muted, 12.5f, 2)
-            }
-            body("安全红线：不开放 Shell 执行、文件读写、APK 安装/卸载、强制停止应用与剪贴板读取，且始终保护 DroidBox 自身界面。", muted, 12f, 10)
         }
     }
 }

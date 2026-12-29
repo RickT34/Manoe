@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import java.security.SecureRandom
 import java.util.Base64

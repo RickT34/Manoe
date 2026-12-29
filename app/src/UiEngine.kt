@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import org.w3c.dom.Document
 import org.w3c.dom.Element
@@ -295,7 +295,7 @@ internal object UiEngine {
         return if (idx in nodes.indices) listOf(nodes[idx]) else emptyList()
     }
 
-    fun singleCenter(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): Pair<Int, Int> {
+    fun singleNode(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): UiNode {
         val found = match(tree, selector, xpath)
         if (found.size != 1) {
             throw UiEngineError(
@@ -306,7 +306,12 @@ internal object UiEngine {
         if (found[0].attr("enabled") == "false") {
             throw UiEngineError("target_disabled", "target disabled")
         }
-        return found[0].bounds.centerX to found[0].bounds.centerY
+        return found[0]
+    }
+
+    fun singleCenter(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): Pair<Int, Int> {
+        val node = singleNode(tree, selector, xpath)
+        return node.bounds.centerX to node.bounds.centerY
     }
 
     data class ControlSignature(val box: Box, val signatures: List<String>)

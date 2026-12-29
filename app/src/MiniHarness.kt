@@ -1,10 +1,57 @@
-package io.droidbox.agent
+package io.manoe.agent
 
+import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
+import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
+
+internal object ThoughtSummarizer {
+    private val BLANK_SPLIT = Regex("\\n\\s*\\n+")
+    private val HEADING_OR_BOLD_START = Regex("(?m)^(?=#{1,6}\\s+|\\*\\*[^*\\n]{2,64}\\*\\*\\s*$)")
+    private val LIST_PREFIX = Regex("^(?:[-*•·]+\\s+|\\d+[.)、]\\s+)")
+    private val MD_NOISE = Regex("[#*`>]+")
+    private val MULTI_SPACE = Regex("\\s+")
+
+    fun extractOpeningSnippet(raw: String, maxChars: Int = 82): String {
+        val normalized = raw.replace("\r\n", "\n").replace('\r', '\n').trim()
+        if (normalized.isEmpty()) return ""
+        val paragraphs = ArrayList<String>()
+        for (block in normalized.split(BLANK_SPLIT)) {
+            val trimmedBlock = block.trim()
+            if (trimmedBlock.isEmpty()) continue
+            val parts = trimmedBlock.split(HEADING_OR_BOLD_START)
+            for (part in parts) {
+                val clean = cleanLine(part)
+                if (clean.isNotEmpty()) paragraphs.add(clean)
+            }
+        }
+        val target = paragraphs.lastOrNull() ?: return ""
+        if (target.length <= maxChars) return target
+
+        // Prefer ending cleanly at the first sentence boundary if long enough
+        for (i in 20 until minOf(target.length, maxChars)) {
+            val ch = target[i]
+            if (ch == '。' || ch == '！' || ch == '？') {
+                return target.substring(0, i + 1)
+            }
+            if ((ch == '.' || ch == '!' || ch == '?') && (i + 1 == target.length || target[i + 1] == ' ')) {
+                return target.substring(0, i + 1)
+            }
+        }
+        return target.take(maxChars - 1).trimEnd() + "…"
+    }
+
+    private fun cleanLine(text: String): String {
+        val lines = text.lines()
+            .map { it.trim().replace(LIST_PREFIX, "").replace(MD_NOISE, "").trim() }
+            .filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return ""
+        return lines.joinToString(" ").replace(MULTI_SPACE, " ").trim()
+    }
+}
 
 internal data class LlmConfig(
     val baseUrl: String = "",
@@ -55,7 +102,8 @@ internal data class HarnessRunResult(
 internal class MiniHarness(
     private val engine: McpEngine,
     private val config: LlmConfig,
-    private val onProgress: (HarnessStepEntry) -> Unit = {}
+    private val onProgress: (HarnessStepEntry) -> Unit = {},
+    private val onThought: (step: Int, snippet: String) -> Unit = { _, _ -> }
 ) {
     private val cancelled = AtomicBoolean(false)
     @Volatile private var activeConn: HttpURLConnection? = null
@@ -92,7 +140,7 @@ internal class MiniHarness(
                     "tools" to tools,
                     "tool_choice" to "auto"
                 )
-                val resp = postChat(reqBody)
+                val resp = postChat(reqBody, step)
                 if (cancelled.get()) {
                     return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
                 }
@@ -105,7 +153,16 @@ internal class MiniHarness(
                     ?: return HarnessRunResult(false, "模型响应缺少 message 字段。", step)
 
                 val assistantText = extractMessageText(msg)
+                val reasoningText = msg.strOrNull("reasoning_content")
+                    ?: msg.strOrNull("reasoning")
+                    ?: ""
                 val toolCalls = msg.arrOrNull("tool_calls")
+
+                val thoughtSource = reasoningText.ifBlank { assistantText }
+                if (thoughtSource.isNotBlank()) {
+                    val snippet = ThoughtSummarizer.extractOpeningSnippet(thoughtSource)
+                    if (snippet.isNotEmpty()) onThought(step, snippet)
+                }
 
                 val assistantRecord = jObj("role" to "assistant")
                 assistantRecord.put("content", assistantText.ifEmpty { null })
@@ -182,10 +239,10 @@ internal class MiniHarness(
     }
 
     private fun buildSystemPrompt(): String = buildString {
-        append("You are an autonomous Android agent running directly on the user's phone via DroidBox MCP tools. ")
+        append("You are an autonomous Android agent running directly on the user's phone via Manoe MCP tools. ")
         append("Complete the user's request carefully and concisely.\n")
         append("Guidelines:\n")
-        append("- Call device_info or app(action='list') first if needed, and use app(action='open', ...) or key(key='home') to leave the DroidBox screen.\n")
+        append("- Call device_info or app(action='list') first if needed, and use app(action='open', ...) or key(key='home') to leave the Manoe screen.\n")
         append("- Prefer ui_tree(compact=true) and find(selector=...) + click(selector=...) for reliable UI actions.\n")
         append("- You can combine multi-step taps/swipes/sleeps with batch.\n")
         if (config.vision) {
@@ -193,6 +250,7 @@ internal class MiniHarness(
         } else {
             append("- Vision is disabled: avoid screenshot unless strictly needed; rely on ui_tree(compact=true) and find.\n")
         }
+        append("- Before calling a tool, briefly state your intention in one short sentence in the user's language.\n")
         append("- Never guess or fabricate results; if blocked by security policy or missing permission, explain clearly and stop.\n")
         append("- When finished, reply directly to the user in their language without further tool calls.")
     }
@@ -297,7 +355,15 @@ internal class MiniHarness(
         return if (s.length <= 60) s else s.take(57) + "..."
     }
 
-    private fun postChat(body: JObj): JObj {
+    private data class ToolCallAcc(
+        var id: String = "",
+        var name: String = "",
+        val arguments: StringBuilder = StringBuilder()
+    )
+
+    private fun postChat(body: JObj, step: Int, allowStream: Boolean = true): JObj {
+        val reqPayload = body.copy()
+        if (allowStream) reqPayload.put("stream", true)
         val url = URL(config.chatEndpoint())
         val conn = (url.openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
@@ -305,7 +371,7 @@ internal class MiniHarness(
             connectTimeout = 20_000
             readTimeout = 90_000
             setRequestProperty("Content-Type", "application/json; charset=utf-8")
-            setRequestProperty("Accept", "application/json")
+            setRequestProperty("Accept", if (allowStream) "text/event-stream, application/json" else "application/json")
             val key = config.apiKey.trim()
             if (key.isNotEmpty()) {
                 setRequestProperty("Authorization", "Bearer $key")
@@ -313,16 +379,29 @@ internal class MiniHarness(
         }
         activeConn = conn
         try {
-            val bytes = JsonCodec.stringify(body).toByteArray(Charsets.UTF_8)
+            val bytes = JsonCodec.stringify(reqPayload).toByteArray(Charsets.UTF_8)
             conn.outputStream.use { it.write(bytes) }
             val status = conn.responseCode
+            val contentType = conn.contentType?.lowercase().orEmpty()
+            if (status in 200..299 && contentType.contains("text/event-stream")) {
+                return readSseResponse(conn.inputStream, step)
+            }
             val stream = if (status in 200..299) conn.inputStream else (conn.errorStream ?: conn.inputStream)
             val raw = readAll(stream)
             if (status !in 200..299) {
                 val detail = runCatching {
                     JsonCodec.parseObject(raw).objOrNull("error")?.strOrNull("message")
                 }.getOrNull() ?: raw.take(240)
+                if (allowStream && status == 400 && detail.lowercase().contains("stream")) {
+                    if (activeConn === conn) activeConn = null
+                    runCatching { conn.disconnect() }
+                    return postChat(body, step, allowStream = false)
+                }
                 throw IllegalStateException("HTTP $status: $detail")
+            }
+            val trimmed = raw.trimStart()
+            if (trimmed.startsWith("data:")) {
+                return parseSseText(trimmed, step)
             }
             return JsonCodec.parseObject(raw)
         } finally {
@@ -330,6 +409,94 @@ internal class MiniHarness(
             runCatching { conn.disconnect() }
         }
     }
+
+    private fun readSseResponse(stream: InputStream, step: Int): JObj {
+        val reasoningBuf = StringBuilder()
+        val contentBuf = StringBuilder()
+        val toolAccs = LinkedHashMap<Int, ToolCallAcc>()
+        var lastSnippet = ""
+        var lastEmitMs = 0L
+
+        fun maybeEmitThought(force: Boolean = false) {
+            val src = if (reasoningBuf.isNotEmpty()) reasoningBuf.toString() else contentBuf.toString()
+            if (src.isBlank()) return
+            val now = System.currentTimeMillis()
+            if (!force && now - lastEmitMs < 140L) return
+            val snippet = ThoughtSummarizer.extractOpeningSnippet(src)
+            if (snippet.isNotEmpty() && snippet != lastSnippet) {
+                lastSnippet = snippet
+                lastEmitMs = now
+                onThought(step, snippet)
+            }
+        }
+
+        BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+            while (!cancelled.get()) {
+                val line = reader.readLine() ?: break
+                val trimmed = line.trim()
+                if (!trimmed.startsWith("data:")) continue
+                val payload = trimmed.removePrefix("data:").trim()
+                if (payload.isEmpty()) continue
+                if (payload == "[DONE]") break
+                val chunk = runCatching { JsonCodec.parseObject(payload) }.getOrNull() ?: continue
+                val choices = chunk.arrOrNull("choices") ?: continue
+                val first = (if (choices.size > 0) choices[0] as? JObj else null) ?: continue
+                val delta = first.objOrNull("delta") ?: first.objOrNull("message") ?: continue
+
+                val rDelta = delta.strOrNull("reasoning_content") ?: delta.strOrNull("reasoning")
+                if (!rDelta.isNullOrEmpty()) {
+                    reasoningBuf.append(rDelta)
+                    maybeEmitThought()
+                }
+                val cDelta = delta.strOrNull("content")
+                if (!cDelta.isNullOrEmpty()) {
+                    contentBuf.append(cDelta)
+                    maybeEmitThought()
+                }
+                val tcArr = delta.arrOrNull("tool_calls")
+                if (tcArr != null) {
+                    for (i in 0 until tcArr.size) {
+                        val item = tcArr[i] as? JObj ?: continue
+                        val idx = item.intOrNull("index") ?: i
+                        val acc = toolAccs.getOrPut(idx) { ToolCallAcc() }
+                        item.strOrNull("id")?.takeIf { it.isNotEmpty() }?.let { acc.id = it }
+                        val fn = item.objOrNull("function")
+                        if (fn != null) {
+                            fn.strOrNull("name")?.takeIf { it.isNotEmpty() }?.let { acc.name += it }
+                            fn.strOrNull("arguments")?.let { acc.arguments.append(it) }
+                        }
+                    }
+                }
+            }
+        }
+        maybeEmitThought(force = true)
+
+        val msg = jObj("role" to "assistant")
+        msg.put("content", contentBuf.toString().trim().ifEmpty { null })
+        if (reasoningBuf.isNotEmpty()) {
+            msg.put("reasoning_content", reasoningBuf.toString().trim())
+        }
+        if (toolAccs.isNotEmpty()) {
+            val arr = JArr()
+            for ((idx, acc) in toolAccs.entries.sortedBy { it.key }) {
+                arr.add(
+                    jObj(
+                        "id" to acc.id.ifEmpty { "call_${step}_$idx" },
+                        "type" to "function",
+                        "function" to jObj(
+                            "name" to acc.name,
+                            "arguments" to acc.arguments.toString()
+                        )
+                    )
+                )
+            }
+            msg.put("tool_calls", arr)
+        }
+        return jObj("choices" to jArr(jObj("message" to msg)))
+    }
+
+    private fun parseSseText(text: String, step: Int): JObj =
+        readSseResponse(text.byteInputStream(Charsets.UTF_8), step)
 
     private fun readAll(stream: InputStream?): String {
         if (stream == null) return ""

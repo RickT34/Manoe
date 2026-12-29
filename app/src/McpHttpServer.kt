@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -35,7 +35,7 @@ internal class McpHttpServer(
             srv.reuseAddress = true
             socket = srv
             val workers = Executors.newFixedThreadPool(6) { r ->
-                Thread(r, "droidbox-mcp-worker").apply { isDaemon = true }
+                Thread(r, "manoe-mcp-worker").apply { isDaemon = true }
             }
             pool = workers
             val thread = Thread({
@@ -50,7 +50,7 @@ internal class McpHttpServer(
                     }
                     workers.execute { handleClient(client) }
                 }
-            }, "droidbox-mcp-accept").apply { isDaemon = true }
+            }, "manoe-mcp-accept").apply { isDaemon = true }
             acceptThread = thread
             thread.start()
         } catch (e: Exception) {
@@ -133,7 +133,7 @@ internal class McpHttpServer(
                 writeResponse(
                     output, 401, "Unauthorized", "application/json",
                     """{"error":"unauthorized"}""",
-                    mapOf("WWW-Authenticate" to """Bearer realm="DroidBox"""")
+                    mapOf("WWW-Authenticate" to """Bearer realm="Manoe"""")
                 )
                 return
             }

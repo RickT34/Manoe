@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 internal fun checkWindowGuards() {
     val ops = setOf("info", "apps", "screenshot", "tree", "tap", "swipe", "input", "key", "open")
@@ -8,8 +8,8 @@ internal fun checkWindowGuards() {
     val key = WindowKey(screen, 8, 5L, Frame(0, 40, 1080, 2300), null)
     val proof = ForegroundCheck(key, 100L)
     for (op in ops) {
-        check(acceptsWindow("io.droidbox.agent", op, true) == (op == "open" || op == "info"))
-        check(!acceptsWindow("io.droidbox.agent", op, false))
+        check(acceptsWindow("io.manoe.agent", op, true) == (op == "open" || op == "info"))
+        check(!acceptsWindow("io.manoe.agent", op, false))
         check(!acceptsWindow("com.android.permissioncontroller", op, true))
         check(acceptsWindow(screen.pkg, op, false))
     }
@@ -67,13 +67,15 @@ internal fun checkWindowGuards() {
     check(protectedPackage("com.android.permissioncontroller", SecurityPolicy.BALANCED))
     check(!protectedPackage("com.android.permissioncontroller", SecurityPolicy.FULL_ACCESS))
     for (p in SecurityPolicy.entries) {
-        // Agent's own UI is always protected against remote tap/tree/screenshot
-        check(protectedPackage("io.droidbox.agent", p))
-        check(acceptsWindow("io.droidbox.agent", "info", true, p))
-        check(acceptsWindow("io.droidbox.agent", "open", true, p))
-        check(!acceptsWindow("io.droidbox.agent", "tap", true, p))
-        check(!acceptsWindow("io.droidbox.agent", "tree", true, p))
-        check(!acceptsWindow("io.droidbox.agent", "open", false, p))
+        // Agent's own UI is always protected against remote tap/tree; full-access permits screenshot
+        check(protectedPackage("io.manoe.agent", p))
+        check(acceptsWindow("io.manoe.agent", "info", true, p))
+        check(acceptsWindow("io.manoe.agent", "open", true, p))
+        check(acceptsWindow("io.manoe.agent", "screenshot", true, p) == (p == SecurityPolicy.FULL_ACCESS))
+        check(!acceptsWindow("io.manoe.agent", "screenshot", false, p))
+        check(!acceptsWindow("io.manoe.agent", "tap", true, p))
+        check(!acceptsWindow("io.manoe.agent", "tree", true, p))
+        check(!acceptsWindow("io.manoe.agent", "open", false, p))
         check(acceptsWindow("com.miui.home", "open", false, p))
     }
     for (op in listOf("info", "tree", "screenshot", "key", "open")) {
@@ -123,7 +125,7 @@ internal fun checkWindowGuards() {
     // Safe diagnostic package sanitization & explicit sensitive dialogs
     check(safeDiagnosticPackage("com.android.systemui") == "com.android.systemui")
     check(safeDiagnosticPackage("com.miui.securitycenter") == "com.miui.securitycenter")
-    check(safeDiagnosticPackage("io.droidbox.agent") == "io.droidbox.agent")
+    check(safeDiagnosticPackage("io.manoe.agent") == "io.manoe.agent")
     check(safeDiagnosticPackage("com.agilebits.onepassword") == "redacted")
     check(safeDiagnosticPackage("com.example.mywallet") == "redacted")
     check(explicitSensitiveDialog("授权请求") && explicitSensitiveDialog("GrantPermissionsActivity"))
@@ -150,8 +152,8 @@ internal fun checkWindowGuards() {
     check(acceptsNodePackage("com.android.deskclock", "com.miui.home", SecurityPolicy.BALANCED))
     check(!acceptsNodePackage("com.android.permissioncontroller", "com.miui.home", SecurityPolicy.BALANCED))
     check(acceptsNodePackage("com.miui.weather2", "com.miui.home", SecurityPolicy.FULL_ACCESS))
-    check(!acceptsNodePackage("io.droidbox.agent", "com.miui.home", SecurityPolicy.BALANCED))
-    check(!acceptsNodePackage("io.droidbox.agent", "com.miui.home", SecurityPolicy.FULL_ACCESS))
+    check(!acceptsNodePackage("io.manoe.agent", "com.miui.home", SecurityPolicy.BALANCED))
+    check(!acceptsNodePackage("io.manoe.agent", "com.miui.home", SecurityPolicy.FULL_ACCESS))
 
     check(acceptsNodeWindow(10, 10, SecurityPolicy.STRICT))
     check(!acceptsNodeWindow(-1, 10, SecurityPolicy.STRICT))
@@ -177,4 +179,23 @@ internal fun checkWindowGuards() {
     check(replacement("", 0, 0, "2048", false) == "2048")
     check(replacement("existing", -1, -1, "2048", false) == null)
     check(replacement("existing", -1, -1, "2048", true) == "2048")
+
+    // Manoe's own accessibility overlay HUD is exempted from overlap rejection,
+    // while foreign accessibility overlays remain strictly blocked in strict mode.
+    val hudAppWin = WindowInfoData(
+        id = 1, type = WIN_APPLICATION, layer = 10, active = true, focused = true,
+        displayId = 0, pip = false, frame = Frame(0, 0, 1080, 2400)
+    )
+    val selfHud = WindowInfoData(
+        id = 99, type = WIN_ACCESSIBILITY_OVERLAY, layer = 50, active = false, focused = false,
+        displayId = 0, pip = false, frame = Frame(0, 0, 1080, 2400), selfOverlay = true
+    )
+    val foreignOverlay = selfHud.copy(id = 100, selfOverlay = false)
+    val targetScreen = TargetScreen("com.example.app", 1080, 2400, 0)
+    val okWithSelf = evaluateOverlaps(hudAppWin, listOf(hudAppWin, selfHud), hudAppWin.frame, targetScreen, SecurityPolicy.STRICT)
+    check(okWithSelf.rejectedDetail == null)
+    val blockedForeign = evaluateOverlaps(hudAppWin, listOf(hudAppWin, foreignOverlay), hudAppWin.frame, targetScreen, SecurityPolicy.STRICT)
+    check(blockedForeign.rejectedDetail == "type=accessibility_overlay")
+    val (selectedWin, _) = selectFocusedWindow(listOf(hudAppWin, selfHud), SecurityPolicy.STRICT)
+    check(selectedWin?.id == 1)
 }

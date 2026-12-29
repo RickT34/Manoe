@@ -2,8 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
-cache="${XDG_CACHE_HOME:-$HOME/.cache}/droidbox-toolchain"
-legacy_cache="${XDG_CACHE_HOME:-$HOME/.cache}/droidbox-ime"
+cache="${XDG_CACHE_HOME:-$HOME/.cache}/manoe-toolchain"
 mkdir -p "$cache" build
 out=$(mktemp -d build/tmp.XXXXXXXX)
 trap 'rm -rf "$out"' EXIT
@@ -11,9 +10,6 @@ cp=""
 while read -r hash url; do
     name="${url##*/}"
     file="$cache/$name"
-    if [[ ! -f "$file" && -f "$legacy_cache/$name" ]]; then
-        ln -sf "$legacy_cache/$name" "$file"
-    fi
     if [[ ! -f "$file" ]]; then
         part=$(mktemp "$cache/download.XXXXXXXX")
         curl --fail --silent --show-error --location --retry 2 --max-time 180 "$url" -o "$part"
@@ -44,7 +40,7 @@ compile \
     src/Policy.kt src/JsonCodec.kt src/UiEngine.kt src/Vision.kt \
     src/McpEngine.kt src/McpHttpServer.kt src/MiniHarness.kt \
     test/*.kt -d "$out/tests.jar"
-java -cp "$out/tests.jar:$stdlib" io.droidbox.agent.TestsKt
+java -cp "$out/tests.jar:$stdlib" io.manoe.agent.TestsKt
 compile src/*.kt -d "$out/app.jar"
 java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 30 \
     --lib "$out/android.jar" --output "$out" "$out/app.jar" "$stdlib"
@@ -63,16 +59,12 @@ with zipfile.ZipFile(root / "base.apk") as src, zipfile.ZipFile(root / "unsigned
         dst.writestr(entry, (root / name).read_bytes() if name == "classes.dex" else src.read(name))
 PY
 
-key="$cache/droidbox-release.p12"
+key="$cache/manoe-release.p12"
 if [[ ! -e "$key" ]]; then
-    if [[ -e "$legacy_cache/agent-test.p12" ]]; then
-        cp "$legacy_cache/agent-test.p12" "$key"
-    else
-        keytool -genkeypair -storetype PKCS12 -keystore "$key" -storepass android \
-            -alias droidbox-agent-test -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=DroidBox Standalone"
-    fi
+    keytool -genkeypair -storetype PKCS12 -keystore "$key" -storepass android \
+        -alias manoe-agent-test -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Manoe Standalone"
 fi
-apk=build/droidbox.apk
+apk=build/manoe.apk
 java -jar "$out/apksigner.jar" sign --ks "$key" --ks-pass pass:android --v4-signing-enabled false \
     --out "$out/signed.apk" "$out/unsigned.apk"
 java -jar "$out/apksigner.jar" verify --verbose "$out/signed.apk"

@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -189,8 +189,8 @@ internal fun checkStandaloneMcp() {
     val keys = ApiKeyManager()
     val k1 = keys.create("dsh")
     val k2 = keys.create("claude")
-    check(k1.token.startsWith("dbx_") && keys.verify(k1.token)?.id == k1.id)
-    check(keys.verify("dbx_wrong") == null)
+    check(k1.token.startsWith("mn_") && keys.verify(k1.token)?.id == k1.id)
+    check(keys.verify("mn_wrong") == null)
     check(keys.revoke(k2.id) && keys.verify(k2.token) == null)
 
     // 5. McpEngine: all 12 tools + error handling
@@ -292,13 +292,13 @@ internal fun checkStandaloneMcp() {
         port = 0,
         keys = keys,
         engine = engine,
-        healthSupplier = { jObj("ok" to true, "server" to "droidbox-standalone") }
+        healthSupplier = { jObj("ok" to true, "server" to "manoe-standalone") }
     )
     server.start()
     try {
         val base = "http://127.0.0.1:${server.boundPort}"
         val (hCode, hBody) = postHttp("$base/health", "", method = "GET")
-        check(hCode == 200 && hBody.contains("droidbox-standalone"))
+        check(hCode == 200 && hBody.contains("manoe-standalone"))
 
         val (getMcpCode, _) = postHttp("$base/mcp", "", token = k1.token, method = "GET")
         check(getMcpCode == 405)
@@ -388,6 +388,101 @@ internal fun checkStandaloneMcp() {
         check(res.ok && res.stepsUsed == 2 && res.finalText.contains("一切正常"))
     } finally {
         runCatching { mockLlm.close() }
+    }
+
+    // 8. ThoughtSummarizer paragraph-opening extraction & SSE streaming MiniHarness + VisualEvent test
+    check(
+        ThoughtSummarizer.extractOpeningSnippet(
+            "第一步先看屏幕。\n\n**点击计算器按钮**\n准备点击数字 3 和 6，然后按乘号完成运算。这里还有非常非常长的补充分析内容，用来验证超长段落会自动在第一句句号处优雅截断，不会在浮窗里占满整个屏幕。"
+        ) == "点击计算器按钮 准备点击数字 3 和 6，然后按乘号完成运算。"
+    )
+    check(
+        ThoughtSummarizer.extractOpeningSnippet("### Checking settings\n- Open Wi-Fi panel first.") ==
+            "Checking settings Open Wi-Fi panel first."
+    )
+
+    val visualEvents = ArrayList<VisualEvent>()
+    val visualEngine = McpEngine(
+        backend = backend,
+        renderer = FakeRenderer(),
+        clockMs = { 1_700_000_000_000L },
+        sleeper = {},
+        onVisualEvent = { visualEvents.add(it) }
+    )
+    val thoughtEvents = ArrayList<Pair<Int, String>>()
+    val sseTurn = AtomicInteger(0)
+    val sseServer = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
+    val sseThread = Thread {
+        repeat(2) {
+            val sock = sseServer.accept()
+            sock.use { s ->
+                val inp = BufferedInputStream(s.getInputStream())
+                val headerBuf = ByteArrayOutputStream()
+                var len = 0
+                while (true) {
+                    val b = inp.read()
+                    if (b < 0) break
+                    headerBuf.write(b)
+                    val cur = headerBuf.toString("ISO-8859-1")
+                    if (cur.endsWith("\r\n\r\n")) {
+                        for (line in cur.split("\r\n")) {
+                            if (line.lowercase().startsWith("content-length:")) {
+                                len = line.substringAfter(':').trim().toInt()
+                            }
+                        }
+                        break
+                    }
+                }
+                val reqBytes = ByteArray(len)
+                var off = 0
+                while (off < len) {
+                    val n = inp.read(reqBytes, off, len - off)
+                    if (n < 0) break
+                    off += n
+                }
+                val turn = sseTurn.incrementAndGet()
+                val sseBody = if (turn == 1) {
+                    listOf(
+                        """data: {"choices":[{"delta":{"reasoning_content":"**定位搜索按钮**\n先点击搜索框"}}]}""",
+                        """data: {"choices":[{"delta":{"reasoning_content":"准备输入关键词。"}}]}""",
+                        """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_sse_1","type":"function","function":{"name":"click","arguments":"{\"selector\":{\"label\":\"安"}}]}}]}""",
+                        """data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"装\"}}"}}]}}]}""",
+                        "data: [DONE]"
+                    ).joinToString("\n\n") + "\n\n"
+                } else {
+                    listOf(
+                        """data: {"choices":[{"delta":{"content":"已点击搜索按钮，操作完成。"}}]}""",
+                        "data: [DONE]"
+                    ).joinToString("\n\n") + "\n\n"
+                }
+                val bytes = sseBody.toByteArray(Charsets.UTF_8)
+                val hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n"
+                s.getOutputStream().write(hdr.toByteArray(Charsets.ISO_8859_1))
+                s.getOutputStream().write(bytes)
+                s.getOutputStream().flush()
+            }
+        }
+    }.apply { isDaemon = true }
+    sseThread.start()
+    try {
+        val sseHarness = MiniHarness(
+            engine = visualEngine,
+            config = LlmConfig(
+                baseUrl = "http://127.0.0.1:${sseServer.localPort}/v1",
+                apiKey = "sk-sse",
+                model = "mock-r1",
+                vision = false,
+                maxSteps = 0
+            ),
+            onThought = { step, snippet -> thoughtEvents.add(step to snippet) }
+        )
+        val sseRes = sseHarness.run("点击搜索")
+        check(sseRes.ok && sseRes.stepsUsed == 2 && sseRes.finalText.contains("操作完成"))
+        check(thoughtEvents.any { it.first == 1 && it.second.contains("定位搜索按钮") })
+        val tapEv = visualEvents.filterIsInstance<VisualEvent.Tap>().firstOrNull()
+        check(tapEv != null && tapEv.label == "安装" && tapEv.box != null)
+    } finally {
+        runCatching { sseServer.close() }
     }
 
     println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")

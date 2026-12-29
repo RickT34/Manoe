@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
@@ -13,7 +13,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal class Vault(context: Context) {
     private val keyPrefs = context.getSharedPreferences("mcp_keys", Context.MODE_PRIVATE)
     private val policyPrefs = context.getSharedPreferences("policy", Context.MODE_PRIVATE)
-    private val alias = "droidbox.mcp.keys.v1"
+    private val alias = "manoe.mcp.keys.v1"
 
     private fun store() = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
 
@@ -43,6 +43,18 @@ internal class Vault(context: Context) {
 
     fun saveDesiredActive(active: Boolean) {
         policyPrefs.edit().putBoolean("desired_active", active).commit()
+    }
+
+    fun loadOnboardingDone(): Boolean = policyPrefs.getBoolean("onboarding_done", false)
+
+    fun saveOnboardingDone(done: Boolean) {
+        policyPrefs.edit().putBoolean("onboarding_done", done).commit()
+    }
+
+    fun loadOverlayEnabled(): Boolean = policyPrefs.getBoolean("overlay_enabled", true)
+
+    fun saveOverlayEnabled(enabled: Boolean) {
+        policyPrefs.edit().putBoolean("overlay_enabled", enabled).commit()
     }
 
     private fun getOrCreateKey(): SecretKey {

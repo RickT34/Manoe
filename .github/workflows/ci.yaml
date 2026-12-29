@@ -26,8 +26,8 @@ jobs:
           /tmp/mcp-interop-venv/bin/python tests/test_mcp_interop.py
       - uses: actions/upload-artifact@v4
         with:
-          name: droidbox-apk
-          path: app/build/droidbox.apk
+          name: manoe-apk
+          path: app/build/manoe.apk
           if-no-files-found: error
 
   release:
@@ -39,18 +39,18 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: droidbox-apk
+          name: manoe-apk
           path: release-assets
       - name: Attach APK to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          mv release-assets/droidbox.apk "release-assets/droidbox-${GITHUB_REF_NAME}.apk"
+          mv release-assets/manoe.apk "release-assets/manoe-${GITHUB_REF_NAME}.apk"
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" "release-assets/droidbox-${GITHUB_REF_NAME}.apk" \
+            gh release upload "${GITHUB_REF_NAME}" "release-assets/manoe-${GITHUB_REF_NAME}.apk" \
               --repo "${GITHUB_REPOSITORY}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" "release-assets/droidbox-${GITHUB_REF_NAME}.apk" \
+            gh release create "${GITHUB_REF_NAME}" "release-assets/manoe-${GITHUB_REF_NAME}.apk" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "DroidBox ${GITHUB_REF_NAME}" --generate-notes
+              --title "Manoe ${GITHUB_REF_NAME}" --generate-notes
           fi

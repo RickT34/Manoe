@@ -1,116 +1,125 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 350" width="1200" height="350" role="img" aria-label="DroidBox — Agent 自主手机操控，内置开放 MCP 内核">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 350" width="1200" height="350" role="img" aria-label="Manoe — Autonomous Android Agent Control with an Open MCP Core">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#09111B"/>
-      <stop offset="55%" stop-color="#0E1E2A"/>
-      <stop offset="100%" stop-color="#0A1B22"/>
+      <stop offset="0%" stop-color="#0B0D10"/>
+      <stop offset="55%" stop-color="#0E1318"/>
+      <stop offset="100%" stop-color="#0B1114"/>
     </linearGradient>
-    <radialGradient id="glow1" cx="78%" cy="46%" r="44%">
-      <stop offset="0%" stop-color="#10B981" stop-opacity="0.30"/>
-      <stop offset="60%" stop-color="#087763" stop-opacity="0.08"/>
-      <stop offset="100%" stop-color="#087763" stop-opacity="0"/>
+    <radialGradient id="glowTeal" cx="78%" cy="46%" r="44%">
+      <stop offset="0%" stop-color="#0EA5A4" stop-opacity="0.28"/>
+      <stop offset="60%" stop-color="#0EA5A4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#0EA5A4" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="glow2" cx="18%" cy="22%" r="36%">
-      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    <radialGradient id="glowGold" cx="22%" cy="18%" r="34%">
+      <stop offset="0%" stop-color="#D9A441" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#D9A441" stop-opacity="0"/>
     </radialGradient>
     <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38BDF8"/>
-      <stop offset="100%" stop-color="#34D399"/>
+      <stop offset="0%" stop-color="#0EA5A4"/>
+      <stop offset="100%" stop-color="#D9A441"/>
     </linearGradient>
     <linearGradient id="cardGrad" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0%" stop-color="#162838" stop-opacity="0.96"/>
-      <stop offset="100%" stop-color="#0F1C28" stop-opacity="0.96"/>
+      <stop offset="0%" stop-color="#141A21" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#0E1217" stop-opacity="0.96"/>
     </linearGradient>
-    <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
-      <circle cx="2" cy="2" r="1" fill="#94A3B8" fill-opacity="0.14"/>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse">
+      <path d="M 28 0 L 0 0 0 28" fill="none" stroke="#F4F5F7" stroke-opacity="0.035" stroke-width="1"/>
     </pattern>
     <filter id="shadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#020617" flood-opacity="0.45"/>
+      <feDropShadow dx="0" dy="12" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
     </filter>
   </defs>
 
   <rect width="1200" height="350" rx="20" fill="url(#bg)"/>
-  <rect width="1200" height="350" rx="20" fill="url(#dots)"/>
-  <rect width="1200" height="350" rx="20" fill="url(#glow1)"/>
-  <rect width="1200" height="350" rx="20" fill="url(#glow2)"/>
-  <rect x="0.75" y="0.75" width="1198.5" height="348.5" rx="19.5" fill="none" stroke="#334155" stroke-opacity="0.55" stroke-width="1.5"/>
+  <rect width="1200" height="350" rx="20" fill="url(#grid)"/>
+  <rect width="1200" height="350" rx="20" fill="url(#glowTeal)"/>
+  <rect width="1200" height="350" rx="20" fill="url(#glowGold)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="348.5" rx="19.5" fill="none" stroke="#27313D" stroke-opacity="0.8" stroke-width="1.5"/>
 
   <!-- Left Brand & Copy -->
-  <g transform="translate(64, 58)">
-    <rect x="0" y="0" width="54" height="54" rx="14" fill="#087763"/>
-    <rect x="0.5" y="0.5" width="53" height="53" rx="13.5" fill="none" stroke="#5EEAD4" stroke-opacity="0.45"/>
-    <path d="M17 21 L27 15 L37 21 L37 33 L27 39 L17 33 Z" fill="none" stroke="#FFFFFF" stroke-width="2.5" stroke-linejoin="round"/>
-    <path d="M17 21 L27 27 L37 21 M27 27 L27 39" fill="none" stroke="#A7F3D0" stroke-width="2.2" stroke-linejoin="round"/>
+  <g transform="translate(64, 54)">
+    <!-- Minimalist Manoe Mark -->
+    <rect x="0" y="0" width="56" height="56" rx="14" fill="#0B0D10" stroke="#0EA5A4" stroke-width="1.8"/>
+    <path d="M15 41 L15 17 L28 30.5 L41 17 L41 41" fill="none" stroke="#F4F5F7" stroke-width="3.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="28" cy="30.5" r="3" fill="#0EA5A4"/>
+    <circle cx="28" cy="41.5" r="2.6" fill="#D9A441"/>
 
-    <text x="70" y="39" fill="#F8FAFC" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', sans-serif" font-size="40" font-weight="800" letter-spacing="-0.8">DroidBox</text>
+    <text x="74" y="40" fill="#F4F5F7" font-family="system-ui, -apple-system, 'Segoe UI', 'PingFang SC', sans-serif" font-size="42" font-weight="800" letter-spacing="-1.2">Manoe</text>
 
-    <rect x="260" y="14" width="76" height="26" rx="13" fill="#064E3B" stroke="#10B981" stroke-opacity="0.6"/>
-    <text x="298" y="31" text-anchor="middle" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">v0.6.0</text>
+    <rect x="218" y="15" width="76" height="26" rx="13" fill="#0D2627" stroke="#0EA5A4" stroke-opacity="0.65"/>
+    <text x="256" y="32" text-anchor="middle" fill="#5EEAD4" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="12.5" font-weight="700">v0.7.0</text>
 
-    <text x="0" y="102" fill="#F1F5F9" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="25" font-weight="700">Agent 自主手机操控，内置开放 MCP 内核</text>
-    <text x="0" y="136" fill="#94A3B8" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5">单 App 开箱即用 · 零电脑后端 · 无需数据线与 ADB</text>
+    <text x="0" y="102" fill="#F4F5F7" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="25" font-weight="700">Agent 自主操控 Android 手机，内置开放 MCP 内核</text>
+    <text x="0" y="136" fill="#9AA6B2" font-family="system-ui, -apple-system, 'PingFang SC', 'Microsoft YaHei', sans-serif" font-size="15.5">~2.4 MB 零依赖单 APK · 免电脑 / 免 ADB / 免 Root · 屏幕动作实时可视化</text>
 
     <g transform="translate(0, 168)" font-family="system-ui, -apple-system, 'PingFang SC', sans-serif" font-size="13" font-weight="600">
-      <rect x="0" y="0" width="144" height="32" rx="9" fill="#132534" stroke="#1E3A4C"/>
-      <circle cx="15" cy="16" r="4" fill="#34D399"/>
-      <text x="27" y="20.5" fill="#E2E8F0">内置 AI 自主任务</text>
+      <rect x="0" y="0" width="144" height="32" rx="9" fill="#131920" stroke="#24303C"/>
+      <circle cx="15" cy="16" r="4" fill="#0EA5A4"/>
+      <text x="27" y="20.5" fill="#E5E9EF">内置流式 AI 执行</text>
 
-      <rect x="156" y="0" width="150" height="32" rx="9" fill="#132534" stroke="#1E3A4C"/>
-      <circle cx="171" cy="16" r="4" fill="#38BDF8"/>
-      <text x="183" y="20.5" fill="#E2E8F0">开放 MCP 12 工具</text>
+      <rect x="156" y="0" width="152" height="32" rx="9" fill="#131920" stroke="#24303C"/>
+      <circle cx="171" cy="16" r="4" fill="#5EEAD4"/>
+      <text x="183" y="20.5" fill="#E5E9EF">开放 MCP 12 工具</text>
 
-      <rect x="318" y="0" width="136" height="32" rx="9" fill="#132534" stroke="#1E3A4C"/>
-      <circle cx="333" cy="16" r="4" fill="#FBBF24"/>
-      <text x="345" y="20.5" fill="#E2E8F0">3 档本地安全保护</text>
+      <rect x="320" y="0" width="146" height="32" rx="9" fill="#131920" stroke="#24303C"/>
+      <circle cx="335" cy="16" r="4" fill="#D9A441"/>
+      <text x="347" y="20.5" fill="#E5E9EF">端侧 T/V/R 精定位</text>
     </g>
 
-    <text x="0" y="232" fill="#6EE7B7" font-family="system-ui, -apple-system, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">支持 Android 11 – 15 · 手机自主运行或接入本机 dsh / 电脑 Agent</text>
+    <text x="0" y="234" fill="#5EEAD4" font-family="system-ui, -apple-system, 'PingFang SC', sans-serif" font-size="13.5" font-weight="600">Android 11 – 15 · 本机 dsh / 局域网 Agent / Tailscale 跨网直连</text>
   </g>
 
-  <!-- Right Visual: Autonomous Agent + Open MCP Core on Phone -->
-  <g transform="translate(610, 42)" filter="url(#shadow)">
-    <rect x="0" y="50" width="268" height="170" rx="16" fill="url(#cardGrad)" stroke="#38BDF8" stroke-opacity="0.45"/>
-    <circle cx="26" cy="78" r="10" fill="#0C354F" stroke="#38BDF8" stroke-width="1.5"/>
-    <text x="46" y="83" fill="#F8FAFC" font-family="system-ui, 'PingFang SC', sans-serif" font-size="14" font-weight="700">任意 AI Agent</text>
-    <text x="148" y="82" fill="#7DD3FC" font-family="system-ui, sans-serif" font-size="11.5">内置 / dsh / 电脑端</text>
+  <!-- Right Visual: Minimalist Obsidian Glass Architecture -->
+  <g transform="translate(614, 42)" filter="url(#shadow)">
+    <rect x="0" y="48" width="264" height="174" rx="16" fill="url(#cardGrad)" stroke="#0EA5A4" stroke-opacity="0.45"/>
+    <circle cx="24" cy="76" r="6" fill="#0EA5A4"/>
+    <text x="40" y="81" fill="#F4F5F7" font-family="system-ui, 'PingFang SC', sans-serif" font-size="14" font-weight="700">任意 AI Agent</text>
+    <text x="142" y="80" fill="#9AA6B2" font-family="system-ui, sans-serif" font-size="11">内置 / dsh / 电脑 / Tailscale</text>
 
-    <rect x="16" y="100" width="236" height="44" rx="10" fill="#0B1622" stroke="#1E293B"/>
-    <text x="28" y="119" fill="#E2E8F0" font-family="system-ui, 'PingFang SC', sans-serif" font-size="12">「帮我打开笔记搜索今天待办，</text>
-    <text x="28" y="136" fill="#E2E8F0" font-family="system-ui, 'PingFang SC', sans-serif" font-size="12">  整理成清单后发给我」</text>
+    <rect x="16" y="98" width="232" height="46" rx="10" fill="#0B0D10" stroke="#232D38"/>
+    <text x="28" y="117" fill="#E5E9EF" font-family="system-ui, 'PingFang SC', sans-serif" font-size="12">「打开笔记搜索今天待办，</text>
+    <text x="28" y="135" fill="#E5E9EF" font-family="system-ui, 'PingFang SC', sans-serif" font-size="12">  整理成清单后发给我」</text>
 
-    <rect x="16" y="154" width="236" height="48" rx="10" fill="#064E3B" fill-opacity="0.55" stroke="#10B981" stroke-opacity="0.45"/>
-    <text x="28" y="173" fill="#A7F3D0" font-family="system-ui, 'PingFang SC', sans-serif" font-size="11.5" font-weight="600">✓ Streamable HTTP MCP 内核</text>
-    <text x="28" y="191" fill="#6EE7B7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">127.0.0.1:18080/mcp · LAN</text>
+    <rect x="16" y="154" width="232" height="50" rx="10" fill="#0D2627" fill-opacity="0.65" stroke="#0EA5A4" stroke-opacity="0.5"/>
+    <text x="28" y="174" fill="#5EEAD4" font-family="system-ui, 'PingFang SC', sans-serif" font-size="11.5" font-weight="700">✓ Streamable HTTP MCP</text>
+    <text x="28" y="192" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">127.0.0.1:18080/mcp · LAN</text>
 
-    <path d="M272 135 L332 135" stroke="url(#accent)" stroke-width="2.6" stroke-dasharray="6 4"/>
-    <polygon points="332,129 344,135 332,141" fill="#34D399"/>
-    <text x="306" y="122" text-anchor="middle" fill="#94A3B8" font-family="system-ui, 'PingFang SC', sans-serif" font-size="11">MCP 内核</text>
+    <path d="M268 135 L328 135" stroke="url(#accent)" stroke-width="2.6" stroke-dasharray="6 4"/>
+    <polygon points="328,129 340,135 328,141" fill="#D9A441"/>
+    <text x="303" y="122" text-anchor="middle" fill="#9AA6B2" font-family="system-ui, 'PingFang SC', sans-serif" font-size="11">MCP 内核</text>
 
-    <!-- Smartphone -->
-    <g transform="translate(352, 6)">
-      <rect x="0" y="0" width="166" height="256" rx="26" fill="#0F172A" stroke="#34D399" stroke-opacity="0.65" stroke-width="2"/>
-      <rect x="9" y="10" width="148" height="236" rx="19" fill="#09131D"/>
-      <rect x="61" y="17" width="44" height="6" rx="3" fill="#1E293B"/>
+    <!-- Smartphone with Live HUD + T01 Teal + V01 Gold -->
+    <g transform="translate(348, 6)">
+      <rect x="0" y="0" width="168" height="258" rx="26" fill="#0B0D10" stroke="#0EA5A4" stroke-opacity="0.8" stroke-width="2"/>
+      <rect x="9" y="10" width="150" height="238" rx="19" fill="#10151B"/>
+      <rect x="62" y="17" width="44" height="5" rx="2.5" fill="#24303C"/>
 
-      <rect x="20" y="34" width="126" height="36" rx="9" fill="#132634" stroke="#1E3A4C"/>
-      <text x="30" y="50" fill="#6EE7B7" font-family="system-ui, 'PingFang SC', sans-serif" font-size="10.5" font-weight="700">DroidBox</text>
-      <text x="30" y="64" fill="#94A3B8" font-family="system-ui, 'PingFang SC', sans-serif" font-size="9.5">● Agent 手机操控 · 运行中</text>
+      <!-- Live Thinking HUD -->
+      <rect x="18" y="30" width="132" height="44" rx="9" fill="#0B0D10" stroke="#0EA5A4" stroke-width="1.2"/>
+      <circle cx="28" cy="43" r="3" fill="#0EA5A4"/>
+      <text x="36" y="46.5" fill="#F4F5F7" font-family="system-ui, 'PingFang SC', sans-serif" font-size="9.5" font-weight="700">manoe · 思考中</text>
+      <text x="26" y="63" fill="#9AA6B2" font-family="system-ui, 'PingFang SC', sans-serif" font-size="8.5">定位搜索入口，准备点击…</text>
 
-      <rect x="20" y="84" width="126" height="48" rx="10" fill="#064E3B" fill-opacity="0.5" stroke="#34D399" stroke-width="1.6"/>
-      <text x="32" y="105" fill="#ECFDF5" font-family="system-ui, 'PingFang SC', sans-serif" font-size="12" font-weight="700">🔍 搜索笔记</text>
-      <text x="32" y="122" fill="#A7F3D0" font-family="system-ui, 'PingFang SC', sans-serif" font-size="9.5">端侧定位 · 精准点击…</text>
+      <!-- T01 Precision Teal Box -->
+      <rect x="18" y="86" width="132" height="46" rx="9" fill="#0D2627" fill-opacity="0.55" stroke="#0EA5A4" stroke-width="1.5"/>
+      <rect x="18" y="86" width="26" height="14" rx="4" fill="#0EA5A4"/>
+      <text x="31" y="96" text-anchor="middle" fill="#0B0D10" font-family="ui-monospace, monospace" font-size="8.5" font-weight="800">T01</text>
+      <text x="30" y="118" fill="#F4F5F7" font-family="system-ui, 'PingFang SC', sans-serif" font-size="11.5" font-weight="700">搜索笔记</text>
+      <circle cx="124" cy="112" r="13" fill="#0EA5A4" fill-opacity="0.2" stroke="#0EA5A4"/>
+      <circle cx="124" cy="112" r="4" fill="#F4F5F7"/>
 
-      <circle cx="118" cy="108" r="15" fill="#38BDF8" fill-opacity="0.2" stroke="#38BDF8" stroke-opacity="0.75"/>
-      <circle cx="118" cy="108" r="4.5" fill="#38BDF8"/>
+      <!-- V01 Vision Gold Box -->
+      <rect x="18" y="144" width="60" height="44" rx="8" fill="#241D0E" stroke="#D9A441" stroke-width="1.4"/>
+      <rect x="18" y="144" width="26" height="14" rx="4" fill="#D9A441"/>
+      <text x="31" y="154" text-anchor="middle" fill="#0B0D10" font-family="ui-monospace, monospace" font-size="8.5" font-weight="800">V01</text>
+      <circle cx="48" cy="172" r="8" fill="none" stroke="#D9A441" stroke-width="1.5"/>
 
-      <rect x="20" y="144" width="126" height="24" rx="6" fill="#111F2C"/>
-      <rect x="30" y="153" width="76" height="6" rx="3" fill="#334155"/>
-      <rect x="20" y="174" width="126" height="24" rx="6" fill="#111F2C"/>
-      <rect x="30" y="183" width="96" height="6" rx="3" fill="#334155"/>
+      <rect x="86" y="144" width="64" height="44" rx="8" fill="#141C24" stroke="#24303C"/>
+      <rect x="96" y="158" width="44" height="5" rx="2.5" fill="#334155"/>
+      <rect x="96" y="170" width="32" height="5" rx="2.5" fill="#24303C"/>
 
-      <rect x="20" y="210" width="126" height="22" rx="7" fill="#0F2922" stroke="#10B981" stroke-opacity="0.45"/>
-      <text x="83" y="224" text-anchor="middle" fill="#6EE7B7" font-family="system-ui, 'PingFang SC', sans-serif" font-size="9.5" font-weight="600">本地策略保护 · 一键可停</text>
+      <rect x="18" y="204" width="132" height="24" rx="7" fill="#0D1F21" stroke="#0EA5A4" stroke-opacity="0.45"/>
+      <text x="84" y="219" text-anchor="middle" fill="#5EEAD4" font-family="system-ui, 'PingFang SC', sans-serif" font-size="9.5" font-weight="600">本地策略保护 · 一键可停</text>
     </g>
   </g>
 </svg>

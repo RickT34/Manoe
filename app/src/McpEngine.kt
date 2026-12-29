@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import java.security.MessageDigest
 import java.security.SecureRandom
@@ -60,7 +60,7 @@ internal class ApiKeyManager(
         val id = "key_" + idBytes.joinToString("") { "%02x".format(it) }
         val secretBytes = ByteArray(24)
         rng.nextBytes(secretBytes)
-        val token = "dbx_" + Base64.getUrlEncoder().withoutPadding().encodeToString(secretBytes)
+        val token = "mn_" + Base64.getUrlEncoder().withoutPadding().encodeToString(secretBytes)
         val rec = ApiKeyRecord(id, clean, token, clockMs(), 0L)
         keys.add(rec)
         onChanged(keys.toList())
@@ -174,16 +174,24 @@ internal data class McpCallLog(
     val note: String = ""
 )
 
+internal sealed class VisualEvent {
+    data class Tap(val x: Int, val y: Int, val label: String = "", val box: Box? = null, val gesture: String = "tap") : VisualEvent()
+    data class Swipe(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val label: String = "") : VisualEvent()
+    data class Input(val charCount: Int, val cleared: Boolean = false) : VisualEvent()
+    data class Action(val badge: String, val detail: String = "") : VisualEvent()
+}
+
 internal class McpToolError(val code: String, message: String = code) : Exception(message)
 
 internal class McpEngine(
     private val backend: DeviceBackend,
     renderer: ImageRenderer,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val sleeper: (Long) -> Unit = { Thread.sleep(it) }
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
+    private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.6.0"
+        const val VERSION = "0.7.0"
         const val DEVICE_ID = "local"
         private val KEY_PATTERN = Regex("^[a-z0-9_]{1,48}$")
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
@@ -232,9 +240,9 @@ internal class McpEngine(
                 val result = jObj(
                     "protocolVersion" to protocolVersion,
                     "capabilities" to jObj("tools" to jObj("listChanged" to false)),
-                    "serverInfo" to jObj("name" to "DroidBox", "version" to VERSION),
+                    "serverInfo" to jObj("name" to "Manoe", "version" to VERSION),
                     "instructions" to (
-                        "DroidBox Standalone Android MCP Server (device_id='$DEVICE_ID', may be omitted). " +
+                        "Manoe Standalone Android MCP Server (device_id='$DEVICE_ID', may be omitted). " +
                             "Do not retry uncertain actions automatically."
                         )
                 )
@@ -745,6 +753,7 @@ internal class McpEngine(
                     throw McpToolError("invalid_package")
                 }
                 snapshots.clear()
+                onVisualEvent(VisualEvent.Action("打开应用", name ?: targetPkg.substringAfterLast('.')))
                 backend.openApp(targetPkg, deadline)
                 observeAfterAction(jObj("ok" to true, "package" to targetPkg), obs)
             }
@@ -795,6 +804,8 @@ internal class McpEngine(
         val deadline = clockMs() + 20_000L
         val point: Pair<Int, Int>
         val expected: TargetScreen
+        var visualLabel = ""
+        var visualBox: Box? = null
 
         if (xpath != null || selectorObj != null) {
             if (x != null || y != null || targetId != null || snapshotId != null) {
@@ -805,7 +816,13 @@ internal class McpEngine(
             if (info.foregroundProtected) throw protectedError(info)
             expected = info.toTargetScreen()
             val parsed = UiEngine.parseHierarchy(xml)
-            point = UiEngine.singleCenter(parsed, selector, xp)
+            val node = UiEngine.singleNode(parsed, selector, xp)
+            point = node.bounds.centerX to node.bounds.centerY
+            visualBox = node.bounds
+            visualLabel = node.attr("text")?.takeIf { it.isNotEmpty() }
+                ?: node.attr("content-desc")?.takeIf { it.isNotEmpty() }
+                ?: node.attr("hint")?.takeIf { it.isNotEmpty() }
+                ?: selector?.label ?: selector?.text ?: selector?.labelContains ?: ""
             if (point.first !in 0 until info.width || point.second !in 0 until info.height) {
                 throw VisionError("pixel_outside_image")
             }
@@ -826,15 +843,18 @@ internal class McpEngine(
             val info = requireActiveTargetScreen(deadline)
             expected = info.toTargetScreen()
             point = snapshots.resolve(makeSource(deadline), emptyList(), snapshotId, targetId, strictSnapshot)[0]
+            visualLabel = targetId
         } else {
             throw IllegalArgumentException("choose exactly one complete click mode")
         }
 
         snapshots.clear()
         val duration = if (gesture == "long") holdMs else 80
+        onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
         backend.tap(point.first, point.second, duration, expected, deadline)
         if (gesture == "double") {
             sleeper(80L)
+            onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
             backend.tap(point.first, point.second, 80, expected, deadline)
         }
         return observeAfterAction(jObj("ok" to true), obs)
@@ -903,9 +923,17 @@ internal class McpEngine(
             last = pts[1]
         }
 
+        val swipeLabel = when (direction) {
+            "up" -> "向上"
+            "down" -> "向下"
+            "left" -> "向左"
+            "right" -> "向右"
+            else -> ""
+        }
         val durationMs = max(10, min(10_000, (durationSec * 1000.0).roundToInt()))
         if (scrollSelector == null) {
             snapshots.clear()
+            onVisualEvent(VisualEvent.Swipe(first.first, first.second, last.first, last.second, swipeLabel))
             backend.swipe(first.first, first.second, last.first, last.second, durationMs, expected, deadline)
             return observeAfterAction(jObj("ok" to true), obs)
         }
@@ -930,6 +958,7 @@ internal class McpEngine(
                 return observeAfterAction(res, obs)
             }
             snapshots.clear()
+            onVisualEvent(VisualEvent.Swipe(first.first, first.second, last.first, last.second, swipeLabel))
             backend.swipe(first.first, first.second, last.first, last.second, durationMs, expected, deadline)
             previousSig = sig
             sleeper(350L)
@@ -952,6 +981,7 @@ internal class McpEngine(
         val deadline = clockMs() + 15_000L
         val info = requireActiveTargetScreen(deadline)
         snapshots.clear()
+        onVisualEvent(VisualEvent.Input(text.length, clear))
         backend.input(text, clear, info.toTargetScreen(), deadline)
         return observeAfterAction(jObj("ok" to true, "method" to "accessibility", "status" to "accepted"), obs)
     }
@@ -970,6 +1000,15 @@ internal class McpEngine(
         if (keyName !in SUPPORTED_KEYS) throw McpToolError("unsupported_agent_capability")
         val deadline = clockMs() + 15_000L
         snapshots.clear()
+        val keyLabel = when (keyName) {
+            "home" -> "回到桌面"
+            "back" -> "返回"
+            "recent" -> "最近任务"
+            "notifications" -> "展开通知栏"
+            "quick_settings" -> "快捷设置"
+            else -> keyName
+        }
+        onVisualEvent(VisualEvent.Action("按键", keyLabel))
         backend.key(keyName, deadline)
         return observeAfterAction(jObj("ok" to true), obs)
     }
@@ -1039,12 +1078,14 @@ internal class McpEngine(
                     "tap" -> {
                         val (px, py) = normalizePoint(step.intOrNull("x")!!, step.intOrNull("y")!!, initialInfo.width, initialInfo.height, cs)
                         val dur = step.intOrNull("duration_ms") ?: 80
+                        onVisualEvent(VisualEvent.Tap(px, py, "连招 ${idx + 1}/${parsedSteps.size}"))
                         backend.tap(px, py, dur, expected, deadline)
                     }
                     "swipe" -> {
                         val (x1, y1) = normalizePoint(step.intOrNull("x1")!!, step.intOrNull("y1")!!, initialInfo.width, initialInfo.height, cs)
                         val (x2, y2) = normalizePoint(step.intOrNull("x2")!!, step.intOrNull("y2")!!, initialInfo.width, initialInfo.height, cs)
                         val dur = step.intOrNull("duration_ms") ?: 300
+                        onVisualEvent(VisualEvent.Swipe(x1, y1, x2, y2, "连招 ${idx + 1}/${parsedSteps.size}"))
                         backend.swipe(x1, y1, x2, y2, dur, expected, deadline)
                     }
                     "key" -> {

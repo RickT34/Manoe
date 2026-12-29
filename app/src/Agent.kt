@@ -1,4 +1,4 @@
-package io.droidbox.agent
+package io.manoe.agent
 
 import android.app.Application
 import android.app.KeyguardManager
@@ -56,6 +56,10 @@ class Agent : Application() {
         private set
     @Volatile internal var desiredActive: Boolean = false
         private set
+    @Volatile internal var onboardingDone: Boolean = false
+        private set
+    @Volatile internal var overlayEnabled: Boolean = true
+        private set
     @Volatile internal var bridge: Bridge? = null
     @Volatile internal var dashboardFocused = false
     @Volatile private var httpServer: McpHttpServer? = null
@@ -63,6 +67,12 @@ class Agent : Application() {
     @Volatile internal var harnessRunning: Boolean = false
         private set
     @Volatile internal var harnessStatus: String = ""
+        private set
+    @Volatile internal var lastHarnessGoal: String = ""
+        private set
+    @Volatile internal var lastHarnessResult: HarnessRunResult? = null
+        private set
+    @Volatile internal var currentHarnessStep: Int = 0
         private set
 
     internal val running: Boolean get() = httpServer?.isRunning == true
@@ -89,12 +99,14 @@ class Agent : Application() {
         super.onCreate()
         nm.cancel(NOTICE)
         nm.createNotificationChannel(
-            NotificationChannel(CHANNEL, "DroidBox MCP 服务", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL, "Manoe MCP 服务", NotificationManager.IMPORTANCE_LOW)
         )
         policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.STRICT)
         config = runCatching { vault.loadConfig() }.getOrDefault(ServerConfig())
         llmConfig = runCatching { vault.loadLlmConfig() }.getOrDefault(LlmConfig())
         desiredActive = runCatching { vault.loadDesiredActive() }.getOrDefault(false)
+        onboardingDone = runCatching { vault.loadOnboardingDone() }.getOrDefault(false)
+        overlayEnabled = runCatching { vault.loadOverlayEnabled() }.getOrDefault(true)
 
         val storedKeys = runCatching { vault.loadApiKeys() }.getOrDefault(emptyList())
         keyManager = ApiKeyManager(
@@ -105,7 +117,8 @@ class Agent : Application() {
 
         mcpEngine = McpEngine(
             backend = LocalBackend(),
-            renderer = AndroidRenderer()
+            renderer = AndroidRenderer(),
+            onVisualEvent = ::onVisualEvent
         )
 
         val screen = object : BroadcastReceiver() {
@@ -153,9 +166,38 @@ class Agent : Application() {
             while (harnessLogs.size > 20) harnessLogs.removeLast()
         }
         harnessStatus = entry.summary
+        currentHarnessStep = entry.step
+        bridge?.hud?.onAiStep(entry.step, entry.kind, entry.summary)
         handler.post {
             if (running) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
+        }
+    }
+
+    private fun onHarnessThought(step: Int, snippet: String) {
+        if (snippet.isBlank()) return
+        bridge?.hud?.onAiThought(step, snippet)
+    }
+
+    private fun onVisualEvent(event: VisualEvent) {
+        if (!overlayEnabled) return
+        bridge?.hud?.onVisualEvent(event, fromAi = harnessRunning, step = currentHarnessStep)
+    }
+
+    internal fun setOverlayEnabled(value: Boolean) {
+        overlayEnabled = value
+        runCatching { vault.saveOverlayEnabled(value) }
+        bridge?.hud?.setEnabled(value)
+        changed?.invoke()
+    }
+
+    internal fun stopFromOverlay() {
+        handler.post {
+            if (harnessRunning) {
+                stopHarness()
+            } else if (running) {
+                stop("已通过屏幕浮窗停止 MCP 服务。", userInitiated = true)
+            }
         }
     }
 
@@ -228,6 +270,12 @@ class Agent : Application() {
         runCatching { vault.saveDesiredActive(active) }
     }
 
+    internal fun setOnboardingDone(done: Boolean) {
+        onboardingDone = done
+        runCatching { vault.saveOnboardingDone(done) }
+        changed?.invoke()
+    }
+
     internal fun onSystemTrigger(source: String) {
         handler.post {
             if (!desiredActive || !config.autoStart || running || stopping || busy) return@post
@@ -283,7 +331,7 @@ class Agent : Application() {
     internal fun buildAgentConfigPrompt(key: ApiKeyRecord): String {
         val url = if (config.bindAll) primaryLanUrl() else loopbackUrl()
         val extra = if (config.bindAll) "\n如果是运行在这台手机本机的 Agent（如 dsh / Termux），请将 url 改为：${loopbackUrl()}" else ""
-        return """请帮我把下面这台 Android 手机上的 DroidBox Streamable HTTP MCP 服务器添加到你的 MCP 配置中，并用 device_list 验收连通性：$extra
+        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中，并用 device_list 验收连通性：$extra
 
 ```json
 {
@@ -300,9 +348,9 @@ class Agent : Application() {
         val halt = PendingIntent.getBroadcast(this, 1, Intent(this, Stop::class.java), immutable)
         val open = PendingIntent.getActivity(this, 2, Intent(this, Dashboard::class.java), immutable)
         val title = when {
-            harnessRunning -> "DroidBox AI 任务执行中"
-            bridge == null -> "DroidBox MCP · 等待无障碍服务"
-            else -> "DroidBox MCP 服务运行中"
+            harnessRunning -> "Manoe AI 任务执行中"
+            bridge == null -> "Manoe MCP · 等待无障碍服务"
+            else -> "Manoe MCP 服务运行中"
         }
         val text = when {
             harnessRunning && harnessStatus.isNotEmpty() -> harnessStatus
@@ -335,7 +383,7 @@ class Agent : Application() {
             healthSupplier = {
                 jObj(
                     "ok" to true,
-                    "server" to "droidbox-standalone",
+                    "server" to "manoe-standalone",
                     "version" to McpEngine.VERSION,
                     "accessibility_ready" to (bridge != null),
                     "policy" to policy.wire
@@ -399,11 +447,16 @@ class Agent : Application() {
         val harness = MiniHarness(
             engine = mcpEngine,
             config = llmConfig,
-            onProgress = ::recordHarnessStep
+            onProgress = ::recordHarnessStep,
+            onThought = ::onHarnessThought
         )
         activeHarness = harness
         harnessRunning = true
+        lastHarnessGoal = goal.trim()
+        lastHarnessResult = null
+        currentHarnessStep = 0
         harnessStatus = "准备执行任务…"
+        bridge?.hud?.onAiStart(lastHarnessGoal)
         if (running) nm.notify(NOTICE, buildNotification())
         changed?.invoke()
 
@@ -415,7 +468,10 @@ class Agent : Application() {
                     activeHarness = null
                     harnessRunning = false
                 }
+                lastHarnessResult = result
+                currentHarnessStep = result.stepsUsed
                 harnessStatus = result.finalText
+                bridge?.hud?.onAiEnd(result.ok, result.cancelled, result.stepsUsed, result.finalText)
                 message = if (result.ok) "AI 任务完成（${result.stepsUsed} 步）：${result.finalText}"
                 else result.finalText
                 if (running) nm.notify(NOTICE, buildNotification())
