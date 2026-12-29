@@ -10,6 +10,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 private class FakeRenderer : ImageRenderer {
     var draws = 0
+    lateinit var encoded: PixelImage
+    var jpegQuality = 0
     override fun annotate(
         image: PixelImage,
         region: Box,
@@ -20,7 +22,9 @@ private class FakeRenderer : ImageRenderer {
         val placed = Vision.computeLabels(image.width, image.height, region, proposals, fullFrame) { label ->
             (label.length * 7) to 12
         }
-        return placed.map { it.first }
+        val labels = placed.map { it.first }
+        Vision.drawVisualCenters(image, region, labels)
+        return labels
     }
 
     override fun drawGrid(image: PixelImage, region: Box, fullWidth: Int, fullHeight: Int, subtle: Boolean) {
@@ -29,12 +33,17 @@ private class FakeRenderer : ImageRenderer {
     }
 
     override fun encodeJpeg(image: PixelImage, quality: Int): ByteArray {
+        encoded = image
+        jpegQuality = quality
         // Synthetic byte payload proportional to pixel count and quality so budget stepping is exercised.
         val size = maxOf(64, (image.width * image.height * quality) / 3000)
         return ByteArray(size) { (it and 0xff).toByte() }
     }
 
-    override fun encodePng(image: PixelImage): ByteArray = ByteArray(1024) { 0x42 }
+    override fun encodePng(image: PixelImage): ByteArray {
+        encoded = image
+        return ByteArray(1024) { 0x42 }
+    }
 }
 
 private class FakeDeviceBackend : DeviceBackend {
@@ -53,6 +62,9 @@ private class FakeDeviceBackend : DeviceBackend {
     var combinedCaptures = 0
     var blankTree = false
     var reads = 0
+    val captureCount get() = captures
+    val treeCount get() = reads
+    var frame: PixelImage? = null
     val recorded = ArrayList<String>()
     val groups = ArrayList<List<TouchStroke>>()
     var animate = false
@@ -125,7 +137,7 @@ private class FakeDeviceBackend : DeviceBackend {
     }
     override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> {
         captures++
-        return makeImage() to currentInfo()
+        return (frame?.copy() ?: makeImage()) to currentInfo()
     }
     override fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
         combinedCaptures++
@@ -204,7 +216,128 @@ private fun postHttp(
     return code to text
 }
 
+private fun checkVisualFeedback() {
+    var now = 1_000L
+    val device = FakeDeviceBackend().apply {
+        width = 1001
+        height = 801
+        frame = PixelImage(width, height, IntArray(width * height) { 0xffeeeeee.toInt() })
+    }
+    val renderer = FakeRenderer()
+    val engine = McpEngine(device, renderer, clockMs = { now }, sleeper = {})
+    val pink = 0xffff2d95.toInt()
+    fun pixel(x: Int, y: Int) = renderer.encoded.pixels[y * renderer.encoded.width + x]
+    fun call(name: String, vararg args: Pair<String, Any?>): JObj {
+        val rpc = jObj("jsonrpc" to "2.0", "id" to 1, "method" to "tools/call",
+            "params" to jObj("name" to name, "arguments" to jObj(*args)))
+        val result = JsonCodec.parseObject(engine.handleJsonRpc(JsonCodec.stringify(rpc)).first!!).objOrNull("result")!!
+        val meta = result.objOrNull("structuredContent")!!
+        check(result.boolOrNull("isError") == false) { JsonCodec.stringify(meta) }
+        if (meta.has("no_visual_change")) {
+            val text = result.arrOrNull("content")!![1] as JObj
+            check(JsonCodec.parseObject(text.str("text")).boolOrNull("no_visual_change") == true)
+        }
+        return meta
+    }
+    fun tap() = call("click", "x" to 250, "y" to 600)
+    fun shot() = call("screenshot")
+    fun unchanged(meta: JObj) {
+        check(meta.boolOrNull("screen_changed") == false)
+        check(meta.boolOrNull("touch_area_changed") == false)
+        check(meta.boolOrNull("no_visual_change") == true)
+    }
+
+    // No baseline: coordinates and marker are still available, with no invented diff.
+    val first = tap()
+    check(JsonCodec.stringify(first["tapped_native"]) == "[250,600]")
+    check(JsonCodec.stringify(first["tapped_norm1000"]) == "[250,750]")
+    check(device.captureCount == 0 && !first.has("screen_changed"))
+    check(!shot().has("screen_changed") && renderer.encoded.width == 512)
+    check(pixel(128, 307) == pink)
+
+    device.xml = "<hierarchy rotation=\"0\"/>"
+    val trees = device.treeCount
+    val auto = call("screenshot", "annotate" to true)
+    check(device.treeCount == trees && renderer.encoded.width == 768 && renderer.jpegQuality == 70)
+    call("screenshot", "snapshot_id" to auto.str("snapshot_id"), "region" to jArr(20, 20, 220, 220))
+    check(renderer.encoded.width == 768 && device.treeCount == trees)
+    call("screenshot", "quality" to "tiny")
+    check(renderer.encoded.width == 512 && renderer.jpegQuality == 50 && device.treeCount == trees)
+
+    val captures = device.captureCount
+    val observed = call("click", "x" to 250, "y" to 750, "coord_space" to "norm1000",
+        "observe" to "screenshot", "quality" to "original")
+    check(device.captureCount == captures + 1 && device.recorded.last() == "tap:250,600,80")
+    unchanged(observed)
+    check(pixel(250, 600) == pink && pixel(260, 610) == pink && pixel(252, 605) == 0xff170b1d.toInt())
+    val id = observed.str("snapshot_id")
+    val crop = call("screenshot", "snapshot_id" to id, "region" to jArr(225, 575, 275, 625), "quality" to "original")
+    check(!crop.has("tapped_native") && renderer.encoded.pixels.all { it == 0xffeeeeee.toInt() })
+    call("click", "snapshot_id" to id, "x" to 250, "y" to 600, "strict_snapshot" to true)
+    val zoom = call("screenshot", "region" to jArr(220, 560, 320, 660), "grid" to true)
+    unchanged(zoom)
+    check(renderer.encoded.width == 400 && pixel(122, 162) == pink)
+    check(!shot().has("tapped_native") && pink !in renderer.encoded.pixels)
+
+    tap()
+    device.frame!!.fillRect(Box(230, 580, 270, 620), 0xff000000.toInt())
+    val local = call("screenshot", "region" to jArr(0, 0, 250, 600))
+    check(local.boolOrNull("screen_changed") == false && local.boolOrNull("touch_area_changed") == true)
+    check(!local.has("no_visual_change") && pink !in renderer.encoded.pixels)
+    tap()
+    device.frame!!.fillRect(Box(0, 0, 1001, 200), 0xff000000.toInt())
+    val global = shot()
+    check(global.boolOrNull("screen_changed") == true && global.boolOrNull("touch_area_changed") == false)
+    check(!global.has("no_visual_change"))
+    val autoObs = call("click", "x" to 1000, "y" to 800, "observe" to "grid")
+    unchanged(autoObs)
+    check(JsonCodec.stringify(autoObs["tapped_norm1000"]) == "[1000,1000]")
+    check(renderer.encoded.width == 768 && renderer.jpegQuality == 70 && renderer.encoded.pixels.last() == pink)
+    val tinyObs = call("click", "x" to 0, "y" to 0, "observe" to "screenshot", "quality" to "tiny")
+    unchanged(tinyObs)
+    check(renderer.encoded.width == 512 && renderer.jpegQuality == 50 && pixel(0, 0) == pink)
+
+    fun invalidatedBy(change: () -> Unit) {
+        tap()
+        change()
+        val after = shot()
+        check(!after.has("tapped_native") && !after.has("screen_changed") && pink !in renderer.encoded.pixels)
+    }
+    invalidatedBy { now += SnapshotStore.TAP_TTL_MS }
+    invalidatedBy { device.rotation = 1 }
+    invalidatedBy { device.currentPkg = "com.example.other" }
+    invalidatedBy { call("key", "key" to "back") }
+    invalidatedBy { call("app", "action" to "open", "package" to device.currentPkg) }
+
+    // Re-rendering an older snapshot must not replace the latest pre-click frame.
+    val older = shot().str("snapshot_id")
+    now++
+    device.frame!!.fillRect(Box(0, 300, 1001, 801), 0xff555555.toInt())
+    shot()
+    call("screenshot", "snapshot_id" to older, "region" to jArr(0, 0, 200, 200))
+    tap()
+    unchanged(shot())
+    now += SnapshotStore.TTL_MS
+    tap()
+    check(!shot().has("screen_changed"))
+
+    check(Vision.gridStep(1000, 1000) == 100 && Vision.gridStep(600, 1000) == 100)
+    check(Vision.gridStep(599, 1000) == 50 && Vision.gridStep(300, 1000) == 50)
+    check(Vision.gridStep(299, 1000) == 25)
+    val image = PixelImage(400, 200, IntArray(400 * 200))
+    renderer.annotate(image, Box(100, 200, 200, 250), listOf(
+        Proposal("V", Box(110, 210, 130, 230), "V01"), Proposal("T", Box(150, 210, 170, 230), "T01")
+    ), false)
+    check(image.pixels[82 * 400 + 82] == 0xffffd35c.toInt())
+    check(image.pixels[82 * 400 + 85] == 0xff071823.toInt())
+    check(image.pixels[82 * 400 + 242] == 0)
+    val small = Vision.computeLabels(100, 100, Box(0, 0, 100, 100),
+        listOf(Proposal("V", Box(40, 40, 50, 50), "V01")), true) { 21 to 12 }
+    check(small.single().second.intersect(Box(42, 42, 49, 49)).area == 0L)
+}
+
 internal fun checkStandaloneMcp() {
+    checkVisualFeedback()
     // 1. JsonCodec round-trip & strictness
     val parsed = JsonCodec.parseObject("""{"a":1,"b":true,"c":"你好\n\"x\"","d":[1,2.5,null]}""")
     check(parsed.intOrNull("a") == 1 && parsed.boolOrNull("b") == true && parsed.str("c") == "你好\n\"x\"")

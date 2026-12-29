@@ -620,6 +620,7 @@ internal data class LlmConfig(
             append("- Use observe_region=[left,top,right,bottom] in native pixels for local images and stability. Use wait_for(changed/stable) or batch wait_change/wait_stable with region to ignore background animations.\n")
             append("- Observe with screenshot() or observe='screenshot': clean image plus numbered controls, auto-labeled when none. Prefer click(snapshot_id=..., target_id='T01') using the actual listed ID even if undrawn. IDs belong to that snapshot only.\n")
             append("- For missing targets, reuse screenshot(snapshot_id=..., annotate=true) to draw T controls and V visual candidates on the same frame. Only request region when zoom is needed. After a change get a fresh snapshot.\n")
+            append("- In games or screens without UI controls, verify the Vxx center dot is inside the button before tapping. Use click(..., observe='screenshot') and check the magenta crosshair and no_visual_change. If off-center, correct in the opposite direction (above means increase y), or zoom with screenshot(snapshot_id=..., region=..., grid=true). Verify the outcome before retrying.\n")
         } else {
             append("- Vision is disabled. Read ui_tree(compact=true) or find, then use selectors. Do not request image observations.\n")
         }

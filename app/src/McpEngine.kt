@@ -401,7 +401,7 @@ internal class McpEngine(
             content.add(jObj("type" to "image", "mimeType" to frame.mime, "data" to frame.dataBase64))
             val includeText = merged.has("ui") || merged.has("labels") || merged.has("coord_grid") ||
                 merged.has("stable") || merged.has("completed") || merged.has("found") ||
-                merged.has("observation_error") || merged.has("method")
+                merged.has("observation_error") || merged.has("method") || merged.has("tapped_native")
             if (includeText) {
                 content.add(jObj("type" to "text", "text" to JsonCodec.stringify(merged)))
             }
@@ -479,8 +479,8 @@ internal class McpEngine(
         }
     }
 
-    private fun parseQuality(args: JObj): String {
-        val q = args.strOrNull("quality") ?: Vision.DEFAULT_QUALITY
+    private fun parseQuality(args: JObj): String? {
+        val q = args.strOrNull("quality") ?: return null
         if (q !in Vision.PROFILES) throw IllegalArgumentException("invalid quality '$q'")
         return q
     }
@@ -521,7 +521,7 @@ internal class McpEngine(
         val region: Box?,
         val annotateView: Boolean?,
         val grid: Boolean,
-        val quality: String,
+        val quality: String?,
         val waitMs: Int,
         val includeUi: Boolean?,
         val waitStable: Boolean
@@ -1000,6 +1000,7 @@ internal class McpEngine(
             throw IllegalArgumentException("choose exactly one complete click mode")
         }
 
+        val preFrame = snapshots.latestFrame(expected)
         snapshots.clear()
         val duration = if (gesture == "long") holdMs else 80
         onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
@@ -1009,7 +1010,9 @@ internal class McpEngine(
             onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
             backend.tap(point.first, point.second, 80, expected, deadline)
         }
-        return observeAfterAction(jObj("ok" to true), obs)
+        val result = snapshots.recordTap(point, expected, preFrame)
+        result.put("ok", true)
+        return observeAfterAction(result, obs)
     }
 
     private fun runSwipe(args: JObj): JObj {
@@ -1430,11 +1433,16 @@ internal class McpEngine(
         "items" to jObj("type" to "integer", "minimum" to 0, "maximum" to 65535),
         "description" to "Native [left,top,right,bottom] pixels, exclusive right/bottom.")
 
-    private fun observeProps(defaultQuality: String): List<Pair<String, JObj>> = listOf(
+    private fun qualityProp() = "quality" to jObj(
+        "type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"),
+        "description" to "Omit for tiny with UI controls or low on control-free screens."
+    )
+
+    private fun observeProps(): List<Pair<String, JObj>> = listOf(
         "observe_region" to regionSchema(),
         "observe" to jObj("type" to "string", "enum" to jArr("none", "screenshot", "annotated", "grid"), "default" to "none",
             "description" to "screenshot: clean image with UI targets, auto-label if none. annotated: force labels. grid: coordinate ruler."),
-        "quality" to jObj("type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"), "default" to defaultQuality),
+        qualityProp(),
         "wait_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to 500),
         "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic for screenshot and annotated)."),
         "wait_stable" to jObj("type" to "boolean", "default" to false)
@@ -1451,7 +1459,6 @@ internal class McpEngine(
     }
 
     private fun buildToolSchemas(): JArr {
-        val dq = Vision.DEFAULT_QUALITY
         val devId = "device_id" to jObj("type" to "string", "description" to "Optional; defaults to '$DEVICE_ID'.")
         val pixel = jObj("type" to "integer", "minimum" to 0, "maximum" to 65535)
         val coordSpace = "coord_space" to jObj("type" to "string", "enum" to jArr("native", "norm1000"), "default" to "native")
@@ -1459,7 +1466,7 @@ internal class McpEngine(
         fun props(vararg pairs: Pair<String, Any?>): JObj = jObj(*pairs)
         fun withObs(vararg pairs: Pair<String, Any?>): JObj {
             val obj = jObj(*pairs)
-            for ((k, v) in observeProps(dq)) obj.put(k, v)
+            for ((k, v) in observeProps()) obj.put(k, v)
             return obj
         }
 
@@ -1512,7 +1519,7 @@ internal class McpEngine(
                 "Clean image + snapshot_id + ui.targets with clickable T IDs. Auto-label only without controls. Reuse snapshot_id to annotate or crop the same image. V=visual. grid=true adds a 0-1000 ruler.",
                 props(
                     devId,
-                    "quality" to jObj("type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"), "default" to dq),
+                    qualityProp(),
                     "annotate" to jObj("type" to "boolean", "description" to "Omit for auto, true forces T/V labels, false disables labels."),
                     "region" to jObj("description" to "Optional zoom by T/V ID, R01-R09 (3x3), or [left,top,right,bottom] image pixels."),
                     "snapshot_id" to jObj("type" to "string"),
@@ -1553,7 +1560,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "click",
-                "Tap, long-press or double-tap a unique selector/xpath, snapshot_id + target_id (T from ui.targets even if undrawn, or V from labels), or x,y coordinates (native, snapshot, or norm1000).",
+                "Tap, long-press or double-tap a unique selector/xpath, snapshot_id + target_id (T from ui.targets even if undrawn, or V from labels), or x,y coordinates (native, snapshot, or norm1000). Observe the magenta tap marker and check no_visual_change against the previous screenshot.",
                 withObs(
                     devId,
                     "x" to pixel, "y" to pixel,
