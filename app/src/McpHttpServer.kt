@@ -8,9 +8,12 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
-import java.net.URLDecoder
 import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class McpHttpServer(
@@ -35,9 +38,8 @@ internal class McpHttpServer(
             val srv = ServerSocket(port, 32, InetAddress.getByName(bindHost))
             srv.reuseAddress = true
             socket = srv
-            val workers = Executors.newFixedThreadPool(8) { r ->
-                Thread(r, "manoe-mcp-worker").apply { isDaemon = true }
-            }
+            val workers = ThreadPoolExecutor(0, 32, 20, TimeUnit.SECONDS, SynchronousQueue(),
+                ThreadFactory { r -> Thread(r, "manoe-mcp-worker").apply { isDaemon = true } })
             pool = workers
             val thread = Thread({
                 while (running.get()) {
@@ -49,7 +51,11 @@ internal class McpHttpServer(
                         if (!running.get()) break
                         continue
                     }
-                    workers.execute { handleClient(client) }
+                    try {
+                        workers.execute { handleClient(client) }
+                    } catch (_: RejectedExecutionException) {
+                        runCatching { client.close() }
+                    }
                 }
             }, "manoe-mcp-accept").apply { isDaemon = true }
             acceptThread = thread
@@ -165,10 +171,9 @@ internal class McpHttpServer(
                 }
 
                 val started = System.currentTimeMillis()
-                val (responseJson, opName) = engine.handleJsonRpc(req.body)
+                val (responseJson, opName, ok) = engine.handleJsonRpc(req.body)
                 val elapsed = System.currentTimeMillis() - started
                 if (opName !in setOf("ping", "notifications/initialized")) {
-                    val ok = responseJson == null || !responseJson.contains("\"isError\":true") && !responseJson.contains("\"error\":{")
                     runCatching {
                         onCallLog(McpCallLog(started, keyRecord.name, opName, ok, elapsed))
                     }
@@ -266,21 +271,6 @@ internal class McpHttpServer(
             offset += n
         }
         return buf
-    }
-
-    private fun parseQuery(raw: String): Map<String, String> {
-        if (raw.isEmpty()) return emptyMap()
-        val map = LinkedHashMap<String, String>()
-        for (pair in raw.split('&')) {
-            if (pair.isEmpty()) continue
-            val eq = pair.indexOf('=')
-            val k = if (eq >= 0) pair.substring(0, eq) else pair
-            val v = if (eq >= 0) pair.substring(eq + 1) else ""
-            runCatching {
-                map[URLDecoder.decode(k, "UTF-8").lowercase()] = URLDecoder.decode(v, "UTF-8")
-            }
-        }
-        return map
     }
 
     private fun writeResponse(

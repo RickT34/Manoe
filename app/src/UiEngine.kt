@@ -120,7 +120,7 @@ internal object UiEngine {
     )
     private val FLAGS = listOf(
         "clickable", "long-clickable", "checkable", "checked",
-        "selected", "scrollable", "focused", "password"
+        "selected", "scrollable", "editable", "focused", "password"
     )
     private val REDACT_ATTRS = listOf("text", "content-desc", "hint", "hintText", "description", "value")
     private val BOUNDS_NUM = Regex("-?\\d+")
@@ -364,13 +364,26 @@ internal object UiEngine {
         return item
     }
 
-    fun summary(pkg: String, activity: String, keyboard: Boolean?, root: UiNode, region: Box? = null): JObj {
+    private fun actionable(node: UiNode, region: Box): Boolean {
+        val b = node.bounds
+        return visible(node) && node.attr("enabled") != "false" && node.attr("password") != "true" &&
+            b.centerX in region.left until region.right && b.centerY in region.top until region.bottom &&
+            (node.attr("clickable") == "true" || node.attr("checkable") == "true" ||
+                node.attr("long-clickable") == "true" || node.attr("editable") == "true")
+    }
+
+    const val TARGET_LIMIT = 80
+
+    fun summary(pkg: String, activity: String, keyboard: Boolean?, root: UiNode, region: Box? = null,
+                controls: List<ControlSignature>? = null): JObj {
         val visibleNodes = root.iter().filter(::visible).toList()
         val focused = visibleNodes.firstOrNull { it.attr("focused") == "true" }
         val interactiveLabeled = ArrayList<JObj>()
         val interactiveOnly = ArrayList<JObj>()
         val labeledOnly = ArrayList<JObj>()
+        val numbered = controls?.associateBy { it.box }
         for (n in visibleNodes) {
+            if (numbered?.containsKey(n.bounds) == true) continue
             if (region != null) {
                 val cx = n.bounds.centerX
                 val cy = n.bounds.centerY
@@ -390,6 +403,7 @@ internal object UiEngine {
             }
         }
         val targets = ArrayList<JObj>(interactiveLabeled.size + interactiveOnly.size + labeledOnly.size).apply {
+            controls?.forEach { add(it.item) }
             addAll(interactiveLabeled)
             addAll(interactiveOnly)
             addAll(labeledOnly)
@@ -404,8 +418,8 @@ internal object UiEngine {
             "keyboard" to keyboard,
             "dialog" to hasDialog,
             "focus" to focused?.let(::compact),
-            "targets" to jArrFromList(targets.take(80)),
-            "truncated" to (targets.size > 80)
+            "targets" to jArrFromList(targets.take(TARGET_LIMIT)),
+            "truncated" to (targets.size > TARGET_LIMIT)
         )
     }
 
@@ -478,42 +492,59 @@ internal object UiEngine {
         return node.bounds.centerX to node.bounds.centerY
     }
 
-    data class ControlSignature(val box: Box, val signatures: List<String>)
+    class ControlSignature(val box: Box, nodes: List<UiNode>, val item: JObj) {
+        val signatures by lazy(LazyThreadSafetyMode.NONE) { nodes.map(::subtreeDigest) }
+        val id get() = item.str("target_id")
+    }
 
     private val SIG_KEYS = listOf(
         "package", "class", "resource-id", "text", "content-desc",
-        "clickable", "checkable", "long-clickable", "checked", "selected"
+        "clickable", "checkable", "long-clickable", "checked", "selected", "editable", "enabled", "password", "hint"
     )
+
+    private fun subtreeDigest(node: UiNode): String {
+        val text = buildString {
+            for (child in node.iter()) {
+                for (key in SIG_KEYS) append(child.attr(key).orEmpty()).append('\u001f')
+                append('\u001e')
+            }
+        }
+        val bytes = MessageDigest.getInstance("SHA-256").digest(text.toByteArray(Charsets.UTF_8))
+        val hex = "0123456789abcdef"
+        return buildString(64) {
+            for (b in bytes) {
+                append(hex[(b.toInt() and 255) ushr 4])
+                append(hex[b.toInt() and 15])
+            }
+        }
+    }
 
     fun controls(root: UiNode, width: Int, height: Int): List<ControlSignature> {
         val display = Box(0, 0, width, height)
         val maxArea = width.toLong() * height.toLong() * 65L / 100L
-        val grouped = LinkedHashMap<Box, MutableList<String>>()
+        val grouped = LinkedHashMap<Box, MutableList<UiNode>>()
+        val items = HashMap<Box, JObj>()
         for (node in root.iter()) {
-            if (node.attr("enabled") == "false" || node.attr("visible-to-user") == "false") continue
-            val interactive = node.attr("clickable") == "true" ||
-                node.attr("checkable") == "true" ||
-                node.attr("long-clickable") == "true"
-            if (!interactive) continue
+            if (!actionable(node, display)) continue
             val clipped = node.bounds.intersect(display)
             if (clipped.area <= 0 || clipped.area > maxArea) continue
-            val sb = StringBuilder()
-            for (child in node.iter()) {
-                for (k in SIG_KEYS) {
-                    sb.append(child.attr(k).orEmpty()).append('\u001f')
-                }
-                sb.append('\u001e')
+            val item = compact(node).put("bounds", clipped.toJsonArray()).put("center", clipped.centerJson())
+            if (!item.has("text") && !item.has("description") && !item.has("hint")) {
+                node.iter().drop(1).filter { visible(it) && it.attr("password") != "true" }
+                    .mapNotNull { it.attr("text")?.ifBlank { null } ?: it.attr("content-desc")?.ifBlank { null } }
+                    .firstOrNull()?.let { item.put("description", it.take(160)) }
             }
-            val digest = MessageDigest.getInstance("SHA-256")
-                .digest(sb.toString().toByteArray(Charsets.UTF_8))
-                .joinToString("") { "%02x".format(it) }
-            grouped.getOrPut(clipped) { ArrayList() }.add(digest)
+            if (clipped !in items || item.has("text") || item.has("description")) items[clipped] = item
+            grouped.getOrPut(clipped) { ArrayList() }.add(node)
         }
         return grouped.entries
-            .sortedWith(compareBy<Map.Entry<Box, MutableList<String>>> { it.key.area }
-                .thenBy { it.key.left }.thenBy { it.key.top }
+            .sortedWith(compareBy<Map.Entry<Box, MutableList<UiNode>>> { it.key.top }
+                .thenBy { it.key.left }.thenBy { it.key.area }
                 .thenBy { it.key.right }.thenBy { it.key.bottom })
             .take(1024)
-            .map { ControlSignature(it.key, it.value.toList()) }
+            .mapIndexed { i, entry ->
+                val id = "T" + (i + 1).toString().padStart(2, '0')
+                ControlSignature(entry.key, entry.value.toList(), items.getValue(entry.key).put("target_id", id))
+            }
     }
 }

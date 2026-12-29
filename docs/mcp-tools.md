@@ -18,15 +18,15 @@
 | `device_list` | 无 | `list[dict]` | 返回本机状态（`id="local"`, `driver="standalone"`, `online`, `security_policy`, `tool_capabilities`） |
 | `device_info` | `device_id?` | `dict` | 返回 `current_app`（`package`/`activity`）、原生分辨率、`securityPolicy` 及受保护态原因 `protectedReason`/`protectedDetail` |
 | `ui_tree` | `device_id?`, `compact`（默认 `false`） | `CallToolResult` | 默认返回已脱敏 XML；`compact=true` 返回应用、弹窗、焦点及最多 80 个含 `bounds`/`center`/`hint`/`flags` 的可见控件数组 |
-| `screenshot` | `device_id?`, `quality`（默认 `"tiny"`，可选 `"low"` \| `"standard"` \| `"high"` \| `"original"`）, `annotate`, `grid`, `region?`, `snapshot_id?`, `include_ui` | `CallToolResult` | 截屏或基于父快照裁剪放大；支持 `annotate=true`（T/V/R 标注）、`grid=true`（0–1000 归一化标尺）与 `include_ui=true` |
+| `screenshot` | `device_id?`, `quality`（默认 `"tiny"`，可选 `"low"` \| `"standard"` \| `"high"` \| `"original"`）, `annotate?`, `grid`, `region?`, `snapshot_id?`, `include_ui?` | `CallToolResult` | 原图与编号控件树，无有效控件时自动尝试视觉标注。支持复用快照、手动裁剪和坐标网格 |
 | `find` | **二选一**：`selector` \| `xpath`；`device_id?` | `list[dict]` | 返回最多 100 个可见匹配节点的紧凑摘要（含原生 `bounds` 与 `center`，密码已脱敏） |
-| `wait_for` | `condition`（`"visible"` \| `"gone"` \| `"focused"` \| `"foreground"` \| `"leave"`）, `selector?`, `xpath?`, `package?`, `timeout`（`0..30` 秒，默认 `5`）, `device_id?` | `{"ok": true, "condition"}` | 只读轮询等待（每 250ms）；`foreground`/`leave` 仅传 `package`，其余仅传 `selector` 或 `xpath`，超时返回 `wait_timeout` |
+| `wait_for` | `condition`, `selector?`, `xpath?`, `package?`, `region?`, `timeout`（0–30 秒，默认 5）, `device_id?` | `{"ok":true,"condition":"stable"}` | `foreground` / `leave` 传包名，`visible` / `gone` / `focused` 传选择器或 XPath，`changed` / `stable` 传可选区域并使用正超时。超时返回 `wait_timeout` |
 | `app` | `action`（`"list"` \| `"current"` \| `"info"` \| `"open"`）, `query?`, `name?`, `package?`, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 查询前台应用（与 `device_info` 契约对齐）、筛选可启动应用列表或按包名/本地化应用名启动应用 |
 | `click` | **四选一**：`selector` \| `xpath` \| (`snapshot_id` + `target_id`) \| (`x`, `y`, 可选 `snapshot_id` 或 `coord_space="norm1000"`)；另有 `gesture`（`tap`/`long`/`double`）, `hold_ms`, `strict_snapshot`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable`, `device_id?` | `CallToolResult` | 单击、长按或双击；支持控件选择器、标注标签、原生像素、快照像素与 0–1000 归一化坐标 |
 | `swipe` | 4 坐标（支持 `coord_space="norm1000"` 或 `snapshot_id`/`strict_snapshot`）**或**方向（`direction`, 可选 `distance`/`scroll_to`/`max_swipes`）；另有 `duration`, `drag`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable`, `device_id?` | `CallToolResult` | 滑动、拖拽或按方向滚动直到 `scroll_to` 选择器出现（不自动点击） |
 | `input_text` | `text`, `clear`（默认 `false`）, `device_id?`, `method`（默认 `"auto"`）, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 通过无障碍 `ACTION_SET_TEXT` 在当前焦点输入框插入或替换文本（密码框自动拦截） |
-| `key` | `key`（`"home"` \| `"back"` \| `"recent"` \| `"notifications"` \| `"quick_settings"`）, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 触发系统导航键、展开通知栏或快捷设置；解锁态放行 `home` 脱困，`balanced`/`full-access` 同时放行 `back` 脱困 |
-| `batch` | `steps`（1–20 步 `tap`/`swipe`/`sleep`/`key`，支持 `coord_space="norm1000"`，总 `sleep` ≤ 15s）, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 单回合串行执行多步动作并在末尾统一观察；遇错即停并报告已完成步数，绝不重放已完成动作 |
+| `key` | `key`（`"home"` \| `"back"` \| `"recent"` \| `"notifications"` \| `"quick_settings"`）, `device_id?`, `observe`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 触发系统导航键、展开通知栏或快捷设置；两档策略在解锁时均可用 `home` 和 `back` 脱困 |
+| `batch` | `steps`（1–20 步）, `native_sequence?`, `device_id?`, `observe`, `observe_region?`, `quality`, `wait_ms`, `include_ui`, `wait_stable` | `CallToolResult` | 在本地执行手势、重复动作、输入、按键和条件等待，末尾统一观察。遇错即停，不重放已完成的动作 |
 
 ## 选择器（`Selector`）
 
@@ -39,16 +39,59 @@
 ## 视觉快照、标注与画质档位
 
 - **画质档位（`quality`）**：
-  - `"tiny"`（默认）：长边 ≤ 512、自适应压图至 ≤ 9.5 KB，并启用低干扰 0–1000 网格，兼顾极速传输与各类客户端内联上限。
+  - `"tiny"`（默认）：长边 ≤ 512，自适应压图。显式传入 `grid=true` 可启用低干扰 0–1000 网格。
   - `"low"`（长边 ≤ 768，JPEG 70）、`"standard"`（长边 ≤ 1280，JPEG 80）、`"high"`（长边 ≤ 1920，JPEG 90）、`"original"`（原始分辨率无损 PNG）。
-- **标注模式（`annotate=true`）**：
+- **默认观察**。省略 `annotate` 时优先返回无标注截图和 `ui.targets`（最多 80 项，坐标为设备原生像素），无有效控件时才自动标注。可用 `click(snapshot_id=..., target_id="T01")` 点击有编号的控件。`include_ui=false` 省略树，`annotate=false` 禁止标注。网格和禁用标注模式默认不附树，可用 `include_ui=true` 请求。
+- **复用快照**。`screenshot(snapshot_id=..., annotate=true)` 复用旧画面与控件编号，不重新截屏。返回的派生快照有独立 ID，沿用原有效期。界面变化后应重新截图。内置执行器将控件信息转换为紧凑文本，外部客户端接收结构化 JSON。
+- **标注模式**。强制标注时传入 `annotate=true`。`labels` 只列出画面实际绘制的框（最多 24 个），T 和 V 独立编号。
   - `T*`（精准青）：无障碍控件框；点击 `target_id="T05"` 前自动重核控件签名与边界。
   - `V*`（视觉金）：端侧边缘轮廓检测补全框；点击前自动校验局部像素变化。
-  - `R*`（分区蓝）：元素超过 24 个时自动退化为 3×3 分区，仅供 `screenshot(snapshot_id=..., region="R05")` 局部放大，不可直接点击。
+  - 仅指定 `region` 时放大，可用 T/V 编号、快照像素框或九宫格编号 `R01` 到 `R09`。例如 `screenshot(snapshot_id=..., region="R05")` 放大中间区域。R 编号不可点击。
 - **动作后观察（`observe` + `wait_stable`）**：
   - 支持 `observe="none" | "screenshot" | "annotated" | "grid"`，`wait_ms` 范围 `0..5000`（默认 `500`）。
+  - `screenshot` 使用默认观察策略，`annotated` 强制标注，`grid` 只绘制网格。
   - 开启 `wait_stable=true` 时，端侧对缩略图做快速像素差采样，画面稳定即提前返回（上限 3 秒）。
   - 若动作已执行但只读观察短暂失败，只对只读观察重试 1 次，绝不重放动作本身。
+
+## 局部观察和密集操作
+
+在支持 `observe` 的工具上设置 `observe_region=[left,top,right,bottom]`，只返回指定区域的图像。坐标为设备原生像素，右、下边界不包含在内。Android 仍会截取屏幕帧，手机在本地裁剪后编码。开启 `wait_stable=true` 时也只比较选区，背景动画不会干扰判断。
+
+`wait_for` 的 `changed` 比较当前帧与首次采样，`stable` 比较相邻采样。两者都可以传 `region` 限定范围，省略时比较全屏。像素变化仅代表画面改变，具体操作结果仍需核对。
+
+下面的 `batch` 在点按前保存基准帧，等待目标区域变化并稳定，然后只返回该区域。
+
+```json
+{
+  "steps": [
+    {"action":"tap","x":480,"y":745},
+    {"action":"wait_change","region":[120,600,700,900],"timeout_ms":2500},
+    {"action":"wait_stable","region":[120,600,700,900]}
+  ],
+  "observe":"screenshot",
+  "observe_region":[120,600,700,900],
+  "wait_ms":0
+}
+```
+
+- `wait_change` 以上一动作或合并手势组开始前的画面为基准。放在首步时从当前画面开始等待。批内两种视觉等待的 `timeout_ms` 为 1–15000 毫秒，默认 3000。
+- `repeat_tap` 和 `repeat_swipe` 沿用 `tap`、`swipe` 的坐标与时长，必须指定 `count`（1–20）。`interval_ms` 是动作结束后的额外等待，默认 0 毫秒。可加 `"until":{"label":"完成"}`，每次派发前检查，匹配后停止整批并返回 `stopped_early=true`。
+- `parallel` 同时执行 2–5 条手指轨迹。每根手指独立指定 `tap` 或直线 `swipe`、坐标和 `duration_ms`。例如双指向外滑动：
+
+```json
+{
+  "steps": [{
+    "action":"parallel",
+    "fingers":[
+      {"action":"swipe","coord_space":"norm1000","x1":450,"y1":500,"x2":200,"y2":500,"duration_ms":350},
+      {"action":"swipe","coord_space":"norm1000","x1":550,"y1":500,"x2":800,"y2":500,"duration_ms":350}
+    ]
+  }]
+}
+```
+
+- `batch` 默认合并相邻的点击、滑动及无条件重复动作。每组按设备支持的轨迹数和 Manoe 的 10 秒手势时长上限拆分。组内相邻动作至少相隔 1 毫秒，以区分抬起和下一次按下。带 `until` 的重复动作逐次派发。窗口和权限在每组派发前校验，已提交的手势不能逐点撤回，暂停和停止在下一组前生效。可设置 `native_sequence=false` 逐次派发。
+- 保留 `sleep`、`key`、`input_text`。重复展开后最多 100 次操作，显式休眠和重复间隔总计最多 15 秒。`completed` 统计已处理的顶层步骤，`touches` 统计已确认完成的触摸轨迹。失败时检查 `failed_step`（从 0 开始）及 `error`，不要直接重放整批。
 
 ## 健康检查端点
 

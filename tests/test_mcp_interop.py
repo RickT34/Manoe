@@ -39,6 +39,9 @@ async def verify_mcp(port: int, token: str) -> None:
                 "find", "wait_for", "app", "click", "swipe", "input_text", "key", "batch",
             }
             assert names == expected, f"unexpected tools: {names}"
+            batch_props = next(t for t in tools.tools if t.name == "batch").inputSchema["properties"]
+            assert batch_props["native_sequence"]["default"] is True
+            assert batch_props["steps"]["items"]["properties"]["interval_ms"]["default"] == 0
 
             dev_list = await session.call_tool("device_list", {})
             assert not dev_list.isError
@@ -56,11 +59,26 @@ async def verify_mcp(port: int, token: str) -> None:
             assert not found.isError
             assert len(found.structuredContent["result"]) == 1
 
-            shot = await session.call_tool("screenshot", {"annotate": True, "grid": True})
+            clean = await session.call_tool("screenshot", {})
+            assert not clean.isError and "labels" not in clean.structuredContent
+            original = clean.structuredContent
+            target = original["ui"]["targets"][0]["target_id"]
+            assert target == "T01"
+            shot = await session.call_tool(
+                "screenshot", {"snapshot_id": original["snapshot_id"], "annotate": True, "grid": True, "include_ui": True}
+            )
             assert not shot.isError
             assert shot.content[0].type == "image"
             assert shot.structuredContent["coord_grid"] == "norm1000"
-            assert any(k.startswith("T") for k in shot.structuredContent["labels"])
+            assert target in shot.structuredContent["labels"]
+            assert original["ui"] == shot.structuredContent["ui"]
+
+            numbered = await session.call_tool(
+                "click", {"snapshot_id": original["snapshot_id"], "target_id": target, "observe": "screenshot"}
+            )
+            assert not numbered.isError and "labels" not in numbered.structuredContent
+            assert numbered.structuredContent["ui"]["targets"][0]["target_id"] == "T01"
+            assert numbered.structuredContent["snapshot_id"] != original["snapshot_id"]
 
             clicked = await session.call_tool("click", {"selector": {"label": "计算"}, "observe": "screenshot"})
             assert not clicked.isError
@@ -78,6 +96,19 @@ async def verify_mcp(port: int, token: str) -> None:
             )
             assert not batched.isError
             assert batched.structuredContent["completed"] == 3
+
+            region = [100, 200, 500, 320]
+            stable = await session.call_tool("wait_for", {"condition": "stable", "region": region, "timeout": 2})
+            assert not stable.isError and stable.structuredContent["ok"]
+            local = await session.call_tool("batch", {
+                "steps": [
+                    {"action": "repeat_tap", "x": 120, "y": 240, "count": 3, "interval_ms": 50},
+                    {"action": "wait_stable", "region": region},
+                ],
+                "observe": "screenshot", "observe_region": region, "quality": "original",
+            })
+            assert not local.isError and local.structuredContent["touches"] == 3
+            assert local.structuredContent["source"] == region and local.structuredContent["size"] == [400, 120]
 
             after = await session.call_tool("app", {"action": "current"})
             assert not after.isError

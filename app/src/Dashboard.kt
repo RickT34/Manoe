@@ -60,6 +60,7 @@ class Dashboard : Activity() {
     private var askedNotice = false
     private var lastRenderStamp = ""
     private var taskSearchQuery = ""
+    private val refreshSearch = Runnable { renderTaskHistoryList() }
     private var taskVisibleLimit = TASK_PAGE_SIZE
     private var selectedTaskId: String? = null
     private val expandedStepIndices = LinkedHashSet<Int>()
@@ -76,6 +77,10 @@ class Dashboard : Activity() {
     private lateinit var headerBar: LinearLayout
     private lateinit var headerPill: UiKit.PillHolder
     private lateinit var pageStack: FrameLayout
+    private var imeVisible = false
+    private lateinit var navDivider: View
+    private lateinit var pauseDetailBtn: LinearLayout
+    private lateinit var pauseGlobalBtn: LinearLayout
     private lateinit var runningBar: LinearLayout
     private lateinit var runningBarDot: View
     private lateinit var runningBarText: TextView
@@ -221,6 +226,7 @@ class Dashboard : Activity() {
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         agent.dashboardFocused = hasFocus && agent.changed === update
+        if (agent.dashboardFocused && agent.message.isNotBlank()) refreshUi()
     }
 
     override fun onPause() {
@@ -316,6 +322,10 @@ class Dashboard : Activity() {
         }
         runningBar.addView(runningBarDot)
         runningBar.addView(runningBarText, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(8) })
+        pauseGlobalBtn = kit.compactChipButton("暂停", null, Palette.AMBER_BG, Palette.AMBER, Palette.AMBER) {
+            if (agent.harnessWaitingUser) showResumeReplyDialog() else agent.pauseHarness()
+        }
+        runningBar.addView(pauseGlobalBtn, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = kit.dp(6) })
         runningBar.addView(stopMini)
         rootLayout.addView(runningBar, LinearLayout.LayoutParams(-1, -2))
 
@@ -326,7 +336,7 @@ class Dashboard : Activity() {
             setPadding(kit.dp(8), kit.dp(8), kit.dp(8), kit.dp(8))
             gravity = Gravity.CENTER_VERTICAL
         }
-        val navDivider = kit.divider()
+        navDivider = kit.divider()
         rootLayout.addView(navDivider)
         for (tab in Tab.entries) {
             val itemRoot = LinearLayout(this).apply {
@@ -364,7 +374,7 @@ class Dashboard : Activity() {
         // Handle System Bars & IME cleanly (hide bottom nav when keyboard is open)
         appFrame.setOnApplyWindowInsetsListener { _, insets ->
             val sys = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
-            val imeVisible = insets.isVisible(WindowInsets.Type.ime())
+            imeVisible = insets.isVisible(WindowInsets.Type.ime())
             val ime = insets.getInsets(WindowInsets.Type.ime())
             headerBar.setPadding(
                 sys.left + kit.dp(18),
@@ -472,7 +482,7 @@ class Dashboard : Activity() {
             visibility = View.GONE
         }
         taskDetailRunningText = kit.text("AI 任务执行中…", 13f, Palette.AI_BLUE, bold = true, maxLines = 1)
-        val pauseDetailBtn = kit.compactChipButton("暂停", null, Palette.AMBER_BG, Palette.AMBER, Palette.AMBER) {
+        pauseDetailBtn = kit.compactChipButton("暂停", null, Palette.AMBER_BG, Palette.AMBER, Palette.AMBER) {
             if (agent.harnessWaitingUser) showResumeReplyDialog() else agent.pauseHarness()
         }
         val stopDetailBtn = kit.compactChipButton("停止", "ic_stop", Palette.CRIMSON_SOLID, Palette.WHITE, 0) {
@@ -612,7 +622,8 @@ class Dashboard : Activity() {
                         taskSearchQuery = q
                         taskVisibleLimit = TASK_PAGE_SIZE
                         taskSearchClearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
-                        renderTaskHistoryList()
+                        taskSearchInput.removeCallbacks(refreshSearch)
+                        if (q.isEmpty()) renderTaskHistoryList() else taskSearchInput.postDelayed(refreshSearch, 180)
                     }
                 }
                 override fun afterTextChanged(s: Editable?) {}
@@ -666,10 +677,20 @@ class Dashboard : Activity() {
         taskPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.TASK) View.VISIBLE else View.GONE
         connectPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.CONNECT) View.VISIBLE else View.GONE
         settingsPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.SETTINGS) View.VISIBLE else View.GONE
-        bottomNav.visibility = if (showingOnboarding || showingDetail) View.GONE else View.VISIBLE
+        bottomNav.visibility = if (imeVisible || showingOnboarding || showingDetail) View.GONE else View.VISIBLE
+        navDivider.visibility = bottomNav.visibility
+        val action = if (agent.harnessWaitingUser) "继续" else "暂停"
+        (pauseGlobalBtn.getChildAt(0) as TextView).text = action
+        (pauseDetailBtn.getChildAt(0) as TextView).text = action
+        if (hasWindowFocus()) {
+            val notice = agent.consumeMessage()
+            if (notice.isNotBlank()) Toast.makeText(this, notice.take(160), Toast.LENGTH_LONG).show()
+        }
 
         // Header Status Pill
         when {
+            aiRunning && agent.harnessWaitingUser ->
+                headerPill.update("等待操作", Palette.AMBER_BG, Palette.AMBER, Palette.AMBER, kit, breathe = false)
             aiRunning -> {
                 val st = if (agent.currentHarnessStep > 0) "AI 第 ${agent.currentHarnessStep} 步" else "AI 执行中"
                 headerPill.update(st, Palette.AI_BLUE_BG, Palette.AI_BLUE, Palette.AI_BLUE, kit, breathe = true)
@@ -716,7 +737,7 @@ class Dashboard : Activity() {
             agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
             keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
-            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.message
+            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs
         ).joinToString("|")
         if (!force && stamp == lastRenderStamp) return
         lastRenderStamp = stamp
@@ -1553,7 +1574,7 @@ class Dashboard : Activity() {
         )
         settingsColumn.addView(permCard, kit.lpMatchWrap(0))
 
-        // Card 2: Security Policy (3-tier with live detail box)
+        // Card 2: Security Policy
         val polCard = kit.card()
         val polTrailing = if (locked) {
             kit.pill("运行中锁定", Palette.AMBER_BG, Palette.AMBER).root
@@ -1586,8 +1607,7 @@ class Dashboard : Activity() {
                 else -> Palette.BORDER
             }
             val tag = when (p) {
-                SecurityPolicy.STRICT -> "默认"
-                SecurityPolicy.BALANCED -> "推荐"
+                SecurityPolicy.BALANCED -> "默认"
                 SecurityPolicy.FULL_ACCESS -> "高风险"
             }
             val row = LinearLayout(this).apply {
@@ -1922,48 +1942,12 @@ class Dashboard : Activity() {
             okCard.addView(okRow)
             onboardingColumn.addView(okCard, kit.lpMatchWrap(14))
 
-            // Quick Security Policy Picker during onboarding (strict vs balanced recommended)
-            val polGuideCard = kit.card(Palette.SURFACE, Palette.BORDER_BRIGHT, 16, 14, 14)
-            polGuideCard.addView(kit.sectionHeader("选择默认安全策略", kit.pill("可随时在设置修改", Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root))
-            polGuideCard.addView(
-                kit.text("日常自动化推荐「平衡模式」，既放行桌面/通知栏与返回脱困，又持续保护锁屏、密码框与敏感授权页。", 12.5f, Palette.TEXT_SECONDARY),
-                kit.lpMatchWrap(6)
-            )
-            val polRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-            val isBalanced = agent.policy == SecurityPolicy.BALANCED
-            val isStrict = agent.policy == SecurityPolicy.STRICT
-            polRow.addView(
-                kit.button(
-                    if (isBalanced) "✓ 平衡模式（推荐）" else "平衡模式（推荐）",
-                    if (isBalanced) Palette.EMERALD_BG else Palette.SURFACE_ALT,
-                    if (isBalanced) Palette.EMERALD else Palette.TEXT_SECONDARY,
-                    null,
-                    if (isBalanced) Palette.EMERALD else Palette.BORDER,
-                    42,
-                    true
-                ) {
-                    agent.setPolicy(SecurityPolicy.BALANCED)
-                    refreshUi(force = true)
-                },
-                LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = kit.dp(8) }
-            )
-            polRow.addView(
-                kit.button(
-                    if (isStrict) "✓ 严格模式" else "严格模式",
-                    if (isStrict) Palette.EMERALD_BG else Palette.SURFACE_ALT,
-                    if (isStrict) Palette.EMERALD else Palette.TEXT_SECONDARY,
-                    null,
-                    if (isStrict) Palette.EMERALD else Palette.BORDER,
-                    42,
-                    true
-                ) {
-                    agent.setPolicy(SecurityPolicy.STRICT)
-                    refreshUi(force = true)
-                },
-                LinearLayout.LayoutParams(0, -2, 1f)
-            )
-            polGuideCard.addView(polRow, kit.lpMatchWrap(10))
-            onboardingColumn.addView(polGuideCard, kit.lpMatchWrap(12))
+            val policyHint = if (agent.policy == SecurityPolicy.BALANCED)
+                "平衡模式 · 默认保护锁屏、密码框和敏感授权页。可在设置中更改。"
+            else "完全控制已启用，系统页面可被操作。可在设置中恢复平衡模式。"
+            onboardingColumn.addView(kit.text(policyHint, 13f,
+                if (agent.policy == SecurityPolicy.BALANCED) Palette.TEXT_SECONDARY else Palette.AMBER),
+                kit.lpMatchWrap(12))
 
             // Option A: Autonomous AI Tasks
             val aiCard = kit.card(Palette.SURFACE, Palette.EMERALD_DARK, 16, 16, 14)
@@ -2116,11 +2100,49 @@ class Dashboard : Activity() {
             }
     }
 
+    private fun editSystemPrompt(prompt: String, vision: Boolean, applyPrompt: (String) -> Unit) {
+        val builtin = LlmConfig(vision = vision).defaultSystemPrompt()
+        val editor = kit.inputField("留空使用内置提示词", 32_768, singleLine = false).apply {
+            gravity = Gravity.TOP or Gravity.START
+            minLines = 6
+            maxLines = 16
+            isVerticalScrollBarEnabled = true
+            imeOptions = imeOptions or android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+            setText(prompt.ifBlank { builtin })
+            setSelection(0)
+        }
+        val content = LinearLayout(this).apply {
+            setPadding(kit.dp(20), kit.dp(12), kit.dp(20), 0)
+            addView(editor, kit.lpMatchWrap(0))
+        }
+        AlertDialog.Builder(this)
+            .setTitle("系统提示词")
+            .setView(content)
+            .setNeutralButton("恢复默认", null)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("应用") { _, _ ->
+                val text = editor.text.toString()
+                applyPrompt(if (text.isBlank() || text == builtin) "" else text)
+            }
+            .create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                show()
+                getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                    editor.setText(builtin)
+                    editor.setSelection(0)
+                }
+            }
+    }
+
     private fun showLlmConfigDialog(initialProfileId: String? = null) {
         var editingStore = agent.llmProfiles
         var editingId = initialProfileId?.takeIf { id -> editingStore.profiles.any { it.id == id } }
             ?: editingStore.activeId
         var creatingNew = false
+        var provider = LlmProvider.CUSTOM
+        var systemPrompt = ""
+        var probeGeneration = 0
 
         val nameField = kit.inputField("预设名称（如 主力视觉 / DeepSeek / 本地 Ollama）", 48)
         val urlField = kit.inputField("Base URL（如 https://api.openai.com/v1）", 512).apply {
@@ -2139,22 +2161,104 @@ class Dashboard : Activity() {
             setTextColor(Palette.TEXT_PRIMARY)
         }
         val probeStatus = kit.text("", 12f, Palette.TEXT_SECONDARY).apply { visibility = View.GONE }
+        val providerSlot = FrameLayout(this)
+        val promptSlot = FrameLayout(this)
         val presetsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val presetsScroll = android.widget.HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
             addView(presetsRow)
         }
 
+        fun invalidateProbe() {
+            probeGeneration++
+            probeStatus.visibility = View.GONE
+        }
+
+        fun renderProvider() {
+            val custom = provider == LlmProvider.CUSTOM
+            urlField.visibility = if (custom) View.VISIBLE else View.GONE
+            providerSlot.removeAllViews()
+            providerSlot.addView(kit.actionRow(
+                "ic_cpu", Palette.EMERALD, Palette.EMERALD_BG,
+                "提供商 · ${provider.label}", if (custom) "" else urlField.text.toString()
+            ) {
+                val choices = LlmProvider.entries
+                AlertDialog.Builder(this)
+                    .setTitle("选择模型提供商")
+                    .setSingleChoiceItems(choices.map { it.label }.toTypedArray(), provider.ordinal) { picker, which ->
+                        picker.dismiss()
+                        val selected = choices[which]
+                        if (selected == provider) return@setSingleChoiceItems
+                        fun switchProvider() {
+                            provider = selected
+                            invalidateProbe()
+                            keyField.text.clear()
+                            modelField.text.clear()
+                            contextField.text.clear()
+                            urlField.setText(selected.baseUrl)
+                            renderProvider()
+                        }
+                        if (keyField.text.isEmpty() && modelField.text.isEmpty() && contextField.text.isEmpty()) {
+                            switchProvider()
+                        } else {
+                            AlertDialog.Builder(this)
+                                .setTitle("切换到 ${selected.label}？")
+                                .setMessage("将重置当前表单的地址、密钥、模型名称和上下文窗口。保存后生效。")
+                                .setNegativeButton("取消", null)
+                                .setPositiveButton("切换") { _, _ -> switchProvider() }
+                                .create().apply { window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show() }
+                        }
+                    }
+                    .setNegativeButton("取消", null)
+                    .create().apply {
+                        window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                        show()
+                    }
+            })
+        }
+
+        fun renderPrompt() {
+            promptSlot.removeAllViews()
+            val state = if (systemPrompt.isBlank()) "内置默认" else "自定义 · ${systemPrompt.length} 字符"
+            promptSlot.addView(kit.actionRow(
+                "ic_sparkles", Palette.AI_BLUE, Palette.AI_BLUE_BG, "系统提示词", state
+            ) {
+                editSystemPrompt(systemPrompt, visionCheck.isChecked) {
+                    systemPrompt = it
+                    renderPrompt()
+                }
+            })
+        }
+
+        // A null id identifies the in-progress new preset. Drafts live only in this dialog.
+        data class Draft(val name: String, val config: LlmConfig, val steps: String, val context: String)
+        val drafts = mutableMapOf<String?, Draft>()
+        fun rememberDraft() {
+            val cfg = LlmConfig(
+                baseUrl = urlField.text.toString(), apiKey = keyField.text.toString(),
+                model = modelField.text.toString(), vision = visionCheck.isChecked,
+                provider = provider, systemPrompt = systemPrompt
+            )
+            drafts[if (creatingNew) null else editingId] = Draft(
+                nameField.text.toString(), cfg, stepsField.text.toString(), contextField.text.toString()
+            )
+        }
+
         fun loadIntoFields(profile: LlmProfile?) {
-            val cfg = profile?.config ?: LlmConfig()
-            nameField.setText(profile?.name ?: "")
+            val draft = drafts[profile?.id]
+            val cfg = draft?.config ?: profile?.config ?: LlmConfig()
+            provider = cfg.provider
+            systemPrompt = cfg.systemPrompt
+            nameField.setText(draft?.name ?: profile?.name.orEmpty())
             urlField.setText(cfg.baseUrl)
             keyField.setText(cfg.apiKey)
             modelField.setText(cfg.model)
-            stepsField.setText(if (cfg.maxSteps > 0) cfg.maxSteps.toString() else "")
-            contextField.setText(if (cfg.contextWindow > 0) ModelContextResolver.formatTokens(cfg.contextWindow) else "")
+            stepsField.setText(draft?.steps ?: if (cfg.maxSteps > 0) cfg.maxSteps.toString() else "")
+            contextField.setText(draft?.context ?: if (cfg.contextWindow > 0) ModelContextResolver.formatTokens(cfg.contextWindow) else "")
             visionCheck.isChecked = cfg.vision
-            probeStatus.visibility = View.GONE
+            invalidateProbe()
+            renderProvider()
+            renderPrompt()
         }
 
         lateinit var dialog: AlertDialog
@@ -2170,10 +2274,10 @@ class Dashboard : Activity() {
                     if (sel) Palette.EMERALD else Palette.TEXT_SECONDARY,
                     if (sel) Palette.EMERALD else Palette.BORDER
                 ) {
+                    if (sel) return@compactChipButton
+                    rememberDraft()
                     creatingNew = false
                     editingId = p.id
-                    agent.selectLlmProfile(p.id)
-                    editingStore = agent.llmProfiles
                     loadIntoFields(p)
                     renderPresetChips()
                 }
@@ -2186,6 +2290,8 @@ class Dashboard : Activity() {
                 if (creatingNew) Palette.AI_BLUE else Palette.EMERALD,
                 if (creatingNew) Palette.AI_BLUE else Palette.BORDER_BRIGHT
             ) {
+                if (creatingNew) return@compactChipButton
+                rememberDraft()
                 creatingNew = true
                 loadIntoFields(null)
                 renderPresetChips()
@@ -2193,12 +2299,21 @@ class Dashboard : Activity() {
             presetsRow.addView(addChip, LinearLayout.LayoutParams(-2, -2).apply { marginEnd = kit.dp(6) })
             if (!creatingNew && editingStore.profiles.size > 1) {
                 val delChip = kit.compactChipButton("删除当前", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
-                    if (agent.deleteLlmProfile(editingId)) {
-                        editingStore = agent.llmProfiles
-                        editingId = editingStore.activeId
-                        loadIntoFields(editingStore.activeProfile)
-                        renderPresetChips()
-                    }
+                    val id = editingId
+                    AlertDialog.Builder(this)
+                        .setTitle("删除模型预设？")
+                        .setMessage("将立即删除此预设及其密钥和系统提示词，无法撤销。")
+                        .setNegativeButton("取消", null)
+                        .setPositiveButton("删除") { _, _ ->
+                            if (agent.deleteLlmProfile(id)) {
+                                drafts.remove(id)
+                                editingStore = agent.llmProfiles
+                                editingId = editingStore.activeId
+                                loadIntoFields(editingStore.activeProfile)
+                                renderPresetChips()
+                            } else Toast.makeText(this, "删除失败，请稍后重试", Toast.LENGTH_LONG).show()
+                        }
+                        .create().apply { window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show() }
                 }
                 presetsRow.addView(delChip, LinearLayout.LayoutParams(-2, -2))
             }
@@ -2220,13 +2335,18 @@ class Dashboard : Activity() {
                 apiKey = keyField.text.toString().trim(),
                 model = modelField.text.toString().trim()
             )
+            val requestId = ++probeGeneration
             probeStatus.visibility = View.VISIBLE
             probeStatus.setTextColor(Palette.AI_BLUE)
             probeStatus.text = "正在连接 ${probeCfg.modelsEndpoint()} …"
             Thread {
                 val res = ModelContextResolver.fetchModels(probeCfg)
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (isFinishing || isDestroyed || !dialog.isShowing || requestId != probeGeneration) return@runOnUiThread
+                    if (testUrl != urlField.text.toString().trim() || probeCfg.apiKey != keyField.text.toString().trim()) {
+                        invalidateProbe()
+                        return@runOnUiThread
+                    }
                     res.onSuccess { list ->
                         if (list.isEmpty()) {
                             probeStatus.setTextColor(Palette.EMERALD)
@@ -2269,11 +2389,13 @@ class Dashboard : Activity() {
             setPadding(kit.dp(20), kit.dp(10), kit.dp(20), kit.dp(4))
             addView(presetsScroll, kit.lpMatchWrap(2))
             addView(nameField, kit.lpMatchWrap(10))
+            addView(providerSlot, kit.lpMatchWrap(8))
             addView(urlField, kit.lpMatchWrap(8))
             addView(keyField, kit.lpMatchWrap(8))
             addView(modelField, kit.lpMatchWrap(8))
             addView(testBtn, kit.lpMatchWrap(8))
             addView(probeStatus, kit.lpMatchWrap(6))
+            addView(promptSlot, kit.lpMatchWrap(10))
             addView(stepsField, kit.lpMatchWrap(8))
             addView(contextField, kit.lpMatchWrap(8))
             addView(visionCheck, kit.lpMatchWrap(8))
@@ -2281,10 +2403,14 @@ class Dashboard : Activity() {
         val scroll = ScrollView(this).apply { addView(box) }
         dialog = AlertDialog.Builder(this)
             .setTitle("模型预设与 API 配置")
-            .setMessage("支持多组预设快速切换（OpenAI / DeepSeek / 通义千问 / OpenRouter / Ollama）。密钥经 Android Keystore 加密保存。")
             .setView(scroll)
             .setNegativeButton("取消", null)
-            .setPositiveButton("保存并启用") { _, _ ->
+            .setPositiveButton("保存并启用", null)
+            .create().apply {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                show()
+            }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val url = urlField.text.toString().trim()
                 val model = modelField.text.toString().trim()
                 val steps = stepsField.text.toString().trim().toIntOrNull()?.coerceAtLeast(0) ?: 0
@@ -2292,11 +2418,16 @@ class Dashboard : Activity() {
                 val ctxWindow = ModelContextResolver.parseWindowInput(rawCtx)
                 if (rawCtx.isNotEmpty() && rawCtx != "0" && ctxWindow == 0) {
                     Toast.makeText(this, "上下文窗口格式无效，可填如 128K / 1M / 200000 或留空", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
+                    return@setOnClickListener
                 }
-                if (url.isNotEmpty() && !url.startsWith("http://") && !url.startsWith("https://")) {
+                if ((!url.startsWith("http://") && !url.startsWith("https://")) || Uri.parse(url).host.isNullOrBlank()) {
                     Toast.makeText(this, "Base URL 需以 http:// 或 https:// 开头", Toast.LENGTH_LONG).show()
-                    return@setPositiveButton
+                    return@setOnClickListener
+                }
+                if (model.isBlank()) {
+                    modelField.error = "请填写或选择模型"
+                    modelField.requestFocus()
+                    return@setOnClickListener
                 }
                 val profileId = if (creatingNew) "p_${System.currentTimeMillis()}" else editingId
                 val profileName = nameField.text.toString().trim()
@@ -2307,14 +2438,16 @@ class Dashboard : Activity() {
                     model = model,
                     vision = visionCheck.isChecked,
                     maxSteps = steps,
-                    contextWindow = ctxWindow
+                    contextWindow = ctxWindow,
+                    provider = provider,
+                    systemPrompt = systemPrompt
                 )
-                agent.saveLlmProfile(LlmProfile(profileId, profileName, cfg), activate = true)
-            }
-            .create().apply {
-                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-                show()
-            }
+                if (agent.saveLlmProfile(LlmProfile(profileId, profileName, cfg), activate = true)) {
+                    dialog.dismiss()
+                } else {
+                    Toast.makeText(this, "模型预设未保存，请稍后重试", Toast.LENGTH_LONG).show()
+                }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2382,20 +2515,15 @@ class Dashboard : Activity() {
     }
 
     private fun policyLabel(policy: SecurityPolicy) = when (policy) {
-        SecurityPolicy.STRICT -> "strict · 严格模式"
         SecurityPolicy.BALANCED -> "balanced · 平衡模式"
         SecurityPolicy.FULL_ACCESS -> "full-access · 完全控制"
     }
 
     private fun policyDetailBox(policy: SecurityPolicy): Pair<String, String> = when (policy) {
-        SecurityPolicy.STRICT -> "当前策略详情 · strict（严格模式）" to (
-            "· 适用场景：日常主力机，最高隐私保护\n" +
-                "· 放行范围：常规第三方应用；解锁态放行 home 脱困\n" +
-                "· 严格拦截：锁屏、系统设置/权限/支付页、通知栏、敏感词、叠加浮层、密码框与 Manoe 自身界面"
-            )
         SecurityPolicy.BALANCED -> "当前策略详情 · balanced（平衡模式）" to (
             "· 适用场景：日常主力机或常用机的自动化任务（推荐）\n" +
                 "· 放行范围：常规应用、桌面与通知栏读取、常规非全屏浮层，以及 home / back 脱困\n" +
+                "· 内置 AI 遇到可识别的普通窗口遮挡时，由你选择仅允许一次、允许该会话或拒绝。选择只对本轮任务有效。\n" +
                 "· 严格拦截：锁屏、权限/安装器/支付页、明确敏感授权弹窗、密码遮黑与 Manoe 自身界面"
             )
         SecurityPolicy.FULL_ACCESS -> "当前策略详情 · full-access（完全控制）" to (

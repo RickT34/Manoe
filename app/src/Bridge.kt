@@ -70,6 +70,7 @@ class Bridge : AccessibilityService() {
         private set
     private var verified: ForegroundCheck? = null
     private var lastCapture = 0L
+    private val toolPermit = ThreadLocal<ReviewTarget>()
     private data class CatalogEntry(val pkg: String, val label: String, val intent: Intent)
     @Volatile private var cachedCatalog: Triple<SecurityPolicy, Long, List<CatalogEntry>>? = null
 
@@ -106,7 +107,7 @@ class Bridge : AccessibilityService() {
             return
         }
         generation++
-        if (!agent.running) {
+        if (!agent.running && !agent.harnessRunning) {
             foreground = null
         } else if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             val eventPkg = pkg ?: return
@@ -162,7 +163,47 @@ class Bridge : AccessibilityService() {
             "width" to display.width, "height" to display.height)
     }
 
-    private fun surface(previous: Surface? = null, op: String): Surface {
+    // Probe outside McpEngine's execution lock and deadlines. Never replay a partially
+    // dispatched gesture or batch after waiting for consent.
+    internal fun withWindowReview(
+        name: String, args: JObj, reviews: WindowReviews,
+        ask: (ReviewTarget) -> ReviewChoice, call: () -> JObj
+    ): JObj {
+        if (agent.policy != SecurityPolicy.BALANCED ||
+            name !in reviewTools || name == "key" && isEscapeKey(args.strOrNull("key").orEmpty()) ||
+            name == "app" && args.strOrNull("action") !in listOf("current", "open")) return call()
+        var request: ReviewTarget? = null
+        try {
+            surface(op = "info") { request = it }
+        } catch (e: Rejected) {
+            if (e.code != "window_overlap") return call()
+        }
+        val target = request ?: return call()
+        if (!target.eligible(agent.policy)) return call()
+        var prompted = false
+        requireSafe(reviews.allow(target, agent.policy) {
+            prompted = true
+            ask(target)
+        }, "window_access_denied")
+        if (prompted) {
+            // WindowManager removal precedes the accessibility window update.
+            val end = SystemClock.elapsedRealtime() + 600
+            while (SystemClock.elapsedRealtime() < end && windows.any {
+                    it.type == Window.TYPE_ACCESSIBILITY_OVERLAY && !isSelfOverlayWindow(it) &&
+                        Rect().also(it::getBoundsInScreen).frame().area >= target.bounds.area
+                }) Thread.sleep(16)
+        }
+        requireSafe(agent.bridge === this && agent.unlocked(), "window_mismatch")
+        toolPermit.set(target)
+        try {
+            return call()
+        } finally {
+            toolPermit.remove()
+        }
+    }
+
+    private fun surface(previous: Surface? = null, op: String, permit: ReviewTarget? = toolPermit.get(),
+                        probe: ((ReviewTarget) -> Unit)? = null): Surface {
         val epoch = generation
         val policy = agent.policy
         requireSafe(agent.unlocked(), "screen_locked")
@@ -201,10 +242,31 @@ class Bridge : AccessibilityService() {
             requireSafe(!sensitive(window.title?.toString().orEmpty()), "sensitive_title", "window_title")
             requireSafe(!sensitive(foreground?.takeIf { it.first == pkg }?.second.orEmpty()), "sensitive_title", "activity")
         }
-        val overlap = evaluateOverlaps(selected, snapshots, bounds.frame(), screen, policy)
-        if (overlap.rejectedDetail != null) {
-            throw Rejected("window_overlap", overlap.rejectedDetail)
+        var overlap = evaluateOverlaps(selected, snapshots, bounds.frame(), screen, policy)
+        val blocker = overlap.blocker
+        if ((probe != null || permit != null) && blocker != null && policy == SecurityPolicy.BALANCED &&
+            blocker.displayId == selected.displayId && !blocker.pip &&
+            (blocker.type == WIN_APPLICATION || blocker.type == WIN_SYSTEM)) {
+            val other = list.first { it.id == blocker.id }
+            val node = runCatching { other.root }.getOrNull()
+            val owner = node?.packageName?.toString()
+            if (node != null && node.windowId == blocker.id && owner != null &&
+                !node.isSensitiveInput(policy)) {
+                val target = ReviewTarget(screen, selected.id, overlap.bounds, blocker.id, blocker.type,
+                    blocker.frame, owner, other.title?.toString().orEmpty(), node.className?.toString().orEmpty())
+                if (target.eligible(policy)) {
+                    // A single consent must never clear a second overlapping window.
+                    val rest = evaluateOverlaps(selected, snapshots.filterNot { it.id == blocker.id },
+                        bounds.frame(), screen, policy)
+                    if (rest.rejectedDetail == null && epoch == generation) {
+                        probe?.invoke(target)
+                        if (permit == target) overlap = rest
+                    }
+                }
+            }
         }
+        if (permit != null && blocker == null) throw Rejected("display_changed", "review_target_changed")
+        overlap.rejectedDetail?.let { throw Rejected("window_overlap", it) }
         val clipped = overlap.bounds.rect()
         requireSafe(clipped.intersect(0, 0, screen.width, screen.height), "window_mismatch", "offscreen")
         requireSafe(generation == epoch, "not_ready", "window_changed")
@@ -222,21 +284,15 @@ class Bridge : AccessibilityService() {
             startTag(null, "hierarchy").attribute(null, "rotation", s.screen.rotation.toString())
         } else null
         var count = 0
-        val maxNodes = if (policy == SecurityPolicy.STRICT) 2500 else 5000
-        val maxDepth = if (policy == SecurityPolicy.STRICT) 60 else 80
+        val maxNodes = 5000
+        val maxDepth = 80
         val inSystemUi = isSystemUiPackage(s.screen.pkg)
         fun walk(n: Node, index: Int, depth: Int, inPassword: Boolean) {
             requireSafe(++count <= maxNodes, "not_ready", "node_limit")
             requireSafe(depth <= maxDepth, "not_ready", "depth_limit")
-            if (!acceptsNodeWindow(n.windowId, s.root.windowId, policy)) {
-                if (policy == SecurityPolicy.STRICT) throw Rejected("not_ready", "node_window_mismatch")
-                return
-            }
+            if (!acceptsNodeWindow(n.windowId, s.root.windowId)) return
             val nodePkg = n.packageName?.toString()
             if (!acceptsNodePackage(nodePkg, s.screen.pkg, policy)) {
-                if (policy == SecurityPolicy.STRICT) {
-                    throw Rejected("not_ready", "foreign_node_package")
-                }
                 if (nodePkg != null && protectedPackage(nodePkg, policy)) {
                     throw Rejected("protected_package", "package=${safeDiagnosticPackage(nodePkg)}")
                 }
@@ -245,20 +301,12 @@ class Bridge : AccessibilityService() {
             val explicitPassword = n.isPassword || n.hasPasswordInputType()
             val nodeSensitive = n.isSensitiveInput(policy)
             val isPwd = inPassword || nodeSensitive
-            if (isPwd && policy == SecurityPolicy.STRICT) {
-                throw Rejected("sensitive_field", "password_field")
-            }
             val rawText = n.text?.toString().orEmpty()
             val rawDesc = n.contentDescription?.toString().orEmpty()
             val rawHint = n.hintText?.toString().orEmpty()
             requireSafe(rawText.length <= 65536 && rawDesc.length <= 65536 && rawHint.length <= 65536,
                 "unsupported", "text_too_large")
             val redactSensitive = when (policy) {
-                SecurityPolicy.STRICT -> {
-                    requireSafe(!sensitive(rawText) && !sensitive(rawDesc) && !sensitive(rawHint),
-                        "sensitive_title", "node_content")
-                    false
-                }
                 SecurityPolicy.BALANCED -> {
                     if (isPwd) {
                         true
@@ -295,6 +343,7 @@ class Bridge : AccessibilityService() {
                 attr("checkable", n.isCheckable)
                 attr("checked", n.isChecked)
                 attr("clickable", n.isClickable)
+                if (!isPwd && n.supportsTextInput()) attr("editable", true)
                 attr("enabled", n.isEnabled)
                 attr("focusable", n.isFocusable)
                 attr("focused", n.isFocused)
@@ -308,11 +357,7 @@ class Bridge : AccessibilityService() {
             }
             val childInPassword = inPassword || (nodeSensitive && (explicitPassword || n.supportsTextInput()))
             for (i in 0 until n.childCount) {
-                val child = n.getChild(i)
-                if (child == null) {
-                    if (policy == SecurityPolicy.STRICT) throw Rejected("not_ready", "missing_child")
-                    continue
-                }
+                val child = n.getChild(i) ?: continue
                 walk(child, i, depth + 1, childInPassword)
             }
             writer?.endTag(null, "node")
@@ -426,17 +471,20 @@ class Bridge : AccessibilityService() {
         return obj
     }
 
-    internal fun capturePixelImage(deadline: Long, live: () -> Unit): Pair<PixelImage, JSONObject> {
+    internal fun capturePixelImage(deadline: Long, withTree: Boolean, live: () -> Unit): Triple<PixelImage, JSONObject, String?> {
         live()
         val policy = agent.policy
         val s = surface(op = "screenshot")
+        val xml = withTree && s.screen.pkg != packageName
         val pre = if (policy != SecurityPolicy.FULL_ACCESS) inspect(s, false) else null
         val bmp = capture(s, deadline, live, true, op = "screenshot") ?: throw Rejected("not_ready", "empty_capture")
         try {
             live()
             val current = surface(s, op = "screenshot")
             requireSafe(current.screen.fits(bmp.width, bmp.height), "display_changed", "image_size_mismatch")
-            val inspected = pre ?: inspect(current, false)
+            // captureOnce can wait for the screenshot interval. Read labels from
+            // the post-capture root, masking sensitive regions from both sides.
+            val inspected = inspect(current, xml)
             val area = s.bounds
             val canvas = Canvas(bmp)
             val black = Paint().apply { color = Color.BLACK }
@@ -445,12 +493,13 @@ class Bridge : AccessibilityService() {
             canvas.drawColor(Color.BLACK)
             canvas.restore()
             s.ime?.let { canvas.drawRect(it, black) }
+            for (mask in pre?.masks.orEmpty()) canvas.drawRect(mask, black)
             for (mask in inspected.masks) canvas.drawRect(mask, black)
             bmp.setHasAlpha(false)
             val pixels = IntArray(bmp.width * bmp.height)
             bmp.getPixels(pixels, 0, bmp.width, 0, 0, bmp.width, bmp.height)
             val finalSurface = surface(s, op = "screenshot")
-            return PixelImage(bmp.width, bmp.height, pixels) to surfaceInfo(finalSurface)
+            return Triple(PixelImage(bmp.width, bmp.height, pixels), surfaceInfo(finalSurface), inspected.xml.takeIf { xml })
         } finally { bmp.recycle() }
     }
 
@@ -592,7 +641,8 @@ class Bridge : AccessibilityService() {
         return result
     }
 
-    internal fun execute(op: String, args: JSONObject, deadline: Long, live: () -> Unit): JSONObject {
+    internal fun execute(op: String, args: JSONObject, deadline: Long,
+                         strokes: List<TouchStroke>? = null, live: () -> Unit): JSONObject {
         live()
         val policy = agent.policy
         if (op == "info") {
@@ -618,7 +668,7 @@ class Bridge : AccessibilityService() {
                 "quick_settings" -> GLOBAL_ACTION_QUICK_SETTINGS
                 else -> throw Rejected("unsupported")
             }
-            if (isEscapeKey(keyName, policy)) {
+            if (isEscapeKey(keyName)) {
                 requireSafe(agent.unlocked(), "screen_locked")
                 live()
                 if (!performGlobalAction(escapeAction)) throw Rejected("unsupported")
@@ -634,7 +684,13 @@ class Bridge : AccessibilityService() {
             return json("ok" to true)
         }
         val target = if (op in setOf("tap", "swipe", "input")) args.screen() else null
-        val gestureRect = when (op) {
+        val gestureRect = if (strokes != null) {
+            require(op == "swipe" && strokes.size in 1..GestureDescription.getMaxStrokeCount())
+            Rect().apply {
+                for (p in strokes) union(minOf(p.x, p.endX), minOf(p.y, p.endY),
+                    maxOf(p.x, p.endX) + 1, maxOf(p.y, p.endY) + 1)
+            }
+        } else when (op) {
             "tap" -> runCatching {
                 val x = args.num("x"); val y = args.num("y")
                 Rect(x - 1, y - 1, x + 1, y + 1)
@@ -650,11 +706,11 @@ class Bridge : AccessibilityService() {
             if (op == "tap" || op == "swipe") {
                 val activeHud = hud
                 if (activeHud != null) {
-                    activeHud.withCardHiddenForGesture(gestureRect) {
-                        executeWithSurface(op, args, target, policy, deadline, live)
+                    activeHud.withGesturePassThrough(gestureRect) {
+                        executeWithSurface(op, args, target, policy, deadline, live, strokes)
                     }
                 } else {
-                    executeWithSurface(op, args, target, policy, deadline, live)
+                    executeWithSurface(op, args, target, policy, deadline, live, strokes)
                 }
             } else {
                 executeWithSurface(op, args, target, policy, deadline, live)
@@ -664,8 +720,10 @@ class Bridge : AccessibilityService() {
             try {
                 return runOnce()
             } catch (e: Rejected) {
-                val retryable = e.code == "not_ready" &&
-                    e.detail in setOf("window_changed", "no_active_root", "node_recycled", "no_root_package")
+                val retryable = (e.code == "not_ready" &&
+                    e.detail in setOf("window_changed", "no_active_root", "node_recycled", "no_root_package")) ||
+                    (toolPermit.get() != null && op in setOf("tap", "swipe") &&
+                        e.code == "display_changed" && e.detail == "surface_changed")
                 if (attempt == 0 && retryable && SystemClock.elapsedRealtime() + 300 < deadline) {
                     verified = null
                     Thread.sleep(90)
@@ -684,7 +742,8 @@ class Bridge : AccessibilityService() {
         target: TargetScreen?,
         policy: SecurityPolicy,
         deadline: Long,
-        live: () -> Unit
+        live: () -> Unit,
+        strokes: List<TouchStroke>? = null
     ): JSONObject {
         val s = surface(op = op)
         val screen = s.screen
@@ -718,8 +777,7 @@ class Bridge : AccessibilityService() {
         val proof = if (policy == SecurityPolicy.FULL_ACCESS) {
             null
         } else {
-            val reusable = policy == SecurityPolicy.BALANCED &&
-                verified?.fresh(s.key, SystemClock.elapsedRealtime()) == true
+            val reusable = verified?.fresh(s.key, SystemClock.elapsedRealtime()) == true
             if (!reusable) {
                 capture(s, deadline, live, false, op = op)
             }
@@ -731,9 +789,10 @@ class Bridge : AccessibilityService() {
             live()
             return surface(s, op)
         }
+        val dispatchPermit = toolPermit.get()
         fun dispatch() {
             live()
-            val now = surface(s, op)
+            val now = surface(s, op, dispatchPermit)
             if (proof != null) {
                 requireSafe(proof.fresh(now.key, SystemClock.elapsedRealtime()), "display_changed", "stale_surface")
             }
@@ -752,32 +811,42 @@ class Bridge : AccessibilityService() {
             }
             "tap", "swipe" -> {
                 val tap = op == "tap"
-                if (tap) args.exact("expected", "x", "y", "duration_ms")
-                else args.exact("expected", "x1", "y1", "x2", "y2", "duration_ms")
-                val hold = args.num("duration_ms")
-                require(hold in 1..10000)
-                val x = args.num(if (tap) "x" else "x1")
-                val y = args.num(if (tap) "y" else "y1")
-                val tx = if (tap) x else args.num("x2")
-                val ty = if (tap) y else args.num("y2")
+                val paths = strokes ?: run {
+                    if (tap) args.exact("expected", "x", "y", "duration_ms")
+                    else args.exact("expected", "x1", "y1", "x2", "y2", "duration_ms")
+                    val x = args.num(if (tap) "x" else "x1")
+                    val y = args.num(if (tap) "y" else "y1")
+                    listOf(TouchStroke(x, y, if (tap) x else args.num("x2"),
+                        if (tap) y else args.num("y2"), args.num("duration_ms")))
+                }
                 fun inside(a: Int, b: Int) = screen.contains(a, b) && s.bounds.contains(a, b) &&
                     s.ime?.contains(a, b) != true
-                requireSafe(inside(x, y) && inside(tx, ty), "invalid_args", "outside_interactive_bounds")
-                val pathBox = Rect(minOf(x, tx), minOf(y, ty), maxOf(x, tx) + 1, maxOf(y, ty) + 1)
-                requireSafe(s.ime?.let { Rect.intersects(pathBox, it) } != true, "invalid_args", "intersects_ime")
-                val path = Path().apply {
-                    moveTo(x.toFloat(), y.toFloat())
-                    if (!tap) lineTo(tx.toFloat(), ty.toFloat())
+                val builder = GestureDescription.Builder()
+                for ((x, y, tx, ty, duration, start) in paths) {
+                    require(start in 0 until MAX_GESTURE_MS && duration in 1..(MAX_GESTURE_MS - start))
+                    requireSafe(inside(x, y) && inside(tx, ty), "invalid_args", "outside_interactive_bounds")
+                    val pathBox = Rect(minOf(x, tx), minOf(y, ty), maxOf(x, tx) + 1, maxOf(y, ty) + 1)
+                    requireSafe(s.ime?.let { Rect.intersects(pathBox, it) } != true, "invalid_args", "intersects_ime")
+                    val path = Path().apply {
+                        moveTo(x.toFloat(), y.toFloat())
+                        if (x != tx || y != ty) lineTo(tx.toFloat(), ty.toFloat())
+                    }
+                    builder.addStroke(GestureDescription.StrokeDescription(path, start.toLong(), duration.toLong()))
                 }
-                val gesture = GestureDescription.Builder()
-                    .addStroke(GestureDescription.StrokeDescription(path, 0, hold.toLong())).build()
+                val gesture = builder.build()
+                val hold = paths.maxOf { it.start + it.duration }
                 checked()
                 val pending = PendingGesture()
                 val limit = gestureBudget(deadline, SystemClock.elapsedRealtime(), hold)
                 val expires = SystemClock.elapsedRealtime() + limit
                 mainExecutor.execute {
                     try {
-                        dispatch()
+                        try {
+                            dispatch()
+                        } catch (e: Rejected) {
+                            pending.rejectBeforeDispatch(e)
+                            return@execute
+                        }
                         val budget = gestureBudget(minOf(deadline, expires), SystemClock.elapsedRealtime(), hold)
                         agent.beginGesture(pending, budget)
                         val callback = object : GestureResultCallback() {
@@ -817,7 +886,7 @@ class Bridge : AccessibilityService() {
                 val focusedNow = findFocusedEditor(refreshedRoot)
                 requireSafe(focusedNow == node &&
                     node.refresh() && node.isFocused && node.isEnabled && node.isVisibleToUser &&
-                    node.supportsTextInput() &&
+                    node.supportsTextInput() && !node.isSensitiveInput(policy) &&
                     node.text?.toString().orEmpty() == old &&
                     (showingHint || (node.textSelectionStart == start && node.textSelectionEnd == end)) &&
                     node.windowId == s.root.windowId &&

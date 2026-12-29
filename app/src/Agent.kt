@@ -19,6 +19,7 @@ import org.json.JSONObject
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
+import java.util.concurrent.CompletableFuture
 
 internal const val CHANNEL = "mcp_server"
 internal const val NOTICE = 42
@@ -59,12 +60,14 @@ class Boot : BroadcastReceiver() {
 
 class Agent : Application() {
     private val handler = Handler(Looper.getMainLooper())
+    private val historyWriter = Executors.newSingleThreadExecutor()
+    private val pendingHistory = java.util.concurrent.atomic.AtomicReference<List<TaskRecord>?>()
     private val harnessExecutor = Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(this) }
     private val nm by lazy { getSystemService(NotificationManager::class.java) }
 
     internal var changed: (() -> Unit)? = null
-    @Volatile internal var policy: SecurityPolicy = SecurityPolicy.STRICT
+    @Volatile internal var policy: SecurityPolicy = SecurityPolicy.BALANCED
         private set
     @Volatile internal var config: ServerConfig = ServerConfig()
         private set
@@ -77,14 +80,24 @@ class Agent : Application() {
         private set
     @Volatile internal var overlayEnabled: Boolean = true
         private set
+    private fun refreshTile() {
+        runCatching {
+            android.service.quicksettings.TileService.requestListeningState(
+                this, android.content.ComponentName(this, QuickTile::class.java))
+        }
+    }
+
     @Volatile internal var bridge: Bridge? = null
+        set(value) { field = value; refreshTile() }
     @Volatile internal var dashboardFocused = false
     @Volatile private var httpServer: McpHttpServer? = null
+        set(value) { field = value; refreshTile() }
     @Volatile private var activeHarness: MiniHarness? = null
+    @Volatile private var dismissReview: (() -> Unit)? = null
     @Volatile internal var harnessRunning: Boolean = false
-        private set
+        private set(value) { field = value; refreshTile() }
     @Volatile internal var harnessWaitingUser: Boolean = false
-        private set
+        private set(value) { field = value; refreshTile() }
     @Volatile internal var harnessHandoverPrompt: String = ""
         private set
     @Volatile internal var harnessStatus: String = ""
@@ -110,6 +123,8 @@ class Agent : Application() {
     internal var message = ""
         private set
 
+    internal fun consumeMessage(): String = message.also { message = "" }
+
     private var outstanding: PendingGesture? = null
     internal lateinit var keyManager: ApiKeyManager
         private set
@@ -129,7 +144,7 @@ class Agent : Application() {
         nm.createNotificationChannel(
             NotificationChannel(CHANNEL, "Manoe MCP 服务", NotificationManager.IMPORTANCE_LOW)
         )
-        policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.STRICT)
+        policy = runCatching { vault.loadPolicy() }.getOrDefault(SecurityPolicy.BALANCED)
         config = runCatching { vault.loadConfig() }.getOrDefault(ServerConfig())
         llmProfiles = runCatching { vault.loadLlmProfiles() }.getOrDefault(LlmProfileStore())
         desiredActive = runCatching { vault.loadDesiredActive() }.getOrDefault(false)
@@ -148,7 +163,17 @@ class Agent : Application() {
             initial = storedHistory,
             onChanged = { list ->
                 taskHistoryVersion++
-                runCatching { vault.saveTaskHistory(list) }
+                if (pendingHistory.getAndSet(list) == null) {
+                    historyWriter.execute {
+                        val snapshot = pendingHistory.getAndSet(null) ?: return@execute
+                        runCatching { vault.saveTaskHistory(snapshot) }.onFailure {
+                            handler.post {
+                                message = "任务历史保存失败，请检查设备剩余空间。"
+                                changed?.invoke()
+                            }
+                        }
+                    }
+                }
             }
         )
 
@@ -162,6 +187,7 @@ class Agent : Application() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        dismissReview?.invoke()
                         if (!config.keepOnLock && running) {
                             stop("屏幕已关闭，MCP 服务已暂停。", userInitiated = false)
                         }
@@ -228,8 +254,9 @@ class Agent : Application() {
         val wrappedResume: (String) -> Unit = { reply ->
             harnessWaitingUser = false
             harnessHandoverPrompt = ""
+            harnessStatus = "AI 继续执行中…"
             handler.post {
-                if (running) nm.notify(NOTICE, buildNotification())
+                if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
                 changed?.invoke()
             }
             resume(reply)
@@ -256,9 +283,10 @@ class Agent : Application() {
         if (!harnessWaitingUser) return
         harnessWaitingUser = false
         harnessHandoverPrompt = ""
+        harnessStatus = "AI 继续执行中…"
         bridge?.hud?.onAiResumed()
         activeHarness?.resume(userReply)
-        if (running) nm.notify(NOTICE, buildNotification())
+        if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
         changed?.invoke()
     }
 
@@ -336,17 +364,6 @@ class Agent : Application() {
         return true
     }
 
-    internal fun selectLlmProfile(id: String): Boolean {
-        if (harnessRunning) return false
-        val updated = llmProfiles.select(id)
-        if (updated == llmProfiles) return false
-        if (runCatching { vault.saveLlmProfiles(updated) }.isFailure) return false
-        llmProfiles = updated
-        message = "已切换模型预设：${updated.activeProfile.name}"
-        changed?.invoke()
-        return true
-    }
-
     internal fun deleteLlmProfile(id: String): Boolean {
         if (harnessRunning || llmProfiles.profiles.size <= 1) return false
         val updated = llmProfiles.delete(id)
@@ -402,7 +419,7 @@ class Agent : Application() {
         handler.post {
             stopHarness()
             message = if (running) "$reason（无障碍断开期间 MCP 工具暂不可用）" else reason
-            if (running) nm.notify(NOTICE, buildNotification())
+            if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
         }
     }
@@ -418,7 +435,8 @@ class Agent : Application() {
                 val addrs = iface.inetAddresses
                 while (addrs.hasMoreElements()) {
                     val addr = addrs.nextElement()
-                    if (addr is Inet4Address && !addr.isLoopbackAddress && addr.isSiteLocalAddress) {
+                    if (addr is Inet4Address && !addr.isLoopbackAddress &&
+                        (addr.isSiteLocalAddress || isTunnelAddress(iface.name, addr.address))) {
                         val ip = addr.hostAddress ?: continue
                         val n = iface.name.lowercase()
                         if (n.startsWith("wlan") || n.startsWith("eth") || n.startsWith("en")) {
@@ -635,6 +653,36 @@ class Agent : Application() {
         return true
     }
 
+    private fun askWindowReview(service: Bridge, target: ReviewTarget, tool: String,
+                                harness: MiniHarness): ReviewChoice {
+        val result = CompletableFuture<ReviewChoice>()
+        handler.post {
+            if (activeHarness !== harness || harness.stopping || bridge !== service ||
+                !unlocked() || outstanding != null || dismissReview != null) {
+                result.complete(ReviewChoice.DENY)
+                return@post
+            }
+            val status = harnessStatus
+            lateinit var panel: WindowReview
+            fun finish(choice: ReviewChoice) {
+                if (result.isDone) return
+                runCatching { panel.dismiss() }
+                dismissReview = null
+                harnessStatus = status
+                result.complete(if (unlocked() && bridge === service) choice else ReviewChoice.DENY)
+                if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
+                changed?.invoke()
+            }
+            panel = WindowReview(service, target, tool, ::finish)
+            dismissReview = { finish(ReviewChoice.DENY) }
+            harnessStatus = "等待你审查窗口访问请求"
+            runCatching { panel.show() }.onFailure { finish(ReviewChoice.DENY) }
+            if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
+            changed?.invoke()
+        }
+        return result.get()
+    }
+
     private fun launchHarnessRun(
         record: TaskRecord,
         prompt: String,
@@ -643,9 +691,16 @@ class Agent : Application() {
     ) {
         synchronized(harnessLogsLock) { harnessLogs.clear() }
         val taskId = record.id
-        val harness = MiniHarness(
+        val reviews = WindowReviews()
+        lateinit var harness: MiniHarness
+        harness = MiniHarness(
             engine = mcpEngine,
             config = llmConfig,
+            reviewTool = { name, args, call ->
+                val service = bridge
+                if (service == null) call() else service.withWindowReview(name, args, reviews,
+                    { target -> askWindowReview(service, target, name, harness) }, call)
+            },
             onProgress = { entry -> recordHarnessStep(entry, taskId = taskId, stepOffset = stepOffset) },
             onThought = { step, snippet -> onHarnessThought(step + stepOffset, snippet) },
             onPauseState = { step, msg, fromAsk, resume ->
@@ -667,7 +722,10 @@ class Agent : Application() {
         changed?.invoke()
 
         harnessExecutor.execute {
-            runCatching { Thread.sleep(450L) }
+            val until = SystemClock.elapsedRealtime() + 450L
+            while (dashboardFocused && !harness.stopping && SystemClock.elapsedRealtime() < until) {
+                SystemClock.sleep(16L)
+            }
             val result = harness.run(prompt, priorTurns = priorTurns)
             handler.post {
                 if (activeHarness === harness) {
@@ -694,8 +752,7 @@ class Agent : Application() {
                 currentHarnessStep = totalSteps
                 harnessStatus = result.finalText
                 bridge?.hud?.onAiEnd(result.ok, result.cancelled, totalSteps, result.finalText, taskId = taskId)
-                message = if (result.ok) "AI 任务完成（${totalSteps} 步）：${result.finalText}"
-                else result.finalText
+                message = if (result.ok) "AI 任务已完成（${totalSteps} 步）" else "AI 任务已结束，点击任务记录查看详情。"
                 syncForegroundService()
                 changed?.invoke()
             }
@@ -707,6 +764,7 @@ class Agent : Application() {
         harnessWaitingUser = false
         harnessHandoverPrompt = ""
         h.cancel()
+        dismissReview?.invoke()
         harnessStatus = "正在停止任务…"
         changed?.invoke()
     }
@@ -730,10 +788,13 @@ class Agent : Application() {
     }
 
     private inner class LocalBackend : DeviceBackend {
+        override val maxGestureStrokes = android.accessibilityservice.GestureDescription.getMaxStrokeCount()
+
         private fun activeBridge(): Bridge =
             bridge ?: throw Rejected("not_ready", "accessibility_not_ready")
 
         private fun checkLive(service: Bridge, elapsedDeadline: Long) {
+            if (dismissReview != null) throw Rejected("window_review_pending")
             if (bridge !== service) throw Rejected("not_ready", "accessibility_lost")
             if (!config.keepOnLock && !unlocked()) throw Rejected("screen_locked")
             if (SystemClock.elapsedRealtime() >= elapsedDeadline) throw Rejected("timeout")
@@ -794,11 +855,16 @@ class Agent : Application() {
             return xml to info
         }
 
-        override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> {
+        override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> =
+            capture(deadlineMs, false).let { it.image to it.info }
+
+        override fun captureFrameWithTree(deadlineMs: Long) = capture(deadlineMs, true)
+
+        private fun capture(deadlineMs: Long, withTree: Boolean): CapturedFrame {
             val service = activeBridge()
             val d = toElapsedDeadline(deadlineMs)
-            val (img, infoObj) = service.capturePixelImage(d) { checkLive(service, d) }
-            return img to parseInfoObj(infoObj)
+            val (img, info, xml) = service.capturePixelImage(d, withTree) { checkLive(service, d) }
+            return CapturedFrame(img, parseInfoObj(info), xml)
         }
 
         override fun apps(deadlineMs: Long): List<Pair<String, String>> {
@@ -838,6 +904,15 @@ class Agent : Application() {
                 "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2, "duration_ms" to durationMs
             )
             service.execute("swipe", args, d) { checkLive(service, d) }
+        }
+
+        override fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
+            val service = activeBridge()
+            val d = toElapsedDeadline(deadlineMs)
+            service.execute("swipe", json("expected" to expectedJson(expected)), d, strokes) {
+                checkActive()
+                checkLive(service, d)
+            }
         }
 
         override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {

@@ -78,8 +78,8 @@ internal class OverlayHud(
     @Volatile private var enabled = true
     @Volatile private var attached = false
     @Volatile private var visible = false
-    @Volatile private var hiddenForCapture = false
-    @Volatile private var hiddenForGesture = false
+    private var gesturePassThrough = false
+    private var lastCardStyle: Int? = null
     @Volatile private var suppressWindowEventsUntilMs = 0L
 
     internal fun isSuppressingWindowEvents(): Boolean =
@@ -123,7 +123,7 @@ internal class OverlayHud(
     internal fun setEnabled(value: Boolean) {
         enabled = value
         if (!value) {
-            main.post { hideImmediate() }
+            main.post { if (hudMode(enabled, waitingUser) == HudMode.HIDDEN) hideImmediate() }
         }
     }
 
@@ -172,23 +172,26 @@ internal class OverlayHud(
     }
 
     internal fun onAiResumed() {
-        main.post {
-            if (!waitingUser && !pausePending) return@post
-            waitingUser = false
-            pausePending = false
-            pendingResume = null
-            replyInput?.setText("")
-            setCardFocusable(false)
-            currentTitle = "AI 继续执行中…"
-            canvasView?.setBorderActive(true)
-            updateCardViews()
-        }
+        main.post { finishHandover("") }
+    }
+
+    private fun finishHandover(reply: String) {
+        if (!waitingUser && !pausePending) return
+        waitingUser = false
+        pausePending = false
+        pendingResume = null
+        if (!enabled) return hideImmediate()
+        replyInput?.setText("")
+        setCardFocusable(false)
+        currentTitle = if (reply.isNotEmpty()) "AI 按补充指令继续…" else "AI 继续执行中…"
+        canvasView?.setBorderActive(true)
+        updateCardViews()
     }
 
     internal fun onAiStep(step: Int, kind: String, summary: String) {
         if (!enabled) return
         main.post {
-            if (!aiActive && kind != "done" && kind != "error") return@post
+            if (!aiActive || waitingUser || pausePending || kind == "done" || kind == "error") return@post
             main.removeCallbacks(autoHideRunnable)
             finishedMode = false
             currentTitle = when (kind) {
@@ -209,7 +212,8 @@ internal class OverlayHud(
     internal fun onAiThought(step: Int, snippet: String) {
         if (!enabled || snippet.isBlank()) return
         main.post {
-            if (!aiActive) return@post
+            if (!aiActive || waitingUser || pausePending) return@post
+            if (currentThought == snippet && currentTitle == "AI 第 $step 步 · 思考中") return@post
             main.removeCallbacks(autoHideRunnable)
             finishedMode = false
             currentTitle = "AI 第 $step 步 · 思考中"
@@ -239,8 +243,8 @@ internal class OverlayHud(
                 ok -> "✓ AI 任务完成 · 共 $stepsUsed 步"
                 else -> "AI 任务中止"
             }
-            val snippet = ThoughtSummarizer.extractOpeningSnippet(finalText, maxChars = 110)
-            currentThought = if (snippet.isNotEmpty()) snippet else finalText.take(110)
+            // Keep paragraph order. TextView ellipsizes against the actual window width.
+            currentThought = finalText.trim().ifEmpty { currentTitle }
             ensureAttachedAndVisible()
             updateCardViews()
             canvasView?.setBorderActive(false)
@@ -254,6 +258,10 @@ internal class OverlayHud(
         main.post {
             main.removeCallbacks(autoHideRunnable)
             if (fromAi) aiActive = true
+            if (finishedMode) {
+                currentThought = ""
+                finishedTaskId = null
+            }
             finishedMode = false
             val prefix = if (aiActive && step > 0) "AI 第 $step 步" else "MCP"
             when (event) {
@@ -301,7 +309,6 @@ internal class OverlayHud(
             return block()
         }
         val setHidden = { hide: Boolean ->
-            hiddenForCapture = hide
             val a = if (hide) 0f else 1f
             canvasView?.alpha = a
             cardRoot?.alpha = a
@@ -316,12 +323,21 @@ internal class OverlayHud(
         }
         val latch = CountDownLatch(1)
         main.post {
+            val canvas = canvasView
+            val card = cardRoot
+            val pending = listOfNotNull(canvas, card).filter { it.isAttachedToWindow && it.isHardwareAccelerated }
+            var remaining = pending.size
+            for (view in pending) {
+                view.viewTreeObserver.registerFrameCommitCallback {
+                    if (--remaining == 0) latch.countDown()
+                }
+            }
             setHidden(true)
-            latch.countDown()
+            // Software-rendered windows have no frame commit callback.
+            main.postDelayed({ latch.countDown() }, if (remaining == 2) 64L else 32L)
         }
-        latch.await(150L, TimeUnit.MILLISECONDS)
-        runCatching { Thread.sleep(24L) }
         try {
+            if (!latch.await(200L, TimeUnit.MILLISECONDS)) throw Rejected("not_ready", "overlay_busy")
             return block()
         } finally {
             main.post { setHidden(false) }
@@ -339,48 +355,55 @@ internal class OverlayHud(
         return Rect.intersects(cardRect, targetBounds)
     }
 
-    internal fun <T> withCardHiddenForGesture(targetBounds: Rect? = null, block: () -> T): T {
-        if (!enabled) return block()
-        if (!visible || !attached || !cardIntersects(targetBounds)) return block()
-        var didHide = false
-
-        val setHidden = { hide: Boolean ->
-            hiddenForGesture = hide
-            val card = cardRoot
-            if (attached && card != null) {
-                val targetVis = if (hide) View.GONE else if (visible) View.VISIBLE else View.GONE
-                if (card.visibility != targetVis) {
-                    markSelfWindowMutation()
-                    card.visibility = targetVis
-                    if (hide) didHide = true
-                }
-            }
-        }
-
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            setHidden(true)
-            try {
-                return block()
-            } finally {
-                setHidden(false)
-            }
-        }
-
-        val latch = CountDownLatch(1)
-        main.post {
-            setHidden(true)
-            latch.countDown()
-        }
-        latch.await(150L, TimeUnit.MILLISECONDS)
-        if (didHide) {
-            // Allow WindowManager / InputDispatcher to drop the hidden card from hit-testing
-            // before Bridge.surface() and dispatchGesture() run.
-            runCatching { Thread.sleep(60L) }
-        }
+    // Keep the same surface on screen. Only change InputDispatcher hit testing.
+    private fun setGesturePassThrough(enabled: Boolean) {
+        val lp = cardLayoutParams ?: return
+        val card = cardRoot ?: return
+        if (gesturePassThrough == enabled) return
+        val oldFlags = lp.flags
+        val flag = WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
+        lp.flags = if (enabled) oldFlags or flag else oldFlags and flag.inv()
+        markSelfWindowMutation()
         try {
+            wm.updateViewLayout(card, lp)
+            gesturePassThrough = enabled
+        } catch (e: RuntimeException) {
+            lp.flags = oldFlags
+            throw e
+        }
+    }
+
+    internal fun <T> withGesturePassThrough(targetBounds: Rect?, block: () -> T): T {
+        if (!enabled) return block()
+        val ready = CountDownLatch(1)
+        var failed = false
+        val prepare = Runnable {
+            if (!visible || !attached || !cardIntersects(targetBounds)) {
+                ready.countDown()
+                return@Runnable
+            }
+            try {
+                setGesturePassThrough(true)
+                // Wait for the layout traversal to publish the new window flags.
+                main.postDelayed({ ready.countDown() }, 32L)
+            } catch (_: RuntimeException) {
+                failed = true
+                ready.countDown()
+            }
+        }
+        check(Looper.myLooper() != Looper.getMainLooper())
+        main.post(prepare)
+        try {
+            if (!ready.await(250L, TimeUnit.MILLISECONDS) || failed) {
+                throw Rejected("not_ready", "overlay_busy")
+            }
             return block()
         } finally {
-            main.post { setHidden(false) }
+            main.post {
+                if (gesturePassThrough) {
+                    runCatching { setGesturePassThrough(false) }.onFailure { hideImmediate() }
+                }
+            }
         }
     }
 
@@ -410,7 +433,6 @@ internal class OverlayHud(
             main.removeCallbacks(dotPulseRunnable)
             aiActive = false
             visible = false
-            hiddenForGesture = false
             removeViewsLocked()
         }
     }
@@ -424,7 +446,6 @@ internal class OverlayHud(
         waitingUser = false
         pausePending = false
         pendingResume = null
-        hiddenForGesture = false
         setCardFocusable(false)
         currentThought = ""
         canvasView?.clearAll()
@@ -434,6 +455,8 @@ internal class OverlayHud(
     private fun removeViewsLocked() {
         if (!attached) return
         attached = false
+        gesturePassThrough = false
+        lastCardStyle = null
         markSelfWindowMutation()
         canvasView?.let { runCatching { wm.removeViewImmediate(it) } }
         cardRoot?.let { runCatching { wm.removeViewImmediate(it) } }
@@ -458,18 +481,16 @@ internal class OverlayHud(
     }
 
     private fun ensureAttachedAndVisible() {
+        val mode = hudMode(enabled, waitingUser)
+        if (mode == HudMode.HIDDEN) return hideImmediate()
         if (!attached) {
             attachViews()
         }
         if (!attached) return
         visible = true
-        val a = if (hiddenForCapture) 0f else 1f
-        canvasView?.alpha = a
-        cardRoot?.alpha = a
-        cardRoot?.visibility = if (hiddenForGesture) View.GONE else View.VISIBLE
-        canvasView?.setBorderActive(!finishedMode)
-        main.removeCallbacks(dotPulseRunnable)
-        main.post(dotPulseRunnable)
+        if (finishedMode) main.removeCallbacks(dotPulseRunnable)
+        else if (!main.hasCallbacks(dotPulseRunnable)) main.post(dotPulseRunnable)
+        canvasView?.setBorderActive(!finishedMode && mode == HudMode.RUNNING)
     }
 
     private fun statusBarHeight(): Int {
@@ -538,8 +559,18 @@ internal class OverlayHud(
         val cardW = computeCardWidth(screenW, screenH)
         val (initX, initY) = computeCardPosition(screenW, screenH, cardW, dpx(90))
 
-        val card = buildFloatingCard().apply {
-            if (hiddenForGesture) visibility = View.GONE
+        val card = buildFloatingCard()
+        card.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (hasCustomPos && bottom - top != oldBottom - oldTop) {
+                val lp = cardLayoutParams ?: return@addOnLayoutChangeListener
+                val (_, screenH) = screenSize()
+                val limit = max(statusBarHeight() + dpx(6), screenH - (bottom - top) - dpx(18))
+                if (lp.y > limit) {
+                    lp.y = limit
+                    markSelfWindowMutation()
+                    runCatching { wm.updateViewLayout(card, lp) }
+                }
+            }
         }
         val cardLp = WindowManager.LayoutParams(
             cardW,
@@ -585,7 +616,7 @@ internal class OverlayHud(
         val card = cardRoot
         val lp = cardLayoutParams
         if (attached && card != null && lp != null) {
-            val nextFlags = if (focusable) {
+            val focusFlags = if (focusable) {
                 WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
                     WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
@@ -593,6 +624,7 @@ internal class OverlayHud(
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
             }
+            val nextFlags = if (gesturePassThrough) focusFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else focusFlags
             if (lp.flags != nextFlags) {
                 lp.flags = nextFlags
                 markSelfWindowMutation()
@@ -795,14 +827,7 @@ internal class OverlayHud(
         val submitResume: (String) -> Unit = { replyText ->
             val reply = replyText.trim()
             val cb = pendingResume
-            waitingUser = false
-            pausePending = false
-            pendingResume = null
-            replyInput?.setText("")
-            setCardFocusable(false)
-            currentTitle = if (reply.isNotEmpty()) "AI 按补充指令继续…" else "AI 继续执行中…"
-            canvasView?.setBorderActive(true)
-            updateCardViews()
+            finishHandover(reply)
             cb?.invoke(reply)
         }
 
@@ -875,7 +900,7 @@ internal class OverlayHud(
         thoughtTextView = tText
         tCol.addView(tText, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
         val hintView = TextView(service).apply {
-            text = "点击查看完整输出结果 ▸"
+            text = "点击返回 Manoe 查看完整输出 ▸"
             textSize = 11.2f
             typeface = Typeface.DEFAULT_BOLD
             setTextColor(Palette.EMERALD)
@@ -963,10 +988,11 @@ internal class OverlayHud(
     }
 
     private fun updateCardViews() {
-        titleView?.text = currentTitle
+        if (titleView?.text != currentTitle) titleView?.text = currentTitle
         val hasThought = currentThought.isNotBlank()
-        collapseBtn?.visibility = if (hasThought && !waitingUser) View.VISIBLE else View.GONE
-        collapseBtn?.text = if (collapsed) "▸" else "▾"
+        collapseBtn?.visibility = if (hasThought && !waitingUser && !finishedMode) View.VISIBLE else View.GONE
+        val collapseIcon = if (collapsed) "▸" else "▾"
+        if (collapseBtn?.text != collapseIcon) collapseBtn?.text = collapseIcon
         pauseBtn?.visibility = if (aiActive && !waitingUser && !finishedMode) View.VISIBLE else View.GONE
         pauseBtn?.alpha = if (pausePending) 0.45f else 1f
         resumeBtn?.visibility = if (waitingUser) View.VISIBLE else View.GONE
@@ -974,18 +1000,24 @@ internal class OverlayHud(
         openHintView?.visibility = if (finishedMode) View.VISIBLE else View.GONE
         replyRow?.visibility = if (waitingUser) View.VISIBLE else View.GONE
         quickReplyRow?.visibility = if (waitingUser) View.VISIBLE else View.GONE
-        if (hasThought) {
-            thoughtTextView?.text = currentThought
-        }
-        thoughtBox?.background = if (finishedMode) {
-            pillDrawable(0xCC0A1C26.toInt(), 10f, 0x9934D399.toInt(), 1.1f)
-        } else {
-            pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
+        thoughtTextView?.let { preview ->
+            val lines = if (finishedMode) 5 else 3
+            val minLines = if (aiActive && !waitingUser) 3 else 1
+            if (preview.minLines != minLines) preview.minLines = minLines
+            if (preview.maxLines != lines) preview.maxLines = lines
+            if (preview.text != currentThought) preview.text = currentThought
         }
         val borderStroke = when {
             waitingUser || pausePending -> 0xE6FBBF24.toInt()
             finishedMode -> 0xCC10B981.toInt()
             else -> 0xCC34D399.toInt()
+        }
+        if (lastCardStyle == borderStroke) return
+        lastCardStyle = borderStroke
+        thoughtBox?.background = if (finishedMode) {
+            pillDrawable(0xCC0A1C26.toInt(), 10f, 0x9934D399.toInt(), 1.1f)
+        } else {
+            pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
         }
         cardBox?.background = pillDrawable(0xEB0C1A23.toInt(), 15f, borderStroke, 1.4f)
         thoughtAccentBar?.background = pillDrawable(
@@ -1061,6 +1093,7 @@ internal class OverlayHud(
         private val tmpRect = RectF()
 
         fun setBorderActive(active: Boolean) {
+            if (borderActive == active) return
             borderActive = active
             postInvalidateOnAnimation()
         }
@@ -1101,10 +1134,9 @@ internal class OverlayHud(
             val h = height.toFloat()
             if (w <= 0f || h <= 0f) return
 
-            // 1. Ambient breathing emerald border glow
+            // 1. Keep a steady border; only active touch effects need frame callbacks.
             if (borderActive) {
-                val wave = 0.5f + 0.5f * sin((now % 2400L) / 2400.0 * 2.0 * PI).toFloat()
-                val baseAlpha = 0.35f + 0.50f * wave
+                val baseAlpha = 0.6f
                 val outerR = dp(24f)
                 // Soft wide outer glow
                 borderPaint.color = withAlpha(Palette.EMERALD, (baseAlpha * 38).toInt())
@@ -1264,9 +1296,6 @@ internal class OverlayHud(
             val hasActiveFx = taps.isNotEmpty() || swipes.isNotEmpty() || badges.isNotEmpty()
             if (hasActiveFx) {
                 postInvalidateOnAnimation()
-            } else if (borderActive) {
-                // Idle breathing border only: throttle to ~20fps to save GPU/battery during LLM waits
-                postInvalidateDelayed(50L)
             }
         }
 

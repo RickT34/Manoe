@@ -50,20 +50,32 @@ internal fun checkWindowGuards() {
     check(protectedPackage("com.android.settings") && protectedPackage("com.miui.securitycenter"))
     check(sensitive("GrantPermissionsActivity") && sensitive("授权请求"))
 
-    // 3-tier security policy checks
-    check(SecurityPolicy.fromWire(null) == SecurityPolicy.STRICT)
-    check(SecurityPolicy.fromWire("unknown") == SecurityPolicy.STRICT)
-    check(SecurityPolicy.fromWire("strict") == SecurityPolicy.STRICT)
+    check(SecurityPolicy.entries.map { it.wire } == listOf("balanced", "full-access"))
+    for (octet in listOf(63, 64, 127, 128)) {
+        check(isSharedIpv4(byteArrayOf(100, octet.toByte(), 0, 1)) == (octet in 64..127))
+    }
+    val shared = byteArrayOf(100, 64, 12, 1)
+    for (iface in listOf("rmnet_data0", "ccmni0", "wlan0", "eth1", "pdp0"))
+        check(!isTunnelAddress(iface, shared))
+    for (iface in listOf("tun0", "tailscale0", "wg0", "utun1")) {
+        check(isTunnelAddress(iface, shared))
+        check(!isTunnelAddress(iface, byteArrayOf(100, 63, 1, 1)))
+    }
+    for (enabled in listOf(true, false)) {
+        check(hudMode(enabled, waitingUser = true) == HudMode.HANDOVER)
+        check(hudMode(enabled, waitingUser = false) == if (enabled) HudMode.RUNNING else HudMode.HIDDEN)
+    }
+    check(SecurityPolicy.fromWire(null) == SecurityPolicy.BALANCED)
+    check(SecurityPolicy.fromWire("unknown") == SecurityPolicy.BALANCED)
+    check(SecurityPolicy.fromWire("strict") == SecurityPolicy.BALANCED)
     check(SecurityPolicy.fromWire("balanced") == SecurityPolicy.BALANCED)
     check(SecurityPolicy.fromWire("full-access") == SecurityPolicy.FULL_ACCESS)
     check(SecurityPolicy.fromWire("lab") == SecurityPolicy.FULL_ACCESS)
     check(SecurityPolicy.FULL_ACCESS.wire == "full-access")
 
     // Package & window acceptance per policy
-    check(protectedPackage("com.android.systemui", SecurityPolicy.STRICT))
     check(!protectedPackage("com.android.systemui", SecurityPolicy.BALANCED))
     check(!protectedPackage("com.android.systemui", SecurityPolicy.FULL_ACCESS))
-    check(protectedPackage("com.android.permissioncontroller", SecurityPolicy.STRICT))
     check(protectedPackage("com.android.permissioncontroller", SecurityPolicy.BALANCED))
     check(!protectedPackage("com.android.permissioncontroller", SecurityPolicy.FULL_ACCESS))
     for (p in SecurityPolicy.entries) {
@@ -79,7 +91,6 @@ internal fun checkWindowGuards() {
         check(acceptsWindow("com.miui.home", "open", false, p))
     }
     for (op in listOf("info", "tree", "screenshot", "key", "open")) {
-        check(!acceptsWindow("com.android.systemui", op, false, SecurityPolicy.STRICT))
         check(acceptsWindow("com.android.systemui", op, false, SecurityPolicy.BALANCED))
         check(acceptsWindow("com.android.systemui", op, false, SecurityPolicy.FULL_ACCESS))
     }
@@ -87,12 +98,9 @@ internal fun checkWindowGuards() {
     check(acceptsWindow("com.android.systemui", "tap", false, SecurityPolicy.FULL_ACCESS))
 
     // Escape keys per policy
-    for (p in SecurityPolicy.entries) check(isEscapeKey("home", p))
-    check(!isEscapeKey("back", SecurityPolicy.STRICT))
-    check(isEscapeKey("back", SecurityPolicy.BALANCED))
-    check(isEscapeKey("back", SecurityPolicy.FULL_ACCESS))
+    check(isEscapeKey("home") && isEscapeKey("back"))
     for (k in listOf("recent", "notifications", "quick_settings")) {
-        for (p in SecurityPolicy.entries) check(!isEscapeKey(k, p))
+        check(!isEscapeKey(k))
     }
 
     // Window selection & overlap rules per policy
@@ -104,21 +112,47 @@ internal fun checkWindowGuards() {
     val bigOverlay = WindowInfoData(5, WIN_ACCESSIBILITY_OVERLAY, 25, false, false, 0, false, Frame(0, 200, 1080, 2000))
     val behindWin = WindowInfoData(6, WIN_APPLICATION, 5, false, false, 0, false, full)
 
-    val (strictShade, strictShadeDetail) = selectFocusedWindow(listOf(sysShade), SecurityPolicy.STRICT)
-    check(strictShade == null && strictShadeDetail == "active_type=system")
     val (balShade, _) = selectFocusedWindow(listOf(sysShade), SecurityPolicy.BALANCED)
     check(balShade?.id == sysShade.id)
     val (labShade, _) = selectFocusedWindow(listOf(sysShade), SecurityPolicy.FULL_ACCESS)
     check(labShade?.id == sysShade.id)
-    val (emptySel, emptyDetail) = selectFocusedWindow(emptyList(), SecurityPolicy.STRICT)
+    val (emptySel, emptyDetail) = selectFocusedWindow(emptyList(), SecurityPolicy.BALANCED)
     check(emptySel == null && emptyDetail == "windows=0")
 
-    val strictSmall = evaluateOverlaps(appWin, listOf(appWin, statusBar, smallSidebar), full, screen, SecurityPolicy.STRICT)
-    check(strictSmall.rejectedDetail == "type=accessibility_overlay")
     val balSmall = evaluateOverlaps(appWin, listOf(appWin, statusBar, smallSidebar, behindWin), full, screen, SecurityPolicy.BALANCED)
     check(balSmall.rejectedDetail == null && balSmall.bounds == Frame(0, 80, 1080, 2400))
     val balBig = evaluateOverlaps(appWin, listOf(appWin, bigOverlay), full, screen, SecurityPolicy.BALANCED)
     check(balBig.rejectedDetail == "type=accessibility_overlay")
+    val balancedPolicy = SecurityPolicy.BALANCED
+    val blocker = sysShade.copy(active = false, focused = false, frame = Frame(0, 480, 1080, 1920))
+    val blocked = evaluateOverlaps(appWin, listOf(appWin, blocker), full, screen, balancedPolicy)
+    check(blocked.blocker == blocker && blocked.rejectedDetail == "type=system")
+    val request = ReviewTarget(screen, appWin.id, blocked.bounds, blocker.id, blocker.type,
+        blocker.frame, screen.pkg, "Panel", "android.widget.FrameLayout")
+    check(request.coverage == 60L)
+    val refusedGesture = PendingGesture()
+    val changed = Rejected("display_changed", "surface_changed")
+    refusedGesture.rejectBeforeDispatch(changed)
+    check(runCatching { refusedGesture.await(100) }.exceptionOrNull() === changed)
+    val reviews = WindowReviews()
+    check(reviews.allow(request, balancedPolicy) { ReviewChoice.ONCE })
+    var asked = false
+    check(reviews.allow(request, balancedPolicy) { asked = true; ReviewChoice.SESSION })
+    check(asked && reviews.allow(request, balancedPolicy) { error("session") })
+    for (different in listOf(request.copy(owner = "other.app"), request.copy(frame = full),
+        request.copy(blockerId = 112), request.copy(focusId = 9), request.copy(title = "other"),
+        request.copy(type = WIN_APPLICATION))) {
+        check(!reviews.allow(different, balancedPolicy) { ReviewChoice.DENY })
+        check(!reviews.allow(different, balancedPolicy) { error("repeat denial") })
+    }
+    check(!WindowReviews().allow(request, balancedPolicy) { ReviewChoice.DENY })
+    check(!reviews.allow(request, SecurityPolicy.FULL_ACCESS) { error("full-access") })
+    for (unsafe in listOf(request.copy(owner = "com.android.permissioncontroller"),
+        request.copy(owner = "io.manoe.agent"), request.copy(owner = ""),
+        request.copy(type = WIN_ACCESSIBILITY_OVERLAY), request.copy(title = "密码"),
+        request.copy(component = "BiometricPrompt"))) {
+        check(!reviews.allow(unsafe, balancedPolicy) { error("ineligible") })
+    }
     val labBig = evaluateOverlaps(appWin, listOf(appWin, statusBar, bigOverlay), full, screen, SecurityPolicy.FULL_ACCESS)
     check(labBig.rejectedDetail == null && labBig.bounds == Frame(0, 80, 1080, 2400))
 
@@ -134,7 +168,7 @@ internal fun checkWindowGuards() {
     // Permission status & available MCP tools evaluation
     val missingBoth = PermissionStatus(accessibility = false, notifications = false, batteryUnrestricted = false)
     check(!missingBoth.coreReady && missingBoth.missingCore == listOf("无障碍服务", "前台通知"))
-    val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.STRICT, 31)
+    val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.BALANCED, 31)
     check(toolsMissing.size == 7 && toolsMissing.none { it.available })
     check(toolsMissing.all { "无障碍服务" in it.requirement && "前台通知" in it.requirement })
 
@@ -145,9 +179,8 @@ internal fun checkWindowGuards() {
     check(toolsReady.any { it.name == "key" && "home/back" in it.summary })
 
     // Embedded launcher widget node package & virtual window checks (e.g. MIUI desktop widgets)
-    check(acceptsNodePackage("com.miui.home", "com.miui.home", SecurityPolicy.STRICT))
-    check(acceptsNodePackage(null, "com.miui.home", SecurityPolicy.STRICT))
-    check(!acceptsNodePackage("com.miui.weather2", "com.miui.home", SecurityPolicy.STRICT))
+    check(acceptsNodePackage("com.miui.home", "com.miui.home", SecurityPolicy.BALANCED))
+    check(acceptsNodePackage(null, "com.miui.home", SecurityPolicy.BALANCED))
     check(acceptsNodePackage("com.miui.weather2", "com.miui.home", SecurityPolicy.BALANCED))
     check(acceptsNodePackage("com.android.deskclock", "com.miui.home", SecurityPolicy.BALANCED))
     check(!acceptsNodePackage("com.android.permissioncontroller", "com.miui.home", SecurityPolicy.BALANCED))
@@ -155,12 +188,9 @@ internal fun checkWindowGuards() {
     check(!acceptsNodePackage("io.manoe.agent", "com.miui.home", SecurityPolicy.BALANCED))
     check(!acceptsNodePackage("io.manoe.agent", "com.miui.home", SecurityPolicy.FULL_ACCESS))
 
-    check(acceptsNodeWindow(10, 10, SecurityPolicy.STRICT))
-    check(!acceptsNodeWindow(-1, 10, SecurityPolicy.STRICT))
-    check(acceptsNodeWindow(-1, 10, SecurityPolicy.BALANCED))
-    check(acceptsNodeWindow(-1, 10, SecurityPolicy.FULL_ACCESS))
-    check(!acceptsNodeWindow(11, 10, SecurityPolicy.BALANCED))
-    check(!acceptsNodeWindow(11, 10, SecurityPolicy.FULL_ACCESS))
+    check(acceptsNodeWindow(10, 10))
+    check(acceptsNodeWindow(-1, 10))
+    check(!acceptsNodeWindow(11, 10))
 
     // Unattended session defaults & reconnect backoff schedule
     val defaults = SessionSettings()
@@ -181,7 +211,7 @@ internal fun checkWindowGuards() {
     check(replacement("existing", -1, -1, "2048", true) == "2048")
 
     // Manoe's own accessibility overlay HUD is exempted from overlap rejection,
-    // while foreign accessibility overlays remain strictly blocked in strict mode.
+    // while large foreign overlays remain blocked in balanced mode.
     val hudAppWin = WindowInfoData(
         id = 1, type = WIN_APPLICATION, layer = 10, active = true, focused = true,
         displayId = 0, pip = false, frame = Frame(0, 0, 1080, 2400)
@@ -192,11 +222,11 @@ internal fun checkWindowGuards() {
     )
     val foreignOverlay = selfHud.copy(id = 100, selfOverlay = false)
     val targetScreen = TargetScreen("com.example.app", 1080, 2400, 0)
-    val okWithSelf = evaluateOverlaps(hudAppWin, listOf(hudAppWin, selfHud), hudAppWin.frame, targetScreen, SecurityPolicy.STRICT)
+    val okWithSelf = evaluateOverlaps(hudAppWin, listOf(hudAppWin, selfHud), hudAppWin.frame, targetScreen, SecurityPolicy.BALANCED)
     check(okWithSelf.rejectedDetail == null)
-    val blockedForeign = evaluateOverlaps(hudAppWin, listOf(hudAppWin, foreignOverlay), hudAppWin.frame, targetScreen, SecurityPolicy.STRICT)
+    val blockedForeign = evaluateOverlaps(hudAppWin, listOf(hudAppWin, foreignOverlay), hudAppWin.frame, targetScreen, SecurityPolicy.BALANCED)
     check(blockedForeign.rejectedDetail == "type=accessibility_overlay")
-    val (selectedWin, _) = selectFocusedWindow(listOf(hudAppWin, selfHud), SecurityPolicy.STRICT)
+    val (selectedWin, _) = selectFocusedWindow(listOf(hudAppWin, selfHud), SecurityPolicy.BALANCED)
     check(selectedWin?.id == 1)
 
     // Token-boundary OTP matching: real OTP identifiers match, while substrings like
@@ -251,12 +281,12 @@ internal fun checkWindowGuards() {
             hintText = "", policy = p
         ))
     }
-    // Editable custom password/OTP fields without isPassword flag are caught in strict & balanced.
+    // Editable custom password/OTP fields without isPassword flag are caught in balanced.
     check(isSensitiveInputNode(
         isPassword = false, passwordInputType = false, accessibilityDataSensitive = false,
         supportsTextInput = true, hasChildren = false,
         resourceId = "com.app:id/et_otp", className = "android.widget.EditText",
-        hintText = "请输入验证码", policy = SecurityPolicy.STRICT
+        hintText = "请输入验证码", policy = SecurityPolicy.BALANCED
     ))
     check(isSensitiveInputNode(
         isPassword = false, passwordInputType = false, accessibilityDataSensitive = false,

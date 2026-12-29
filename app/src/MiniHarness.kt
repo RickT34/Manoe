@@ -326,6 +326,43 @@ internal object ContextCompactor {
         return estimatedToolTokens + estimateTokens(messages)
     }
 
+    // Trim only UI observations produced by this harness, in batches to preserve
+    // the request prefix between trims. Text compaction remains token-driven.
+    fun trimScreenshots(messages: MutableList<JObj>): Boolean {
+        val images = mutableListOf<Pair<Int, JArr>>()
+        var total = 0
+        for (i in 2 until messages.size) {
+            val m = messages[i]
+            val parts = m["content"] as? JArr ?: continue
+            if (m.strOrNull("role") != "user") continue
+            val count = (0 until parts.size).count { (parts[it] as? JObj)?.strOrNull("type") == "image_url" }
+            if (count > 0) {
+                images.add(i to parts)
+                total += count
+            }
+        }
+        if (total <= 8) return false
+        var drop = total - 4
+        for ((index, parts) in images) {
+            if (drop == 0) break
+            val kept = JArr()
+            var remainingImages = 0
+            for (i in 0 until parts.size) {
+                val part = parts[i]
+                if ((part as? JObj)?.strOrNull("type") == "image_url") {
+                    if (drop > 0) {
+                        drop--
+                        continue
+                    }
+                    remainingImages++
+                }
+                kept.add(part)
+            }
+            messages[index] = messages[index].copy().put("content", if (remainingImages == 0) OMITTED_SCREENSHOT else kept)
+        }
+        return true
+    }
+
     fun shouldCompact(
         messages: List<JObj>,
         contextWindow: Int = ModelContextResolver.DEFAULT_FALLBACK_WINDOW,
@@ -448,6 +485,34 @@ internal object ContextCompactor {
 internal class RetryableLlmException(val statusCode: Int, message: String) : IOException(message)
 internal class ContextLengthException(message: String, val reportedLimit: Int? = null) : IllegalStateException(message)
 
+/** Track paragraph boundaries incrementally, including CRLF split across SSE chunks. */
+internal class ThoughtBuffer {
+    private val text = StringBuilder()
+    private var start = 0
+    private var end = 0
+    private var breaks = 0
+    private var afterCr = false
+
+    fun append(chunk: String) {
+        for (ch in chunk) {
+            when {
+                ch == '\r' || (ch == '\n' && !afterCr) -> breaks++
+                !ch.isWhitespace() -> {
+                    if (breaks >= 2 || end == 0) start = text.length
+                    breaks = 0
+                    end = text.length + 1
+                }
+            }
+            afterCr = ch == '\r'
+            text.append(ch)
+        }
+    }
+
+    fun isNotEmpty() = end > 0
+    fun opening() = text.substring(start, minOf(end, start + 400))
+    override fun toString() = text.toString()
+}
+
 internal object ThoughtSummarizer {
     private val BLANK_SPLIT = Regex("\\n\\s*\\n+")
     private val HEADING_OR_BOLD_START = Regex("(?m)^(?=#{1,6}\\s+|\\*\\*[^*\\n]{2,64}\\*\\*\\s*$)")
@@ -493,13 +558,35 @@ internal object ThoughtSummarizer {
     }
 }
 
+internal enum class LlmProvider(val id: String, val label: String, val baseUrl: String) {
+    OPENAI("openai", "OpenAI", "https://api.openai.com/v1"),
+    DEEPSEEK("deepseek", "DeepSeek", "https://api.deepseek.com/v1"),
+    QWEN("qwen", "通义千问（中国内地）", "https://dashscope.aliyuncs.com/compatible-mode/v1"),
+    QWEN_INTL("qwen_intl", "通义千问（国际）", "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"),
+    GEMINI("gemini", "Google Gemini", "https://generativelanguage.googleapis.com/v1beta/openai"),
+    MOONSHOT("moonshot", "Kimi（月之暗面）", "https://api.moonshot.cn/v1"),
+    SILICONFLOW("siliconflow", "硅基流动", "https://api.siliconflow.cn/v1"),
+    OPENROUTER("openrouter", "OpenRouter", "https://openrouter.ai/api/v1"),
+    OLLAMA("ollama", "Ollama（本机）", "http://127.0.0.1:11434/v1"),
+    CUSTOM("custom", "自定义（OpenAI 兼容）", "");
+
+    companion object {
+        fun infer(url: String): LlmProvider {
+            val root = url.trim().trimEnd('/').removeSuffix("/chat/completions")
+            return entries.firstOrNull { it.baseUrl == root } ?: CUSTOM
+        }
+    }
+}
+
 internal data class LlmConfig(
     val baseUrl: String = "",
     val apiKey: String = "",
     val model: String = "",
     val vision: Boolean = true,
     val maxSteps: Int = 0,
-    val contextWindow: Int = 0
+    val contextWindow: Int = 0,
+    val provider: LlmProvider = LlmProvider.infer(baseUrl),
+    val systemPrompt: String = ""
 ) {
     val isConfigured: Boolean get() = baseUrl.trim().isNotEmpty() && model.trim().isNotEmpty()
 
@@ -519,8 +606,34 @@ internal data class LlmConfig(
         return "$root/models"
     }
 
+    val effectiveSystemPrompt: String get() = systemPrompt.ifBlank { defaultSystemPrompt() }
+
+    fun defaultSystemPrompt(): String = buildString {
+        append("You are an autonomous Android agent running directly on the user's phone via Manoe MCP tools. ")
+        append("Complete the user's request carefully and concisely.\n")
+        append("Guidelines:\n")
+        append("- Check the [Device state] header on turn 1; if on the Manoe screen, call app(action='open', ...) or key(key='home') right away instead of redundant device_info.\n")
+        append("- Prefer ui_tree(compact=true) and find(selector=...) + click(selector=...) for single UI actions. Use input_text(..., editor_action='search'|'enter'|'done') to submit search boxes/forms without tapping the soft keyboard; if keyboard=true blocks bottom buttons, call key(key='back') to dismiss it.\n")
+        append("- Proactively use batch(steps=[...], observe=...) to combine 2..20 deterministic actions (tap/swipe/sleep/key/input_text) in one turn whenever coordinates or keys are already known — e.g. tapping a search box -> sleep -> input_text with editor_action='search', tapping multiple buttons on the same screen using their center [x, y] from ui_tree (calculator keys, dialpad, checkboxes), consecutive swipes/scrolls, repeated key presses, or tap->sleep->tap combos. Do not batch across unpredictable screen changes where you need to inspect the next screen first.\n")
+        append("- Batch merges adjacent taps/swipes and unconditional repeats automatically. Use repeat_tap/repeat_swipe with count, until to check a selector between touches, and parallel.fingers for simultaneous gestures. Use interval_ms only when needed.\n")
+        if (vision) {
+            append("- Use observe_region=[left,top,right,bottom] in native pixels for local images and stability. Use wait_for(changed/stable) or batch wait_change/wait_stable with region to ignore background animations.\n")
+            append("- Observe with screenshot() or observe='screenshot': clean image plus numbered controls, auto-labeled when none. Prefer click(snapshot_id=..., target_id='T01') using the actual listed ID even if undrawn. IDs belong to that snapshot only.\n")
+            append("- For missing targets, reuse screenshot(snapshot_id=..., annotate=true) to draw T controls and V visual candidates on the same frame. Only request region when zoom is needed. After a change get a fresh snapshot.\n")
+        } else {
+            append("- Vision is disabled. Read ui_tree(compact=true) or find, then use selectors. Do not request image observations.\n")
+        }
+        append("- Whenever blocked by a permission popup (e.g. location/camera/storage permissioncontroller), security policy (protected_package, sensitive_title, sensitive_field, screen_locked), password/login/2FA/SMS code, CAPTCHA, biometric/payment confirmation, or when human judgment is needed, call ask_user(message=...) immediately to pause and let the user handle it — do NOT give up and end the task.\n")
+        append("- If window_access_denied is returned, the user has already refused this window. Do not retry, ask again, or bypass it. Explain the limitation if it prevents completion.\n")
+        append("- Only stop and explain without calling ask_user if core accessibility service itself is unavailable (accessibility_not_ready), access was refused, or the task is genuinely impossible.\n")
+        append("- Before calling a tool, briefly state your intention in one short sentence in the user's language.\n")
+        append("- Never guess or fabricate results; when finished, reply directly to the user in their language without further tool calls.")
+    }
+
     fun toJson(): JObj = jObj(
         "base_url" to baseUrl,
+        "provider" to provider.id,
+        "system_prompt" to systemPrompt,
         "api_key" to apiKey,
         "model" to model,
         "vision" to vision,
@@ -535,7 +648,10 @@ internal data class LlmConfig(
             model = obj.strOrNull("model").orEmpty(),
             vision = obj.boolOrNull("vision") ?: true,
             maxSteps = (obj.intOrNull("max_steps") ?: 0).coerceAtLeast(0),
-            contextWindow = (obj.intOrNull("context_window") ?: 0).coerceAtLeast(0)
+            contextWindow = (obj.intOrNull("context_window") ?: 0).coerceAtLeast(0),
+            provider = if (obj.strOrNull("provider") == LlmProvider.CUSTOM.id) LlmProvider.CUSTOM
+                else LlmProvider.infer(obj.strOrNull("base_url").orEmpty()),
+            systemPrompt = obj.strOrNull("system_prompt").orEmpty()
         )
     }
 }
@@ -650,9 +766,11 @@ internal class MiniHarness(
     private val onProgress: (HarnessStepEntry) -> Unit = {},
     private val onThought: (step: Int, snippet: String) -> Unit = { _, _ -> },
     private val onPauseState: ((step: Int, message: String, fromAskUser: Boolean, resume: (String) -> Unit) -> Unit)? = null,
-    private val sleeper: (Long) -> Unit = { Thread.sleep(it) }
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
+    private val reviewTool: (String, JObj, () -> JObj) -> JObj = { _, _, call -> call() }
 ) {
     private val cancelled = AtomicBoolean(false)
+    internal val stopping get() = cancelled.get()
     private val pauseRequested = AtomicBoolean(false)
     @Volatile private var activeConn: HttpURLConnection? = null
     @Volatile private var pauseLatch: CountDownLatch? = null
@@ -685,7 +803,7 @@ internal class MiniHarness(
         val tools = loadOpenAiTools()
         val estimatedToolTokens = ContextCompactor.estimateTextTokens(JsonCodec.stringify(tools).length)
         val messages = ArrayList<JObj>()
-        messages.add(jObj("role" to "system", "content" to buildSystemPrompt()))
+        messages.add(jObj("role" to "system", "content" to config.effectiveSystemPrompt))
         val completedTurns = priorTurns.filter { it.userPrompt.isNotBlank() && (it.assistantOutput.isNotBlank() || it.stepDigest.isNotBlank()) }
         for (turn in completedTurns.takeLast(12)) {
             messages.add(jObj("role" to "user", "content" to turn.userPrompt))
@@ -863,7 +981,7 @@ internal class MiniHarness(
 
                 for (i in 0 until toolCalls.size) {
                     if (cancelled.get()) {
-                        return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                        return finishResult(false, "已手动停止任务。", cancelledRun = true)
                     }
                     val tc = toolCalls[i] as? JObj ?: continue
                     val callId = tc.strOrNull("id") ?: "call_${step}_$i"
@@ -886,7 +1004,7 @@ internal class MiniHarness(
                         onProgress(HarnessStepEntry(step, "wait", "等待你操作：$promptText"))
                         val (resumed, reply) = awaitPause(step, promptText, fromAskUser = true)
                         if (!resumed || cancelled.get()) {
-                            return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                            return finishResult(false, "已手动停止任务。", cancelledRun = true)
                         }
                         onProgress(
                             HarnessStepEntry(
@@ -923,7 +1041,7 @@ internal class MiniHarness(
                             fromAskUser = false
                         )
                         if (!resumed || cancelled.get()) {
-                            return HarnessRunResult(false, "已手动停止任务。", step, cancelled = true)
+                            return finishResult(false, "已手动停止任务。", cancelledRun = true)
                         }
                         sameToolStreak = 0
                         errorStreak = 0
@@ -964,12 +1082,12 @@ internal class MiniHarness(
 
                     val argsSummary = summarizeArgs(argsObj)
                     val t0 = System.currentTimeMillis()
-                    val (toolText, imagePair, isToolError) = invokeMcpTool(fnName, argsObj)
+                    val (toolText, imagePair, isToolError, structured) = invokeMcpTool(fnName, argsObj)
                     val toolMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
                     if (isToolError) errorStreak++ else errorStreak = 0
 
                     if (!isToolError) {
-                        extractObservedFacts(fnName, argsObj, toolText)?.let { (pkgHit, fact) ->
+                        extractObservedFacts(fnName, argsObj, structured)?.let { (pkgHit, fact) ->
                             if (!pkgHit.isNullOrBlank()) lastKnownPkg = pkgHit
                             if (!fact.isNullOrBlank()) collectedFacts.add(fact)
                         }
@@ -1008,7 +1126,7 @@ internal class MiniHarness(
 
                     if (sameToolStreak >= 3) {
                         stepLoopNudge = "Notice: you called the exact same tool ($fnName) 3 times in a row. " +
-                            "Change strategy: inspect with screenshot(annotate=true) or ui_tree(compact=true), try a different selector/coordinates, press key('back'), or call ask_user if manual help is needed."
+                            "Change strategy: inspect with ui_tree(compact=true), try a different selector, press key('back'), or call ask_user if manual help is needed."
                         sameToolStreak = 0
                     } else if (errorStreak >= 3) {
                         stepLoopNudge = "Notice: the last 3 tool calls returned errors. " +
@@ -1028,6 +1146,10 @@ internal class MiniHarness(
                         )
                     }
                     messages.add(jObj("role" to "user", "content" to parts))
+                    if (ContextCompactor.trimScreenshots(messages)) {
+                        observedPromptTokens = 0
+                        observedAtMsgCount = 0
+                    }
                 }
                 if (stepLoopNudge != null) {
                     onProgress(HarnessStepEntry(step, "note", "检测到重复/连续失败，已提示模型切换策略"))
@@ -1047,8 +1169,8 @@ internal class MiniHarness(
         }
     }
 
-    private fun extractObservedFacts(toolName: String, argsObj: JObj, toolText: String): Pair<String?, String?>? {
-        val parsed = runCatching { JsonCodec.parseObject(toolText) }.getOrNull() ?: return null
+    private fun extractObservedFacts(toolName: String, argsObj: JObj, parsed: JObj?): Pair<String?, String?>? {
+        if (parsed == null) return null
         val pkg = parsed.strOrNull("currentPackageName")
             ?.takeIf { it.isNotEmpty() }
             ?: parsed.strOrNull("package")?.takeIf { it.isNotEmpty() }
@@ -1059,8 +1181,9 @@ internal class MiniHarness(
                 if (act == "open" && pkg != null) "opened $pkg" else null
             }
             "device_info" -> if (pkg != null) "app=$pkg" else null
-            "ui_tree", "find" -> {
-                val targets = parsed.arrOrNull("targets") ?: parsed.arrOrNull("result")
+            else -> {
+                val targets = parsed.objOrNull("ui")?.arrOrNull("targets")
+                    ?: parsed.arrOrNull("targets") ?: parsed.arrOrNull("result")
                 if (targets != null && targets.size > 0) {
                     val labels = ArrayList<String>()
                     for (i in 0 until minOf(targets.size, 8)) {
@@ -1073,7 +1196,6 @@ internal class MiniHarness(
                     if (labels.isNotEmpty()) "${pkg ?: "screen"}: ${labels.joinToString(", ")}" else null
                 } else null
             }
-            else -> null
         }
         return if (pkg != null || fact != null) pkg to fact else null
     }
@@ -1106,13 +1228,10 @@ internal class MiniHarness(
 
     private fun buildPreflightContext(): Pair<String, String> {
         return runCatching {
-            val rpc = """{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"device_info","arguments":{}}}"""
-            val (respStr, _) = engine.handleJsonRpc(rpc)
-            val resp = JsonCodec.parseObject(respStr ?: return "" to "")
-            val sc = resp.objOrNull("result")?.objOrNull("structuredContent") ?: return "" to ""
+            val sc = engine.executeTool("device_info", JObj()).objOrNull("structuredContent") ?: return "" to ""
             val w = sc.intOrNull("width") ?: return "" to ""
             val h = sc.intOrNull("height") ?: return "" to ""
-            val policy = sc.strOrNull("securityPolicy") ?: "strict"
+            val policy = sc.strOrNull("securityPolicy") ?: SecurityPolicy.BALANCED.wire
             val pkg = sc.strOrNull("currentPackageName").orEmpty()
             val protected = sc.boolOrNull("foregroundProtected") == true
             val reason = sc.strOrNull("protectedReason").orEmpty()
@@ -1128,10 +1247,8 @@ internal class MiniHarness(
             val header = "[Device state: ${w}x${h}, policy=$policy, $fgText$kbPart]"
             if (pkg.isNotEmpty() && !protected) {
                 val treeDigest = runCatching {
-                    val tRpc = """{"jsonrpc":"2.0","id":0,"method":"tools/call","params":{"name":"ui_tree","arguments":{"compact":true}}}"""
-                    val (tRespStr, _) = engine.handleJsonRpc(tRpc)
-                    val tSc = JsonCodec.parseObject(tRespStr ?: return@runCatching "")
-                        .objOrNull("result")?.objOrNull("structuredContent") ?: return@runCatching ""
+                    val tSc = engine.executeTool("ui_tree", jObj("compact" to true))
+                        .objOrNull("structuredContent") ?: return@runCatching ""
                     val targets = tSc.arrOrNull("targets") ?: return@runCatching ""
                     val parts = ArrayList<String>()
                     for (i in 0 until minOf(targets.size, 18)) {
@@ -1224,24 +1341,6 @@ internal class MiniHarness(
         }
     }
 
-    private fun buildSystemPrompt(): String = buildString {
-        append("You are an autonomous Android agent running directly on the user's phone via Manoe MCP tools. ")
-        append("Complete the user's request carefully and concisely.\n")
-        append("Guidelines:\n")
-        append("- Check the [Device state] header on turn 1; if on the Manoe screen, call app(action='open', ...) or key(key='home') right away instead of redundant device_info.\n")
-        append("- Prefer ui_tree(compact=true) and find(selector=...) + click(selector=...) for single UI actions. Use input_text(..., editor_action='search'|'enter'|'done') to submit search boxes/forms without tapping the soft keyboard; if keyboard=true blocks bottom buttons, call key(key='back') to dismiss it.\n")
-        append("- Proactively use batch(steps=[...], observe=...) to combine 2..20 deterministic actions (tap/swipe/sleep/key/input_text) in one turn whenever coordinates or keys are already known — e.g. tapping a search box -> sleep -> input_text with editor_action='search', tapping multiple buttons on the same screen using their center [x, y] from ui_tree (calculator keys, dialpad, checkboxes), consecutive swipes/scrolls, repeated key presses, or tap->sleep->tap combos. Do not batch across unpredictable screen changes where you need to inspect the next screen first.\n")
-        if (config.vision) {
-            append("- Vision is enabled: use screenshot(quality='low', annotate=true) or observe='screenshot' when visual inspection is needed.\n")
-        } else {
-            append("- Vision is disabled: avoid screenshot unless strictly needed; rely on ui_tree(compact=true) and find.\n")
-        }
-        append("- Whenever blocked by a permission popup (e.g. location/camera/storage permissioncontroller), security policy (protected_package, sensitive_title, sensitive_field, screen_locked), password/login/2FA/SMS code, CAPTCHA, biometric/payment confirmation, or when human judgment is needed, call ask_user(message=...) immediately to pause and let the user handle it — do NOT give up and end the task.\n")
-        append("- Only stop and explain without calling ask_user if core accessibility service itself is unavailable (accessibility_not_ready) or the task is genuinely impossible.\n")
-        append("- Before calling a tool, briefly state your intention in one short sentence in the user's language.\n")
-        append("- Never guess or fabricate results; when finished, reply directly to the user in their language without further tool calls.")
-    }
-
     private fun loadOpenAiTools(): JArr {
         val req = """{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"""
         val (respStr, _) = engine.handleJsonRpc(req)
@@ -1251,8 +1350,16 @@ internal class MiniHarness(
         for (i in 0 until mcpTools.size) {
             val t = mcpTools[i] as? JObj ?: continue
             val name = t.strOrNull("name") ?: continue
+            if (!config.vision && name == "screenshot") continue
             val desc = t.strOrNull("description").orEmpty()
             val schema = t.objOrNull("inputSchema") ?: jObj("type" to "object", "properties" to JObj())
+            if (!config.vision) {
+                val props = schema.objOrNull("properties")
+                if (props?.has("observe") == true) {
+                    for (key in listOf("observe", "observe_region", "quality", "include_ui", "wait_stable")) props.remove(key)
+                }
+                if (name == "ui_tree") props?.objOrNull("compact")?.put("default", true)
+            }
             out.add(
                 jObj(
                     "type" to "function",
@@ -1289,22 +1396,56 @@ internal class MiniHarness(
         return out
     }
 
-    private data class ToolInvocation(val text: String, val image: Pair<String, String>?, val isError: Boolean)
+    private data class ToolInvocation(
+        val text: String, val image: Pair<String, String>?, val isError: Boolean, val structured: JObj? = null
+    )
+
+    private fun compactObservation(data: JObj, ui: JObj): String = buildString {
+        val meta = data.copy()
+        meta.remove("ui")
+        val targets = ui.arrOrNull("targets") ?: JArr()
+        val header = ui.copy()
+        header.remove("targets")
+        if (data !== ui) append(meta).append('\n')
+        append(header)
+        for (value in targets.items) {
+            val item = value as? JObj ?: continue
+            val flags = item.arrOrNull("flags")?.items.orEmpty()
+            val type = item.strOrNull("class_name")?.substringAfterLast('.') ?: "View"
+            val id = item.strOrNull("target_id")
+            val names = listOfNotNull(item.strOrNull("text"), item.strOrNull("description"), item.strOrNull("hint"))
+                .filter { it.isNotBlank() }.distinct()
+            append('\n')
+            if (id != null) append(id).append(' ')
+            append('[').append(type).append(']')
+            if ("password" in flags) {
+                append(" [redacted]")
+                continue
+            }
+            val text = names.joinToString(" / ").ifEmpty { item.strOrNull("resource_id").orEmpty() }
+            if (text.isNotEmpty()) append(' ').append(JsonCodec.stringify(text.take(120)))
+            if (id == null) append(" @").append(item["center"])
+            val state = flags.filterNot { id != null && it == "clickable" }
+            if (state.isNotEmpty()) append(' ').append(state.joinToString(","))
+        }
+    }
 
     private fun invokeMcpTool(name: String, arguments: JObj): ToolInvocation {
-        val rpc = jObj(
-            "jsonrpc" to "2.0",
-            "id" to 1,
-            "method" to "tools/call",
-            "params" to jObj("name" to name, "arguments" to arguments)
-        )
-        val (respStr, _) = engine.handleJsonRpc(JsonCodec.stringify(rpc))
-        val resp = JsonCodec.parseObject(respStr ?: """{}""")
-        val rpcErr = resp.objOrNull("error")
-        if (rpcErr != null) {
-            return ToolInvocation(JsonCodec.stringify(rpcErr), null, true)
+        val requestArgs = arguments.copy()
+        if (!config.vision) {
+            if (name == "screenshot") return invokeMcpTool("ui_tree", jObj("compact" to true))
+            if (name == "ui_tree" && !requestArgs.has("compact")) requestArgs.put("compact", true)
+            if (requestArgs.has("observe")) {
+                for (key in listOf("observe", "observe_region", "quality", "include_ui", "wait_stable")) requestArgs.remove(key)
+            }
         }
-        val res = resp.objOrNull("result") ?: return ToolInvocation("{}", null, false)
+        val res = try {
+            reviewTool(name, requestArgs) {
+                engine.executeTool(name, requestArgs) { cancelled.get() || pauseRequested.get() }
+            }
+        } catch (e: Rejected) {
+            return ToolInvocation(e.code, null, true)
+        }
         val isError = res.boolOrNull("isError") == true
         val content = res.arrOrNull("content")
         var imagePair: Pair<String, String>? = null
@@ -1322,14 +1463,20 @@ internal class MiniHarness(
                 }
             }
         }
-        val structured = res["structuredContent"]
+        val structured = res["structuredContent"] as? JObj
+        val ui = when {
+            name == "ui_tree" && structured?.has("targets") == true -> structured
+            structured?.has("snapshot_id") == true -> structured.objOrNull("ui")
+            else -> null
+        }
         val text = when {
+            ui != null -> compactObservation(structured!!, ui)
             textParts.isNotEmpty() -> textParts.joinToString("\n")
             structured != null -> JsonCodec.stringify(structured)
             else -> "{}"
         }
         val capped = if (text.length > 16_000) text.take(16_000) + "...(truncated)" else text
-        return ToolInvocation(capped, imagePair, isError)
+        return ToolInvocation(capped, imagePair, isError, structured)
     }
 
     private fun extractMessageText(msg: JObj): String = when (val c = msg["content"]) {
@@ -1432,18 +1579,19 @@ internal class MiniHarness(
     }
 
     private fun readSseResponse(stream: InputStream, step: Int): JObj {
-        val reasoningBuf = StringBuilder()
-        val contentBuf = StringBuilder()
+        val reasoningBuf = ThoughtBuffer()
+        val contentBuf = ThoughtBuffer()
         val toolAccs = LinkedHashMap<Int, ToolCallAcc>()
         var lastUsage: JObj? = null
         var lastSnippet = ""
         var lastEmitMs = 0L
 
         fun maybeEmitThought(force: Boolean = false) {
-            val src = if (reasoningBuf.isNotEmpty()) reasoningBuf.toString() else contentBuf.toString()
-            if (src.isBlank()) return
             val now = System.currentTimeMillis()
             if (!force && now - lastEmitMs < 140L) return
+            val buf = if (reasoningBuf.isNotEmpty()) reasoningBuf else contentBuf
+            val src = buf.opening()
+            if (src.isBlank()) return
             val snippet = ThoughtSummarizer.extractOpeningSnippet(src)
             if (snippet.isNotEmpty() && snippet != lastSnippet) {
                 lastSnippet = snippet

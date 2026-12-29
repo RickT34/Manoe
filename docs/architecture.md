@@ -27,7 +27,7 @@
   │                             ▼                                   │
   │                 Bridge (AccessibilityService)                   │
   │                             +                                   │
-  │            Policy (strict / balanced / full-access)             │
+  │            Policy (    balanced     / full-access)             │
   └─────────────────────────────────────────────────────────────────┘
 ```
 
@@ -40,8 +40,8 @@
 ## 安全红线与隐私保障
 
 1. **强制鉴权与硬件密钥库加密**：所有 `POST /mcp` 请求使用 SHA-256 常量时间比对校验 Bearer Token（`mn_...`）；API Key 与模型 API Key 均通过 Android Keystore AES-256-GCM（别名 `manoe.mcp.keys.v1`）加密落盘。
-2. **3 档策略仅手机本地可改**：`strict` / `balanced` / `full-access` 仅可在手机端停止服务后修改，`full-access` 需弹窗二次确认，MCP 协议永远不暴露修改策略的接口。
-3. **自身界面永久受保护**：`io.manoe.agent` 始终受 `protected_package` 保护，任何 Agent 均无法点击、输入或读取 Manoe 的界面、设置与密钥弹窗（`strict`/`balanced` 主界面默认启用 `FLAG_SECURE`，`full-access` 仅放行主界面截屏，所有密钥/模型配置弹窗始终强制 `FLAG_SECURE`）。
+2. **两档策略仅手机本地可改**：`balanced` / `full-access` 仅可在手机端停止服务和 AI 任务后修改，`full-access` 需弹窗二次确认，MCP 协议永远不暴露修改策略的接口。
+3. **自身界面永久受保护**：`io.manoe.agent` 始终受 `protected_package` 保护，任何 Agent 均无法点击、输入或读取 Manoe 的界面、设置与密钥弹窗（`balanced` 主界面默认启用 `FLAG_SECURE`，`full-access` 仅放行主界面截屏，所有密钥/模型配置弹窗始终强制 `FLAG_SECURE`）。
 4. **HUD 隔离与零视觉污染**：`OverlayHud` 使用 `TYPE_ACCESSIBILITY_OVERLAY`（无需额外悬浮窗权限），`Policy.kt` 仅豁免 Manoe 自身 HUD 窗口而不放行任何第三方浮层；截屏时自动隔离/隐身 HUD，绝不污染 AI 视觉输入与 `wait_stable` 帧差。
 5. **密码框脱敏与画面遮黑**：在 XML 导出前剥离所有密码节点文本与提示词，并在编码或视觉轮廓检测前直接用纯黑矩形遮盖密码区与软键盘区；HUD 输入事件仅提示字符数，绝不回显明文。
 6. **随时一键中止**：屏幕悬浮卡片与 `ServerService` 常驻通知栏均提供 **「停止」** 按钮，可一键终止内置 AI 任务或 MCP 服务。

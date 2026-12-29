@@ -31,15 +31,13 @@ internal data class TargetScreen(val pkg: String, val width: Int, val height: In
 }
 
 internal enum class SecurityPolicy(val wire: String) {
-    STRICT("strict"),
     BALANCED("balanced"),
     FULL_ACCESS("full-access");
 
     companion object {
         fun fromWire(value: String?): SecurityPolicy = when (value) {
-            "balanced" -> BALANCED
             "full-access", "lab" -> FULL_ACCESS
-            else -> STRICT
+            else -> BALANCED
         }
     }
 }
@@ -98,12 +96,43 @@ internal data class WindowInfoData(
 internal data class OverlapResult(
     val bounds: Frame,
     val ime: Frame?,
-    val rejectedDetail: String? = null
+    val rejectedDetail: String? = null,
+    val blocker: WindowInfoData? = null
 )
+
+internal enum class ReviewChoice { ONCE, SESSION, DENY }
+
+// Window IDs and geometry bind consent to the actual foreground/overlay pair.
+internal data class ReviewTarget(
+    val screen: TargetScreen, val focusId: Int, val bounds: Frame,
+    val blockerId: Int, val type: Int, val frame: Frame,
+    val owner: String, val title: String, val component: String
+) {
+    val coverage get() = (frame.intersect(bounds)?.area ?: 0L) * 100 / bounds.area.coerceAtLeast(1)
+
+    fun eligible(policy: SecurityPolicy): Boolean =
+        policy == SecurityPolicy.BALANCED && type in listOf(WIN_APPLICATION, WIN_SYSTEM) &&
+            packagePattern.matches(owner) && !protectedPackage(owner) && !protectedPackage(screen.pkg) &&
+            !isSystemUiPackage(owner) && !isSystemUiPackage(screen.pkg) &&
+            !sensitive(title) && !sensitive(component) && coverage >= 35
+}
+
+// Owned by one MiniHarness run. Only the current tool gets a one-shot permit.
+internal class WindowReviews {
+    private val decisions = mutableMapOf<ReviewTarget, ReviewChoice>()
+
+    fun allow(target: ReviewTarget, policy: SecurityPolicy, ask: () -> ReviewChoice): Boolean {
+        if (!target.eligible(policy)) return false
+        val choice = decisions[target] ?: ask().also {
+            if (it != ReviewChoice.ONCE) decisions[target] = it
+        }
+        return choice != ReviewChoice.DENY
+    }
+}
 
 internal fun selectFocusedWindow(
     windows: List<WindowInfoData>,
-    policy: SecurityPolicy = SecurityPolicy.STRICT
+    policy: SecurityPolicy = SecurityPolicy.BALANCED
 ): Pair<WindowInfoData?, String?> {
     val candidates = windows.filterNot { it.type == WIN_ACCESSIBILITY_OVERLAY && it.selfOverlay }
     val focusedApp = candidates.singleOrNull { it.active && it.focused && it.type == WIN_APPLICATION }
@@ -127,7 +156,7 @@ internal fun evaluateOverlaps(
     others: List<WindowInfoData>,
     initialBounds: Frame,
     screen: TargetScreen,
-    policy: SecurityPolicy = SecurityPolicy.STRICT
+    policy: SecurityPolicy = SecurityPolicy.BALANCED
 ): OverlapResult {
     var left = initialBounds.left
     var top = initialBounds.top
@@ -142,12 +171,7 @@ internal fun evaluateOverlaps(
         if (other.type == WIN_ACCESSIBILITY_OVERLAY && other.selfOverlay) continue
         val rect = other.frame
         if (other.type == WIN_INPUT_METHOD) {
-            if (policy == SecurityPolicy.STRICT) {
-                if (ime != null || rect.isEmpty) {
-                    return OverlapResult(currentBounds(), ime, "type=input_method")
-                }
-                ime = rect
-            } else if (!rect.isEmpty) {
+            if (!rect.isEmpty) {
                 ime = ime?.union(rect) ?: rect
             }
             continue
@@ -166,11 +190,8 @@ internal fun evaluateOverlaps(
                     if (policy == SecurityPolicy.FULL_ACCESS) continue
                     val cur = currentBounds()
                     val hit = rect.intersect(cur) ?: continue
-                    if (policy == SecurityPolicy.STRICT) {
-                        return OverlapResult(cur, ime, "type=system")
-                    }
                     if (other.layer >= window.layer && hit.area * 100 >= cur.area * 35) {
-                        return OverlapResult(cur, ime, "type=system")
+                        return OverlapResult(cur, ime, "type=system", other)
                     }
                 }
             }
@@ -179,15 +200,8 @@ internal fun evaluateOverlaps(
         if (policy == SecurityPolicy.FULL_ACCESS) continue
         val cur = currentBounds()
         val hit = rect.intersect(cur)
-        if (policy == SecurityPolicy.STRICT) {
-            if (hit != null || other.layer >= window.layer) {
-                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
-            }
-        } else {
-            if (rect.isEmpty || other.layer < window.layer || hit == null) continue
-            if (hit.area * 100 >= cur.area * 35) {
-                return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}")
-            }
+        if (other.layer >= window.layer && hit != null && hit.area * 100 >= cur.area * 35) {
+            return OverlapResult(cur, ime, "type=${windowTypeName(other.type)}", other)
         }
     }
     return OverlapResult(currentBounds(), ime, null)
@@ -207,17 +221,13 @@ internal fun isSystemUiPackage(pkg: String): Boolean {
     return p == "com.android.systemui" || p.endsWith(".systemui")
 }
 
-internal fun isEscapeKey(key: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean = when (key) {
-    "home" -> true
-    "back" -> policy == SecurityPolicy.BALANCED || policy == SecurityPolicy.FULL_ACCESS
-    else -> false
-}
+internal fun isEscapeKey(key: String) = key == "home" || key == "back"
 
 internal fun acceptsWindow(
     pkg: String,
     op: String,
     dashboardFocused: Boolean,
-    policy: SecurityPolicy = SecurityPolicy.STRICT
+    policy: SecurityPolicy = SecurityPolicy.BALANCED
 ): Boolean = when {
     pkg == "io.manoe.agent" -> dashboardFocused && (
         op == "open" || op == "info" ||
@@ -232,25 +242,17 @@ internal fun acceptsWindow(
 internal fun acceptsNodePackage(
     nodePkg: String?,
     rootPkg: String,
-    policy: SecurityPolicy = SecurityPolicy.STRICT
+    policy: SecurityPolicy = SecurityPolicy.BALANCED
 ): Boolean {
     if (nodePkg == null || nodePkg == rootPkg) return true
     return when (policy) {
-        SecurityPolicy.STRICT -> false
         SecurityPolicy.BALANCED -> !protectedPackage(nodePkg, policy)
         SecurityPolicy.FULL_ACCESS -> nodePkg.lowercase() != "io.manoe.agent"
     }
 }
 
-internal fun acceptsNodeWindow(
-    nodeWindowId: Int,
-    rootWindowId: Int,
-    policy: SecurityPolicy = SecurityPolicy.STRICT
-): Boolean = when (policy) {
-    SecurityPolicy.STRICT -> nodeWindowId == rootWindowId
-    SecurityPolicy.BALANCED, SecurityPolicy.FULL_ACCESS ->
-        nodeWindowId == rootWindowId || nodeWindowId < 0
-}
+internal fun acceptsNodeWindow(nodeWindowId: Int, rootWindowId: Int) =
+    nodeWindowId == rootWindowId || nodeWindowId < 0
 
 internal data class SessionSettings(
     val autoReconnect: Boolean = true,
@@ -423,8 +425,10 @@ internal class Ledger {
     }
 }
 
+internal const val MAX_GESTURE_MS = 10_000
+
 internal fun gestureBudget(deadline: Long, now: Long, duration: Int): Long {
-    require(duration in 1..10000)
+    require(duration in 1..MAX_GESTURE_MS)
     val remaining = deadline - now
     check(remaining > duration + 100L)
     return minOf(remaining, duration + 1500L)
@@ -433,8 +437,13 @@ internal fun gestureBudget(deadline: Long, now: Long, duration: Int): Long {
 internal class PendingGesture {
     private val done = java.util.concurrent.CompletableFuture<Boolean>()
     fun complete(success: Boolean) = done.complete(success)
+    fun rejectBeforeDispatch(error: Rejected) = done.completeExceptionally(error)
     fun await(timeout: Long) {
-        check(done.get(timeout, java.util.concurrent.TimeUnit.MILLISECONDS))
+        try {
+            check(done.get(timeout, java.util.concurrent.TimeUnit.MILLISECONDS))
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause as? Rejected ?: e)
+        }
     }
 }
 
@@ -449,7 +458,7 @@ internal fun replacement(old: String, start: Int, end: Int, text: String, clear:
     return old.replaceRange(minOf(start, end), maxOf(start, end), text)
 }
 
-internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.STRICT): Boolean {
+internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.BALANCED): Boolean {
     val p = pkg.lowercase()
     if (p == "io.manoe.agent") return true
     if (policy == SecurityPolicy.FULL_ACCESS) return false
@@ -543,6 +552,21 @@ internal fun explicitSensitiveDialog(label: String): Boolean = listOf(
     "授权请求", "允许访问", "权限请求", "指纹验证", "安全验证"
 ).any { label.contains(it, ignoreCase = true) }
 
+// Shared address space (100.64.0.0/10) used by Tailscale and some carriers.
+internal fun isSharedIpv4(bytes: ByteArray): Boolean =
+    bytes.size == 4 && bytes[0].toInt() == 100 && bytes[1].toInt() in 64..127
+
+internal fun isTunnelAddress(iface: String, bytes: ByteArray): Boolean =
+    isSharedIpv4(bytes) && listOf("tun", "tailscale", "wg", "utun").any { iface.startsWith(it, ignoreCase = true) }
+
+internal enum class HudMode { HIDDEN, RUNNING, HANDOVER }
+
+internal fun hudMode(enabled: Boolean, waitingUser: Boolean) = when {
+    waitingUser -> HudMode.HANDOVER
+    enabled -> HudMode.RUNNING
+    else -> HudMode.HIDDEN
+}
+
 internal data class ServerConfig(
     val port: Int = 18080,
     val bindAll: Boolean = true,
@@ -588,7 +612,6 @@ internal fun evaluateTools(
         else -> "已就绪"
     }
     val keySummary = when (policy) {
-        SecurityPolicy.STRICT -> "系统按键（home/back/recent/通知栏；受保护页仅放行 home）"
         SecurityPolicy.BALANCED -> "系统按键（home/back/recent/通知栏；支持 home/back 脱困）"
         SecurityPolicy.FULL_ACCESS -> "系统按键（home/back/recent/通知栏；full-access 全面放行）"
     }

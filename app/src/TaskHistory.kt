@@ -339,7 +339,13 @@ internal class TaskHistoryStore(
             updatedAtMs = now,
             steps = nextSteps
         )
-        sortAndTrim()
+        val time = records[idx].sortTimeMs
+        if ((idx > 0 && records[idx - 1].sortTimeMs < time) ||
+            (idx < records.lastIndex && records[idx + 1].sortTimeMs > time)) {
+            val updated = records.removeAt(idx)
+            val insert = records.indexOfFirst { it.sortTimeMs < time }
+            records.add(if (insert < 0) records.size else insert, updated)
+        }
     }
 
     @Synchronized

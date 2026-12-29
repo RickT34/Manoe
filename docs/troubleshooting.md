@@ -50,8 +50,8 @@ Manoe 的 `input_text` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现�
 
 这是手机端安全策略的正常拦截：
 - 若为 `screen_locked`，请先解锁手机屏幕；
-- 若需操作桌面、通知栏或系统设置，请先停止服务，在 **设置** 切换为 `balanced`（平衡模式）或 `full-access`（完全控制）；
-- 注意 **Manoe 自身界面始终受保护**：`strict`/`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `key(key="home")` 或 `app(action="open", ...)` 离开 Manoe 页面。
+- `balanced` 默认允许读取桌面和通知栏。大面积遮挡可能触发 `window_overlap`，内置 AI 可请求本机审查普通窗口。外部 MCP 用户需手动处理遮挡后重试。
+- 注意 **Manoe 自身界面始终受保护**：`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `key(key="home")` 或 `app(action="open", ...)` 离开 Manoe 页面。
 
 ## 7. 内置 AI 任务提示接口错误或无法看图
 

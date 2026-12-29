@@ -155,15 +155,29 @@ internal data class DeviceInfoSnapshot(
     }
 }
 
+internal data class TouchStroke(
+    val x: Int, val y: Int, val endX: Int, val endY: Int, val duration: Int, val start: Int = 0
+)
+
+internal data class CapturedFrame(val image: PixelImage, val info: DeviceInfoSnapshot, val xml: String? = null)
+
 internal interface DeviceBackend {
+    val maxGestureStrokes: Int get() = 1
     fun isAccessibilityReady(): Boolean
     fun deviceMetadata(): DeviceMeta
     fun info(deadlineMs: Long): DeviceInfoSnapshot
     fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot>
     fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot>
+    fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
+        val (image, info) = capturePixelImage(deadlineMs)
+        return CapturedFrame(image, info)
+    }
     fun apps(deadlineMs: Long): List<Pair<String, String>>
     fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
+    fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
+        throw McpToolError("unsupported_agent_capability")
+    }
     fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long)
     fun inputWithAction(text: String, clear: Boolean, editorAction: String, expected: TargetScreen, deadlineMs: Long): Boolean {
         input(text, clear, expected, deadlineMs)
@@ -222,22 +236,22 @@ internal class McpEngine(
         synchronized(execLock) { snapshots.clear() }
     }
 
-    fun handleJsonRpc(rawBody: String): Pair<String?, String> {
+    fun handleJsonRpc(rawBody: String, cancelled: () -> Boolean = { false }): Triple<String?, String, Boolean> {
         val req = try {
             JsonCodec.parseObject(rawBody)
         } catch (e: Exception) {
             val err = rpcError(null, -32700, "Parse error: ${e.message}")
-            return JsonCodec.stringify(err) to "parse_error"
+            return Triple(JsonCodec.stringify(err), "parse_error", false)
         }
         val hasId = req.has("id")
         val id = req["id"]
         val method = req.strOrNull("method")
-            ?: return JsonCodec.stringify(rpcError(id, -32600, "Invalid Request: missing method")) to "invalid_request"
+            ?: return Triple(JsonCodec.stringify(rpcError(id, -32600, "Invalid Request: missing method")), "invalid_request", false)
         val params = req.objOrNull("params") ?: JObj()
 
         if (!hasId) {
             // Notification (e.g. notifications/initialized) -> HTTP 202 with empty body.
-            return null to method
+            return Triple(null, method, true)
         }
         return when (method) {
             "initialize" -> {
@@ -255,21 +269,21 @@ internal class McpEngine(
                             "Do not retry uncertain actions automatically."
                         )
                 )
-                JsonCodec.stringify(rpcResult(id, result)) to "initialize"
+                Triple(JsonCodec.stringify(rpcResult(id, result)), "initialize", true)
             }
-            "ping" -> JsonCodec.stringify(rpcResult(id, JObj())) to "ping"
+            "ping" -> Triple(JsonCodec.stringify(rpcResult(id, JObj())), "ping", true)
             "tools/list" -> {
                 val result = jObj("tools" to buildToolSchemas())
-                JsonCodec.stringify(rpcResult(id, result)) to "tools/list"
+                Triple(JsonCodec.stringify(rpcResult(id, result)), "tools/list", true)
             }
             "tools/call" -> {
                 val name = params.strOrNull("name")
-                    ?: return JsonCodec.stringify(rpcError(id, -32602, "Missing tool name")) to "tools/call"
+                    ?: return Triple(JsonCodec.stringify(rpcError(id, -32602, "Missing tool name")), "tools/call", false)
                 val arguments = params.objOrNull("arguments") ?: JObj()
-                val callResult = executeTool(name, arguments)
-                JsonCodec.stringify(rpcResult(id, callResult)) to name
+                val callResult = executeTool(name, arguments, cancelled)
+                Triple(JsonCodec.stringify(rpcResult(id, callResult)), name, callResult.boolOrNull("isError") != true)
             }
-            else -> JsonCodec.stringify(rpcError(id, -32601, "Method not found: $method")) to method
+            else -> Triple(JsonCodec.stringify(rpcError(id, -32601, "Method not found: $method")), method, false)
         }
     }
 
@@ -285,10 +299,10 @@ internal class McpEngine(
         "error" to jObj("code" to code, "message" to message)
     )
 
-    private fun executeTool(name: String, args: JObj): JObj {
+    internal fun executeTool(name: String, args: JObj, cancelled: () -> Boolean = { false }): JObj {
         val allowed = TOOL_ALLOWED_ARGS[name]
             ?: return toolErrorResult("unknown_tool", "Unknown tool: $name")
-        val extra = args.keys() - allowed
+        val extra = args.keys() - if ("observe" in allowed) allowed + "observe_region" else allowed
         if (extra.isNotEmpty()) {
             return toolErrorResult("invalid_arguments", "Unknown argument(s): ${extra.joinToString(",")}. Use the exact names from tools/list.")
         }
@@ -305,18 +319,23 @@ internal class McpEngine(
                 throw McpToolError("accessibility_not_ready", "accessibility_not_ready")
             }
             synchronized(execLock) {
+                val worker = Thread.currentThread()
+                val checkActive = {
+                    if (worker.isInterrupted || cancelled()) throw McpToolError("cancelled")
+                }
+                checkActive()
                 when (name) {
                     "device_info" -> wrapDataResult(runDeviceInfo())
                     "ui_tree" -> runUiTree(args)
                     "screenshot" -> runScreenshot(args)
                     "find" -> wrapDataResult(runFind(args))
-                    "wait_for" -> wrapDataResult(runWaitFor(args))
+                    "wait_for" -> wrapDataResult(runWaitFor(args, checkActive))
                     "app" -> runApp(args)
                     "click" -> runClick(args)
                     "swipe" -> runSwipe(args)
                     "input_text" -> runInputText(args)
                     "key" -> runKey(args)
-                    "batch" -> runBatch(args)
+                    "batch" -> runBatch(args, checkActive)
                     else -> toolErrorResult("unknown_tool", "Unknown tool: $name")
                 }
             }
@@ -469,18 +488,28 @@ internal class McpEngine(
     private fun parseObserve(args: JObj): ObservationSpec? {
         val observe = args.strOrNull("observe") ?: "none"
         if (observe !in OBSERVE_MODES) throw IllegalArgumentException("invalid observe '$observe'")
-        val includeUi = args.boolOrNull("include_ui") ?: false
+        val includeUi = args.boolOrNull("include_ui")
         val waitStable = args.boolOrNull("wait_stable") ?: false
-        if ((includeUi || waitStable) && observe == "none") {
-            throw IllegalArgumentException("include_ui and wait_stable require observation")
+        val region = nativeRegion(args, "observe_region")
+        if ((includeUi == true || waitStable || region != null) && observe == "none") {
+            throw IllegalArgumentException("include_ui, observe_region and wait_stable require observation")
+        }
+        if (region != null) {
+            val device = backend.deviceMetadata()
+            require(region.right <= device.width && region.bottom <= device.height) { "observe_region outside screen" }
         }
         val waitMs = args.intOrNull("wait_ms") ?: 500
         if (waitMs !in 0..5000) throw IllegalArgumentException("wait_ms must be 0..5000")
         val quality = parseQuality(args)
         if (observe == "none") return null
         return ObservationSpec(
-            annotateView = observe == "annotated",
+            annotateView = when (observe) {
+                "annotated" -> true
+                "grid" -> false
+                else -> null
+            },
             grid = observe == "grid",
+            region = region,
             quality = quality,
             waitMs = waitMs,
             includeUi = includeUi,
@@ -489,16 +518,18 @@ internal class McpEngine(
     }
 
     private data class ObservationSpec(
-        val annotateView: Boolean,
+        val region: Box?,
+        val annotateView: Boolean?,
         val grid: Boolean,
         val quality: String,
         val waitMs: Int,
-        val includeUi: Boolean,
+        val includeUi: Boolean?,
         val waitStable: Boolean
     )
 
     private fun makeSource(deadlineMs: Long): SnapshotSource = object : SnapshotSource {
         private var cached: DeviceInfoSnapshot? = null
+        private var capturedTree: String? = null
 
         private fun currentInfo(): DeviceInfoSnapshot =
             cached ?: backend.info(deadlineMs).also { cached = it }
@@ -513,15 +544,22 @@ internal class McpEngine(
             return info.width to info.height
         }
 
-        override fun captureFrame(): Pair<PixelImage, DisplayState> {
+        override fun captureFrame(): Pair<PixelImage, DisplayState> = capture(false)
+        override fun captureFrameWithTree(): Pair<PixelImage, DisplayState> = capture(true)
+
+        private fun capture(withTree: Boolean): Pair<PixelImage, DisplayState> {
             cached = null
-            val (img, info) = backend.capturePixelImage(deadlineMs)
+            capturedTree = null
+            val (img, info, xml) = if (withTree) backend.captureFrameWithTree(deadlineMs)
+                else backend.capturePixelImage(deadlineMs).let { CapturedFrame(it.first, it.second) }
+            capturedTree = xml
             cached = info
             if (info.foregroundProtected) throw protectedError(info)
             return img to DisplayState(info.rotation, info.effectivePkg)
         }
 
         override fun dumpHierarchy(): ParsedHierarchy {
+            capturedTree?.takeIf { it.isNotBlank() }?.let { return UiEngine.parseHierarchy(it) }
             cached = null
             val (xml, info) = backend.tree(deadlineMs)
             cached = info
@@ -542,8 +580,8 @@ internal class McpEngine(
 
     private fun runScreenshot(args: JObj): JObj {
         val quality = parseQuality(args)
-        val annotate = args.boolOrNull("annotate") ?: false
-        val includeUi = args.boolOrNull("include_ui") ?: false
+        val annotate = args.boolOrNull("annotate")
+        val includeUi = args.boolOrNull("include_ui")
         val grid = args.boolOrNull("grid") ?: false
         val snapshotId = args.strOrNull("snapshot_id")
         var regionLabel: String? = null
@@ -600,9 +638,60 @@ internal class McpEngine(
         return jArrFromList(matches.take(100).map(UiEngine::compact))
     }
 
-    private fun runWaitFor(args: JObj): JObj {
+    private fun nativeRegion(args: JObj, key: String = "region"): Box? {
+        val array = args.arrOrNull(key) ?: return null
+        require(array.size == 4) { "$key must be [left,top,right,bottom] in native pixels" }
+        val xy = array.items.map {
+            require((it is Int || it is Long) && (it as Number).toLong() in 0..65535) { "invalid $key" }
+            (it as Number).toInt()
+        }
+        require(xy[2] > xy[0] && xy[3] > xy[1]) { "empty $key" }
+        return Box(xy[0], xy[1], xy[2], xy[3])
+    }
+
+    private fun pauseFor(ms: Long, checkActive: () -> Unit) {
+        var left = ms
+        while (left > 0) {
+            checkActive()
+            val slice = min(left, 100L)
+            sleeper(slice)
+            left -= slice
+        }
+        checkActive()
+    }
+
+    private fun visualWait(
+        condition: String, region: Box?, deadline: Long, checkActive: () -> Unit,
+        baseline: Pair<PixelImage, DisplayState>? = null
+    ): JObj {
+        val source = makeSource(deadline)
+        checkActive()
+        val first = baseline ?: source.captureFrame()
+        if (region != null) require(region.right <= first.first.width && region.bottom <= first.first.height) {
+            "region outside screen"
+        }
+        var previous = first.first
+        var immediately = baseline != null
+        while (clockMs() < deadline) {
+            if (!immediately) pauseFor(min(250L, deadline - clockMs()), checkActive)
+            immediately = false
+            if (clockMs() >= deadline) break
+            val (frame, state) = source.captureFrame()
+            if (state != first.second || frame.width != previous.width || frame.height != previous.height) {
+                throw McpToolError("display_changed")
+            }
+            val changed = Vision.changed(previous, frame, region = region)
+            if (changed == (condition == "changed") && clockMs() <= deadline) {
+                return jObj("ok" to true, "condition" to condition)
+            }
+            if (condition == "stable") previous = frame
+        }
+        throw McpToolError("wait_timeout")
+    }
+
+    private fun runWaitFor(args: JObj, checkActive: () -> Unit): JObj {
         val condition = args.str("condition")
-        if (condition !in setOf("visible", "gone", "focused", "foreground", "leave")) {
+        if (condition !in setOf("visible", "gone", "focused", "foreground", "leave", "changed", "stable")) {
             throw IllegalArgumentException("invalid condition '$condition'")
         }
         val timeoutSec = args.doubleOrNull("timeout") ?: 5.0
@@ -612,6 +701,11 @@ internal class McpEngine(
         val pkg = args.strOrNull("package")
         val selectorObj = args.objOrNull("selector")
         val xpath = args.strOrNull("xpath")
+        if (condition == "changed" || condition == "stable") {
+            require(pkg == null && selectorObj == null && xpath == null && timeoutSec > 0)
+            return visualWait(condition, nativeRegion(args), clockMs() + (timeoutSec * 1000).toLong(), checkActive)
+        }
+        require(!args.has("region")) { "region requires changed or stable" }
         val selector: SelectorSpec?
         if (condition == "foreground" || condition == "leave") {
             if (pkg.isNullOrEmpty() || !packagePattern.matches(pkg) || selectorObj != null || xpath != null) {
@@ -663,7 +757,7 @@ internal class McpEngine(
             if (remaining <= 0L) {
                 throw McpToolError("wait_timeout", "wait_timeout")
             }
-            sleeper(min(250L, remaining))
+            pauseFor(min(250L, remaining), checkActive)
         }
     }
 
@@ -677,6 +771,7 @@ internal class McpEngine(
                     source = makeSource(deadline),
                     quality = obs.quality,
                     annotateView = obs.annotateView,
+                    regionBox = obs.region,
                     waitMs = if (attempt == 0) obs.waitMs else 0,
                     includeUi = obs.includeUi,
                     grid = obs.grid,
@@ -1091,120 +1186,203 @@ internal class McpEngine(
         return observeAfterAction(jObj("ok" to true), obs)
     }
 
-    private fun runBatch(args: JObj): JObj {
+    private data class BatchStep(
+        val action: String, val args: JObj, val strokes: List<TouchStroke> = emptyList(),
+        val count: Int = 1, val interval: Int = 0, val until: SelectorSpec? = null,
+        val region: Box? = null, val timeoutMs: Long = 0
+    )
+
+    private fun parseStroke(step: JObj, screen: TargetScreen): TouchStroke {
+        val cs = step.strOrNull("coord_space") ?: "native"
+        require(cs in COORD_SPACES)
+        fun point(suffix: String) = normalizePoint(
+            step.intOrNull("x$suffix") ?: throw IllegalArgumentException("missing x$suffix"),
+            step.intOrNull("y$suffix") ?: throw IllegalArgumentException("missing y$suffix"),
+            screen.width, screen.height, cs
+        )
+        val tap = step.str("action") in setOf("tap", "repeat_tap")
+        val (x, y) = point(if (tap) "" else "1")
+        val (tx, ty) = if (tap) x to y else point("2")
+        val duration = step.intOrNull("duration_ms") ?: if (tap) 80 else 300
+        require(duration in 1..5000) { "duration_ms must be 1..5000" }
+        return TouchStroke(x, y, tx, ty, duration)
+    }
+
+    private fun parseBatchStep(step: JObj, screen: TargetScreen): BatchStep {
+        val action = step.str("action")
+        val repeated = action == "repeat_tap" || action == "repeat_swipe"
+        require(repeated || (!step.has("count") && !step.has("interval_ms") && !step.has("until"))) {
+            "count, interval_ms and until require a repeat action"
+        }
+        when (action) {
+            "tap", "swipe", "repeat_tap", "repeat_swipe" -> {
+                val count = if (repeated) step.intOrNull("count") ?: 0 else 1
+                val interval = step.intOrNull("interval_ms") ?: 0
+                require(count in 1..20 && interval in 0..5000) { "count must be 1..20 and interval_ms 0..5000" }
+                val until = step.objOrNull("until")?.let { SelectorSpec.fromJson(it) }
+                return BatchStep(action, step, listOf(parseStroke(step, screen)), count, interval, until)
+            }
+            "parallel" -> {
+                val fingers = step.arrOrNull("fingers") ?: throw IllegalArgumentException("missing fingers")
+                require(fingers.size in 2..5) { "parallel requires 2..5 fingers" }
+                val strokes = fingers.items.map {
+                    val f = it as? JObj ?: throw IllegalArgumentException("invalid finger")
+                    require(f.str("action") in setOf("tap", "swipe")) { "finger requires tap or swipe" }
+                    parseStroke(f, screen)
+                }
+                return BatchStep(action, step, strokes)
+            }
+            "wait_change", "wait_stable" -> {
+                val region = nativeRegion(step)
+                if (region != null) require(region.right <= screen.width && region.bottom <= screen.height)
+                val timeout = step.intOrNull("timeout_ms") ?: 3000
+                require(timeout in 1..15000) { "timeout_ms must be 1..15000" }
+                return BatchStep(action, step, region = region, timeoutMs = timeout.toLong())
+            }
+            "sleep" -> require((step.intOrNull("ms") ?: -1) in 0..5000) { "sleep ms must be 0..5000" }
+            "key" -> if (step.str("key") !in SUPPORTED_KEYS && step.str("key") != "notification") {
+                throw McpToolError("unsupported_agent_capability")
+            }
+            "input_text" -> {
+                if (step.str("text").length > 16384) throw McpToolError("invalid_length")
+                step.boolOrNull("clear")
+                require((step.strOrNull("editor_action") ?: "none") in EDITOR_ACTIONS)
+            }
+            else -> throw IllegalArgumentException("invalid batch action '$action'")
+        }
+        return BatchStep(action, step)
+    }
+
+    private fun MutableList<TouchStroke>.appendStroke(next: TouchStroke, interval: Int = 0): Boolean {
+        val previous = last()
+        // Distinct timestamps keep ACTION_UP and the next ACTION_DOWN separate.
+        val start = previous.start + previous.duration + max(1, interval)
+        if (start + next.duration > MAX_GESTURE_MS) return false
+        add(next.copy(start = start))
+        return true
+    }
+
+    private fun runBatch(args: JObj, checkActive: () -> Unit): JObj {
         val obs = parseObserve(args)
-        val stepsArr = args.arrOrNull("steps") ?: throw IllegalArgumentException("steps is required")
-        if (stepsArr.size !in 1..20) throw IllegalArgumentException("steps must have 1..20 items")
-        var totalSleep = 0
-        val parsedSteps = ArrayList<JObj>(stepsArr.size)
-        for (i in 0 until stepsArr.size) {
-            val step = stepsArr[i] as? JObj ?: throw IllegalArgumentException("step[$i] must be object")
-            val action = step.str("action")
-            val cs = step.strOrNull("coord_space") ?: "native"
-            if (cs !in COORD_SPACES) throw IllegalArgumentException("step[$i] invalid coord_space")
-            when (action) {
-                "tap" -> {
-                    val x = step.intOrNull("x") ?: throw IllegalArgumentException("tap requires x")
-                    val y = step.intOrNull("y") ?: throw IllegalArgumentException("tap requires y")
-                    if (cs == "norm1000" && (x !in 0..1000 || y !in 0..1000)) {
-                        throw IllegalArgumentException("norm1000 coordinates must be 0..1000")
-                    }
-                    val dur = step.intOrNull("duration_ms") ?: 80
-                    if (dur !in 1..5000) throw IllegalArgumentException("duration_ms must be 1..5000")
-                }
-                "swipe" -> {
-                    val coords = listOf("x1", "y1", "x2", "y2").map {
-                        step.intOrNull(it) ?: throw IllegalArgumentException("swipe requires $it")
-                    }
-                    if (cs == "norm1000" && coords.any { it !in 0..1000 }) {
-                        throw IllegalArgumentException("norm1000 coordinates must be 0..1000")
-                    }
-                    val dur = step.intOrNull("duration_ms") ?: 300
-                    if (dur !in 1..5000) throw IllegalArgumentException("duration_ms must be 1..5000")
-                }
-                "sleep" -> {
-                    val ms = step.intOrNull("ms") ?: throw IllegalArgumentException("sleep requires ms")
-                    if (ms !in 0..5000) throw IllegalArgumentException("sleep ms must be 0..5000")
-                    totalSleep += ms
-                }
-                "key" -> {
-                    val k = step.strOrNull("key") ?: throw IllegalArgumentException("key step requires string key")
-                    val norm = if (k == "notification") "notifications" else k
-                    if (norm !in SUPPORTED_KEYS) throw McpToolError("unsupported_agent_capability")
-                }
-                "input_text" -> {
-                    val t = step.strOrNull("text") ?: throw IllegalArgumentException("input_text step requires text")
-                    if (t.length > 16384) throw McpToolError("invalid_length")
-                    val ea = step.strOrNull("editor_action") ?: "none"
-                    if (ea !in EDITOR_ACTIONS) throw IllegalArgumentException("invalid editor_action")
-                }
-                else -> throw IllegalArgumentException("invalid batch action '$action'")
-            }
-            parsedSteps.add(step)
+        val items = args.arrOrNull("steps") ?: throw IllegalArgumentException("steps is required")
+        require(items.size in 1..20) { "steps must have 1..20 items" }
+        val groupLimit = if (args.boolOrNull("native_sequence") != false) backend.maxGestureStrokes else 1
+        val expected = requireActiveTargetScreen(clockMs() + 5000L).toTargetScreen()
+        val steps = items.items.map {
+            parseBatchStep(it as? JObj ?: throw IllegalArgumentException("step must be object"), expected)
         }
-        if (totalSleep > 15_000) throw IllegalArgumentException("total batch sleep exceeds 15000ms")
-
-        val deadline = clockMs() + 30_000L + totalSleep
-        val initialInfo = requireActiveTargetScreen(deadline)
-        val expected = initialInfo.toTargetScreen()
+        val sleepMs = steps.sumOf {
+            if (it.action == "sleep") it.args.intOrNull("ms")!! else (it.count - 1) * it.interval
+        }
+        require(sleepMs <= 15000 && steps.sumOf { it.count } <= 100) { "batch exceeds 15s sleep or 100 operations" }
+        val deadline = clockMs() + 30_000L + sleepMs
+        fun active() {
+            checkActive()
+            if (clockMs() >= deadline) throw McpToolError("timeout")
+        }
         snapshots.clear()
-
         var completed = 0
-        for ((idx, step) in parsedSteps.withIndex()) {
-            val action = step.str("action")
-            val cs = step.strOrNull("coord_space") ?: "native"
-            try {
-                when (action) {
-                    "sleep" -> {
-                        val ms = step.intOrNull("ms") ?: 0
-                        if (ms > 0) sleeper(ms.toLong())
-                    }
-                    "tap" -> {
-                        val (px, py) = normalizePoint(step.intOrNull("x")!!, step.intOrNull("y")!!, initialInfo.width, initialInfo.height, cs)
-                        val dur = step.intOrNull("duration_ms") ?: 80
-                        onVisualEvent(VisualEvent.Tap(px, py, "连招 ${idx + 1}/${parsedSteps.size}"))
-                        backend.tap(px, py, dur, expected, deadline)
-                    }
-                    "swipe" -> {
-                        val (x1, y1) = normalizePoint(step.intOrNull("x1")!!, step.intOrNull("y1")!!, initialInfo.width, initialInfo.height, cs)
-                        val (x2, y2) = normalizePoint(step.intOrNull("x2")!!, step.intOrNull("y2")!!, initialInfo.width, initialInfo.height, cs)
-                        val dur = step.intOrNull("duration_ms") ?: 300
-                        onVisualEvent(VisualEvent.Swipe(x1, y1, x2, y2, "连招 ${idx + 1}/${parsedSteps.size}"))
-                        backend.swipe(x1, y1, x2, y2, dur, expected, deadline)
-                    }
-                    "key" -> {
-                        val k = step.str("key").let { if (it == "notification") "notifications" else it }
-                        backend.key(k, deadline)
-                    }
-                    "input_text" -> {
-                        val t = step.str("text")
-                        val clr = step.boolOrNull("clear") ?: false
-                        val ea = step.strOrNull("editor_action") ?: "none"
-                        onVisualEvent(VisualEvent.Input(t.length, clr))
-                        backend.inputWithAction(t, clr, ea, expected, deadline)
-                    }
-                }
-                completed++
-            } catch (e: Exception) {
-                if (completed == 0) throw e
-                val errCode = when (e) {
-                    is Rejected -> if (!e.detail.isNullOrEmpty()) "${e.code} (${e.detail})" else e.code
-                    is McpToolError -> e.message ?: e.code
-                    is VisionError -> e.code
-                    else -> e.message ?: "batch_step_failed"
-                }
-                val partial = jObj(
-                    "ok" to false,
-                    "completed" to completed,
-                    "total" to parsedSteps.size,
-                    "failed_step" to idx,
-                    "error" to errCode,
-                    "retry" to false
-                )
-                return observeAfterAction(partial, obs)
+        var touches = 0
+        var baseline: Pair<PixelImage, DisplayState>? = null
+        var stopped = false
+        var dispatched = false
+        fun result(ok: Boolean) = jObj("ok" to ok, "completed" to completed, "total" to steps.size,
+            "touches" to touches, "stopped_early" to stopped)
+
+        fun dispatch(paths: List<TouchStroke>) {
+            active()
+            val label = "连招 ${completed + 1}/${steps.size}"
+            for (p in paths) {
+                onVisualEvent(if (p.x == p.endX && p.y == p.endY) VisualEvent.Tap(p.x, p.y, label)
+                    else VisualEvent.Swipe(p.x, p.y, p.endX, p.endY, label))
             }
+            active()
+            dispatched = true
+            val p = paths.first()
+            when {
+                paths.size > 1 -> backend.gesture(paths, expected, deadline, ::active)
+                p.x == p.endX && p.y == p.endY -> backend.tap(p.x, p.y, p.duration, expected, deadline)
+                else -> backend.swipe(p.x, p.y, p.endX, p.endY, p.duration, expected, deadline)
+            }
+            touches += paths.size
         }
-        return observeAfterAction(jObj("ok" to true, "completed" to completed, "total" to parsedSteps.size), obs)
+
+        try {
+            while (completed < steps.size && !stopped) {
+                active()
+                val step = steps[completed]
+                val a = step.args
+                var span = 1
+                val paths = step.strokes.toMutableList()
+                if (step.action == "tap" || step.action == "swipe") {
+                    while (span < groupLimit && completed + span < steps.size) {
+                        val next = steps[completed + span]
+                        if (next.action != "tap" && next.action != "swipe") break
+                        if (!paths.appendStroke(next.strokes.single())) break
+                        span++
+                    }
+                }
+                val compareFrom = baseline
+                baseline = if (steps.getOrNull(completed + span)?.action == "wait_change") {
+                    makeSource(deadline).captureFrame()
+                } else null
+                active()
+                when (step.action) {
+                    "wait_change", "wait_stable" -> visualWait(
+                        if (step.action == "wait_change") "changed" else "stable",
+                        step.region, min(deadline, clockMs() + step.timeoutMs), ::active, compareFrom
+                    )
+                    "sleep" -> pauseFor(a.intOrNull("ms")!!.toLong(), ::active)
+                    "key" -> backend.key(a.str("key").let { if (it == "notification") "notifications" else it }, deadline)
+                    "input_text" -> {
+                        val text = a.str("text")
+                        val clear = a.boolOrNull("clear") ?: false
+                        val ea = a.strOrNull("editor_action") ?: "none"
+                        onVisualEvent(VisualEvent.Input(text.length, clear))
+                        backend.inputWithAction(text, clear, ea, expected, deadline)
+                    }
+                    "repeat_tap", "repeat_swipe" -> {
+                        var done = 0
+                        while (done < step.count) {
+                            active()
+                            if (step.until != null) {
+                                val (xml, info) = backend.tree(deadline)
+                                if (info.foregroundProtected) throw protectedError(info)
+                                if (info.toTargetScreen() != expected) throw McpToolError("display_changed")
+                                if (UiEngine.match(UiEngine.parseHierarchy(xml), step.until).isNotEmpty()) {
+                                    stopped = true
+                                    break
+                                }
+                            }
+                            val p = step.strokes.single()
+                            val group = mutableListOf(p)
+                            if (step.until == null) {
+                                while (group.size < groupLimit && done + group.size < step.count) {
+                                    if (!group.appendStroke(p, step.interval)) break
+                                }
+                            }
+                            dispatch(group)
+                            done += group.size
+                            if (done < step.count) pauseFor(step.interval.toLong(), ::active)
+                        }
+                    }
+                    else -> dispatch(paths)
+                }
+                completed += span
+            }
+        } catch (e: Exception) {
+            if (completed == 0 && !dispatched) throw e
+            val code = when (e) {
+                is Rejected -> e.code
+                is McpToolError -> e.code
+                is VisionError -> e.code
+                else -> "batch_step_failed"
+            }
+            val partial = result(false).put("failed_step", completed).put("error", code).put("retry", false)
+            return if (code == "cancelled" || Thread.currentThread().isInterrupted) wrapDataResult(partial)
+                else observeAfterAction(partial, obs)
+        }
+        return observeAfterAction(result(true), obs)
     }
 
     private val TOOL_ALLOWED_ARGS: Map<String, Set<String>> = mapOf(
@@ -1213,7 +1391,7 @@ internal class McpEngine(
         "ui_tree" to setOf("device_id", "compact"),
         "screenshot" to setOf("device_id", "quality", "annotate", "region", "snapshot_id", "include_ui", "grid"),
         "find" to setOf("device_id", "selector", "xpath"),
-        "wait_for" to setOf("device_id", "condition", "selector", "xpath", "package", "timeout"),
+        "wait_for" to setOf("device_id", "condition", "selector", "xpath", "package", "timeout", "region"),
         "app" to setOf("device_id", "action", "query", "name", "package", "observe", "quality", "wait_ms", "include_ui", "wait_stable"),
         "click" to setOf(
             "device_id", "x", "y", "xpath", "target_id", "snapshot_id", "observe", "quality",
@@ -1229,7 +1407,7 @@ internal class McpEngine(
             "include_ui", "wait_stable", "editor_action"
         ),
         "key" to setOf("device_id", "key", "observe", "quality", "wait_ms", "include_ui", "wait_stable"),
-        "batch" to setOf("device_id", "steps", "observe", "quality", "wait_ms", "include_ui", "wait_stable")
+        "batch" to setOf("device_id", "steps", "observe", "quality", "wait_ms", "include_ui", "wait_stable", "native_sequence")
     )
 
     private fun selectorSchema(): JObj = jObj(
@@ -1248,11 +1426,17 @@ internal class McpEngine(
         )
     )
 
+    private fun regionSchema() = jObj("type" to "array", "minItems" to 4, "maxItems" to 4,
+        "items" to jObj("type" to "integer", "minimum" to 0, "maximum" to 65535),
+        "description" to "Native [left,top,right,bottom] pixels, exclusive right/bottom.")
+
     private fun observeProps(defaultQuality: String): List<Pair<String, JObj>> = listOf(
-        "observe" to jObj("type" to "string", "enum" to jArr("none", "screenshot", "annotated", "grid"), "default" to "none"),
+        "observe_region" to regionSchema(),
+        "observe" to jObj("type" to "string", "enum" to jArr("none", "screenshot", "annotated", "grid"), "default" to "none",
+            "description" to "screenshot: clean image with UI targets, auto-label if none. annotated: force labels. grid: coordinate ruler."),
         "quality" to jObj("type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"), "default" to defaultQuality),
         "wait_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to 500),
-        "include_ui" to jObj("type" to "boolean", "default" to false),
+        "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic for screenshot and annotated)."),
         "wait_stable" to jObj("type" to "boolean", "default" to false)
     )
 
@@ -1284,7 +1468,18 @@ internal class McpEngine(
             "additionalProperties" to false,
             "required" to jArr("action"),
             "properties" to jObj(
-                "action" to jObj("type" to "string", "enum" to jArr("tap", "swipe", "sleep", "key", "input_text")),
+                "action" to jObj("type" to "string", "enum" to jArr("tap", "swipe", "sleep", "key", "input_text",
+                    "repeat_tap", "repeat_swipe", "parallel", "wait_change", "wait_stable")),
+                "count" to jObj("type" to "integer", "minimum" to 1, "maximum" to 20),
+                "interval_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to 0),
+                "until" to selectorSchema(),
+                "region" to regionSchema(),
+                "timeout_ms" to jObj("type" to "integer", "minimum" to 1, "maximum" to 15000),
+                "fingers" to jObj("type" to "array", "minItems" to 2, "maxItems" to 5,
+                    "items" to jObj("type" to "object", "additionalProperties" to false, "required" to jArr("action"),
+                        "properties" to jObj("action" to jObj("type" to "string", "enum" to jArr("tap", "swipe")),
+                            "x" to pixel, "y" to pixel, "x1" to pixel, "y1" to pixel, "x2" to pixel, "y2" to pixel,
+                            "duration_ms" to jObj("type" to "integer", "minimum" to 1, "maximum" to 5000), coordSpace))),
                 "x" to pixel, "y" to pixel, "x1" to pixel, "y1" to pixel, "x2" to pixel, "y2" to pixel,
                 "duration_ms" to jObj("type" to "integer", "minimum" to 1, "maximum" to 5000),
                 "ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000),
@@ -1314,14 +1509,14 @@ internal class McpEngine(
             ),
             toolDef(
                 "screenshot",
-                "Native image + snapshot_id. Zoom by parent label or [left,top,right,bottom]. T=UI, V=visual, R=zoom only. grid=true overlays a fast 0-1000 normalized coordinate ruler.",
+                "Clean image + snapshot_id + ui.targets with clickable T IDs. Auto-label only without controls. Reuse snapshot_id to annotate or crop the same image. V=visual. grid=true adds a 0-1000 ruler.",
                 props(
                     devId,
                     "quality" to jObj("type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"), "default" to dq),
-                    "annotate" to jObj("type" to "boolean", "default" to false),
-                    "region" to jObj("description" to "Parent label (e.g. R05) or [left,top,right,bottom] pixels."),
+                    "annotate" to jObj("type" to "boolean", "description" to "Omit for auto, true forces T/V labels, false disables labels."),
+                    "region" to jObj("description" to "Optional zoom by T/V ID, R01-R09 (3x3), or [left,top,right,bottom] image pixels."),
                     "snapshot_id" to jObj("type" to "string"),
-                    "include_ui" to jObj("type" to "boolean", "default" to false),
+                    "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic unless grid or annotate=false)."),
                     "grid" to jObj("type" to "boolean", "default" to false)
                 )
             ),
@@ -1332,10 +1527,11 @@ internal class McpEngine(
             ),
             toolDef(
                 "wait_for",
-                "Poll reads only until condition holds (timeout 0..30s). foreground/leave require package; visible/gone/focused require selector or xpath.",
+                "Poll reads only. foreground/leave require package; visible/gone/focused require selector or xpath. changed/stable compare pixels inside optional region (timeout > 0).",
                 props(
                     devId,
-                    "condition" to jObj("type" to "string", "enum" to jArr("visible", "gone", "focused", "foreground", "leave")),
+                    "condition" to jObj("type" to "string", "enum" to jArr("visible", "gone", "focused", "foreground", "leave", "changed", "stable")),
+                    "region" to regionSchema(),
                     "selector" to selectorSchema(),
                     "xpath" to jObj("type" to "string"),
                     "package" to jObj("type" to "string"),
@@ -1357,7 +1553,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "click",
-                "Tap, long-press or double-tap a unique selector/xpath, snapshot_id + target_id (T/V), or x,y coordinates (native, snapshot, or norm1000).",
+                "Tap, long-press or double-tap a unique selector/xpath, snapshot_id + target_id (T from ui.targets even if undrawn, or V from labels), or x,y coordinates (native, snapshot, or norm1000).",
                 withObs(
                     devId,
                     "x" to pixel, "y" to pixel,
@@ -1411,9 +1607,11 @@ internal class McpEngine(
             ),
             toolDef(
                 "batch",
-                "Run 1..20 tap/swipe/sleep/key/input_text steps in one round trip with optional final observation. Prefer this for deterministic multi-step sequences on a known screen (e.g. tapping multiple buttons using center [x, y] coordinates from ui_tree, tap->sleep->input_text with editor_action, repeated swipes, or tap->sleep->tap combos) to cut round trips. Stops safely on first error without replaying completed steps.",
+                "Run 1..20 deterministic steps. repeat_tap/repeat_swipe require count; optional interval_ms and until selector to stop batch early. parallel takes simultaneous fingers. wait_change compares against the frame before the preceding action; wait_stable waits for settling. Both accept region and timeout_ms. Do not replay completed steps.",
                 withObs(
                     devId,
+                    "native_sequence" to jObj("type" to "boolean", "default" to true,
+                        "description" to "Merge adjacent taps/swipes and unconditional repeats by default. Set false for per-touch checks."),
                     "steps" to jObj("type" to "array", "minItems" to 1, "maxItems" to 20, "items" to batchStepSchema)
                 ),
                 required = listOf("steps")

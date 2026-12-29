@@ -38,7 +38,7 @@
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Plug in any OpenAI-compatible model API and submit natural-language tasks right on your phone's home tab; live thinking summaries and on-screen actions are displayed in real time as it executes.
 - **🔌 Lean Yet Powerful MCP Core**: Powered by 12 cohesive standard MCP tools and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
 - **🎯 On-Device Hybrid Visual Targeting**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 dense-screen partitioning (`R`), and more (see [Precision Page Targeting](#-precision-page-targeting)).
-- **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, and 3 built-in device-local security policies (`strict` / `balanced` / `full-access`).
+- **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, and two device-local security policies (`balanced` / `full-access`).
 
 ### Advantages Over Similar Projects
 
@@ -80,7 +80,7 @@
 #### Step 2: Grant Permissions & Pick a Security Policy
 
 1. On first launch, **Manoe** opens a 2-step onboarding wizard (also accessible anytime under **Settings**). Enable **Accessibility Service** and **Notifications** (on Android 13+ / Xiaomi, tap **Open App Info** → `⋮` → **Allow restricted settings** first; setting Battery Optimization to Unrestricted is recommended).
-2. Under **Settings**, pick your security policy: `strict` (default for daily phones), `balanced` (recommended for everyday automation), or `full-access` (for controlled devices; requires confirmation).
+2. Under **Settings**, keep `balanced` for everyday use or confirm `full-access` on a controlled device.
 
 #### Step 3: Run Tasks Directly or Connect External Agents
 
@@ -115,9 +115,8 @@ Control and safety boundaries stay **100% on your device**:
 
 - **No Cloud Relay**: The MCP server runs purely on loopback or your private network. The built-in AI runner talks directly only to the model API you configure.
 - **Mandatory Bearer Auth + Keystore Encryption**: Every `/mcp` request requires a valid Bearer token (`mn_...`) with per-client key creation and revocation. API keys and LLM credentials are encrypted via Android Keystore AES-256-GCM; the app UI enables `FLAG_SECURE` by default, and sensitive dialogs always keep `FLAG_SECURE` enabled.
-- **3-Tier Device-Local Policies (Never Modifiable via MCP)**:
-  - **`strict` (default)**: Maximum protection for daily phones — blocks lock screens, system/permission/payment packages, notification shade, sensitive keywords, and overlays.
-  - **`balanced` (recommended)**: Allows standard apps, launcher, notification shade reads, and `home`/`back` recovery while blocking lock screens and sensitive prompts.
+- **two-tier Device-Local Policies (Never Modifiable via MCP)**:
+  - **`balanced` (default)**: Allows standard apps, launcher, notification shade reads, and `home`/`back` recovery while blocking lock screens and sensitive prompts. For eligible overlapping windows, you can allow one tool call, allow access for this run, or deny access. External MCP clients never inherit these decisions.
   - **`full-access`**: Requires explicit on-device confirmation; skips package, keyword, and overlay blocks and allows screenshots on the Manoe main screen while **preserving lock-screen checks, password masking, and blocking MCP taps/inputs/UI-tree reads on Manoe's own UI and dialogs**.
 - **Explicit Non-Goals**: No shell access, file I/O, APK install/uninstall, force-stop, or clipboard reads. Both the floating HUD and persistent notification provide one-tap **Stop** at any time.
 - **Known Text Input Boundaries**: `input_text` uses Android Accessibility's `ACTION_SET_TEXT`, which works reliably across standard native text fields. Some **complex WebViews, custom Canvas/game inputs, or banking/custom security keyboards** may ignore `ACTION_SET_TEXT` (and password fields are intentionally blocked by security policy). In those cases, let the user type manually or interact via UI clicks.
@@ -126,26 +125,23 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-Traditional phone automation often forces a trade-off: relying solely on the accessibility tree (going blind on canvas games and custom icons) or letting models guess raw pixel coordinates (missing targets easily). Manoe combines three targeting engines natively on the phone so agents see clearly before acting:
+By default, `screenshot()` returns a clean image and a compact UI tree. An agent can tap a `target_id` from `ui.targets` even when no labels are drawn. Manoe automatically tries visual annotation when the current region has no actionable controls.
 
 <div align="center">
-  <img src="docs/assets/page-targeting-en.png" alt="Clock app with region R05 enlarged to identify the 5 key as T02 and the resulting 15-minute timer" width="100%">
+  <img src="docs/assets/page-targeting-en.png" alt="Stopwatch screen, optional labels identifying Start as T06, and the running stopwatch" width="100%">
   <br>
-  <sub>Clock screenshots from Redroid 15. The overlays show regions Manoe identified from the screenshot and accessibility tree. Labels vary by screen.</sub>
+  <sub>Redroid 15 stopwatch. The middle image redraws the app labels and omits system bar labels. Start is T06 in both views of this snapshot. IDs may change on a new capture.</sub>
 </div>
 
-- **Hybrid Control + Visual Annotation (`annotate=true`)**:
-  - <kbd>T01</kbd>…<kbd>T05</kbd> **Teal boxes**: Accessibility controls verified by identity and geometry before tap dispatch.
-  - <kbd>V01</kbd> **Gold boxes**: On-device edge-contour detection catches custom icons and canvas buttons missing from the UI tree, verified by local pixel checks.
-  - <kbd>R01</kbd>…<kbd>R09</kbd> **Blue tiles**: Dense screens (>24 targets) partition into a 3×3 grid for `region="R05"` zoom.
+- **Optional labels**. Pass an existing `snapshot_id` and `annotate=true` to draw controls (T) and visual candidates (V) on the saved frame. The two sets use independent IDs. Manoe checks control identity or local pixels before tapping. Set `annotate=false` to suppress labels.
+- **Explicit zoom**. Cropping requires a `region`. Specify a target ID, image coordinates or a tile such as `R05` for the center of the 3×3 grid.
 - **Normalized Coordinate Grid (`grid=true` + `coord_space="norm1000"`)**: Millisecond-fast 0–1000 ruler without needing a UI tree, ideal for pure canvas games and single-round-trip `batch` sequences.
 - **Drift Protection & Stability Wait (`wait_stable=true`)**: Verifies foreground and rotation before snapshot taps, waits for animations to settle, and uses adaptive lightweight JPEG compression by default (pass `quality="low"|"standard"|"high"|"original"` whenever higher detail is needed).
 
 ```text
-# Tap the 5 key shown above using the zoomed snapshot ID
-screen = screenshot(annotate=true)
-zoom = screenshot(snapshot_id=screen.snapshot_id, region="R05", annotate=true)
-click(snapshot_id=zoom.snapshot_id, target_id="T02")
+# Tap Start using its ID from ui.targets in this snapshot
+screen = screenshot()
+click(snapshot_id=screen.snapshot_id, target_id="T06")
 
 # Pure Canvas / Game: overlay 0-1000 ruler + batch combo
 screenshot(grid=true)      →  batch(steps=[{action:"tap", x:500, y:620, coord_space:"norm1000"}, ...], observe="screenshot", wait_stable=true)

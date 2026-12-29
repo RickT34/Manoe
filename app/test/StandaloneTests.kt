@@ -9,12 +9,14 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 private class FakeRenderer : ImageRenderer {
+    var draws = 0
     override fun annotate(
         image: PixelImage,
         region: Box,
         proposals: List<Proposal>,
         fullFrame: Boolean
     ): List<AnnotatedLabel> {
+        draws++
         val placed = Vision.computeLabels(image.width, image.height, region, proposals, fullFrame) { label ->
             (label.length * 7) to 12
         }
@@ -36,6 +38,7 @@ private class FakeRenderer : ImageRenderer {
 }
 
 private class FakeDeviceBackend : DeviceBackend {
+    override var maxGestureStrokes = 10
     var ready = true
     var currentPkg = "com.example.demo"
     var currentActivity = ".MainActivity"
@@ -46,7 +49,14 @@ private class FakeDeviceBackend : DeviceBackend {
     var keyboard: Boolean? = null
     var imeBounds: Box? = null
     var transientTreeFailures = 0
+    var captures = 0
+    var combinedCaptures = 0
+    var blankTree = false
+    var reads = 0
     val recorded = ArrayList<String>()
+    val groups = ArrayList<List<TouchStroke>>()
+    var animate = false
+    var markOnTap = false
     var xml: String = """
         <hierarchy rotation="0">
           <node index="0" text="Search Notes" content-desc="搜索笔记" resource-id="com.example.demo:id/search"
@@ -72,7 +82,10 @@ private class FakeDeviceBackend : DeviceBackend {
                 pixels[row + x] = 0xfff8fafc.toInt()
             }
         }
-        return PixelImage(width, height, pixels)
+        val frame = PixelImage(width, height, pixels)
+        if (animate && captures % 2 == 0) frame.fillRect(Box(600, 800, 1050, 1750), -1)
+        if (markOnTap && recorded.isNotEmpty()) frame.fillRect(Box(20, 800, 80, 900), -1)
+        return frame
     }
 
     private fun currentInfo() = DeviceInfoSnapshot(
@@ -102,13 +115,23 @@ private class FakeDeviceBackend : DeviceBackend {
 
     override fun info(deadlineMs: Long): DeviceInfoSnapshot = currentInfo()
     override fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot> {
+        reads++
+        if (currentPkg == "io.manoe.agent") throw Rejected("protected_package")
         if (transientTreeFailures > 0) {
             transientTreeFailures--
             throw Rejected("not_ready", "window_changed")
         }
         return xml to currentInfo()
     }
-    override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> = makeImage() to currentInfo()
+    override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> {
+        captures++
+        return makeImage() to currentInfo()
+    }
+    override fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
+        combinedCaptures++
+        val (image, info) = capturePixelImage(deadlineMs)
+        return CapturedFrame(image, info, if (blankTree) "" else xml)
+    }
     override fun apps(deadlineMs: Long): List<Pair<String, String>> = listOf(
         "com.example.demo" to "Demo App",
         "com.android.calculator2" to "Calculator"
@@ -118,6 +141,11 @@ private class FakeDeviceBackend : DeviceBackend {
         tapCount++
         if (failSecondTap && tapCount == 2) throw Rejected("display_changed", "expected_mismatch")
         recorded.add("tap:$x,$y,$durationMs")
+    }
+
+    override fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
+        checkActive()
+        groups.add(strokes)
     }
 
     override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {
@@ -200,10 +228,34 @@ internal fun checkStandaloneMcp() {
     // 3. Vision contours & proposals (T + V) & budget encoder
     val renderer = FakeRenderer()
     val img = backend.capturePixelImage(0).first
-    val boxes = UiEngine.controls(tree.root, img.width, img.height).map { it.box }
+    val boxes = UiEngine.controls(tree.root, img.width, img.height)
     val proposals = Vision.propose(img, Box(0, 0, img.width, img.height), boxes)
     check(proposals.any { it.kind == "T" })
     check(proposals.any { it.kind == "V" })
+    val form = UiEngine.parseHierarchy("""<hierarchy>
+        <node editable="true" bounds="[5,10][150,60]"/>
+        <node clickable="true" visible-to-user="false" bounds="[5,60][150,110]"/>
+        <node password="true" clickable="true" bounds="[5,110][150,160]"/>
+        <node clickable="true" bounds="[5,160][150,210]"><node text="Next" bounds="[20,170][120,195]"/></node>
+    </hierarchy>""")
+    val formTargets = UiEngine.controls(form.root, img.width, img.height)
+    check(formTargets.size == 2 && formTargets[0].box.top == 10)
+    check(formTargets[1].item.str("description") == "Next")
+    var nowMs = 0L
+    val store = SnapshotStore(FakeRenderer(), clockMs = { nowMs })
+    val source = object : SnapshotSource {
+        override fun displayState() = DisplayState(0, "test")
+        override fun currentActivity() = "Main"
+        override fun windowSize() = img.width to img.height
+        override fun captureFrame() = img to displayState()
+        override fun dumpHierarchy() = form
+    }
+    val oldId = store.screenshot(source).meta.str("snapshot_id")
+    nowMs = SnapshotStore.TTL_MS - 1
+    val childId = store.screenshot(source, snapshotId = oldId, annotateView = true).meta.str("snapshot_id")
+    check(store.get(childId).frame === store.get(oldId).frame)
+    nowMs++
+    check(runCatching { store.get(childId) }.exceptionOrNull() is VisionError)
     val (_, tinyBytes) = Vision.encodeJpegBudget(renderer, img.thumbnail(512), 50, Vision.DEFAULT_TINY_MAX_BYTES)
     check(tinyBytes.size <= Vision.DEFAULT_TINY_MAX_BYTES)
 
@@ -215,6 +267,7 @@ internal fun checkStandaloneMcp() {
     check(keys.verify("mn_wrong") == null)
     check(keys.revoke(k2.id) && keys.verify(k2.token) == null)
 
+    checkFrameRegressions()
     // 5. McpEngine: all 12 tools + error handling
     val engine = McpEngine(backend, renderer, sleeper = {})
 
@@ -223,8 +276,10 @@ internal fun checkStandaloneMcp() {
             "jsonrpc" to "2.0", "id" to 1, "method" to "tools/call",
             "params" to jObj("name" to name, "arguments" to args)
         )
-        val (resp, _) = engine.handleJsonRpc(JsonCodec.stringify(rpc))
-        return JsonCodec.parseObject(resp!!).objOrNull("result")!!
+        val (resp, _, ok) = engine.handleJsonRpc(JsonCodec.stringify(rpc))
+        val result = JsonCodec.parseObject(resp!!).objOrNull("result")!!
+        check(ok == (result.boolOrNull("isError") != true))
+        return result
     }
 
     // tools/list returns all 12 tools
@@ -247,6 +302,49 @@ internal fun checkStandaloneMcp() {
     // find
     val findRes = callTool("find", jObj("selector" to jObj("label_contains" to "搜索")))
     check(findRes.objOrNull("structuredContent")!!.arrOrNull("result")!!.size == 1)
+
+    // No paint by default. A reused screenshot keeps its original pixels, IDs and tree.
+    fun screen(args: JObj = JObj()) = callTool("screenshot", args).objOrNull("structuredContent")!!
+    val readsBefore = backend.reads
+    val original = screen()
+    check(backend.reads == readsBefore)
+    val originalId = original.str("snapshot_id")
+    val list = original.objOrNull("ui")!!.arrOrNull("targets")!!
+    check(!original.has("labels") && renderer.draws == 0 && !original.toString().contains("secret123"))
+    check((list[0] as JObj).str("target_id") == "T01")
+    check((list[1] as JObj).str("target_id") == "T02")
+    check(!(list[2] as JObj).has("target_id"))
+    val reads = backend.reads
+    val captures = backend.captures
+    val beforeChange = backend.xml
+    backend.xml = beforeChange.replace("安装", "已有更新")
+    val marked = screen(jObj("snapshot_id" to originalId, "annotate" to true))
+    check(marked.objOrNull("labels")!!.keys().containsAll(listOf("T01", "T02", "V01")))
+    check(marked.objOrNull("ui").toString() == original.objOrNull("ui").toString())
+    val zoom = screen(jObj("snapshot_id" to originalId, "region" to "T02", "annotate" to true))
+    check(zoom.objOrNull("labels")!!.has("T02") && !zoom.objOrNull("labels")!!.has("T01"))
+    val tile = screen(jObj("snapshot_id" to originalId, "region" to "R05"))
+    check(tile.arrOrNull("source").toString() == "[360,800,720,1600]")
+    check(backend.captures == captures && backend.reads == reads)
+    val ref = jObj("snapshot_id" to originalId, "target_id" to "T02")
+    check(callTool("click", ref).objOrNull("structuredContent")!!.str("code") == "control_changed")
+    backend.xml = beforeChange
+    val afterTap = callTool("click", ref.copy().put("observe", "screenshot")).objOrNull("structuredContent")!!
+    check(backend.recorded.last().startsWith("tap:910,350,") && afterTap.has("ui") && !afterTap.has("labels"))
+    check(callTool("click", ref).boolOrNull("isError") == true)
+
+    backend.xml = """<hierarchy><node text="caption" bounds="[1,1][40,40]"/><node clickable="true" enabled="false" bounds="[1,1][40,40]"/></hierarchy>"""
+    check(screen().objOrNull("labels")!!.has("V01"))
+    check(!screen(jObj("annotate" to false)).has("labels"))
+    check(!screen(jObj("grid" to true)).has("labels"))
+    backend.xml = (0 until 90).joinToString("", "<hierarchy>", "</hierarchy>") {
+        """<node clickable="true" text="action $it" bounds="[10,${it*24}][300,${it*24+20}]"/>"""
+    }
+    val dense = screen()
+    check(!dense.has("labels") && dense.objOrNull("ui")!!.arrOrNull("targets")!!.size == 80)
+    val denseLabels = screen(jObj("snapshot_id" to dense.str("snapshot_id"), "annotate" to true)).objOrNull("labels")!!
+    check(denseLabels.size() <= Vision.LIMIT && denseLabels.keys().all { it.startsWith("T") })
+    backend.xml = beforeChange
 
     // screenshot with annotate + click by target_id + screenshot with grid
     val shot = callTool("screenshot", jObj("annotate" to true, "quality" to "low"))
@@ -304,6 +402,7 @@ internal fun checkStandaloneMcp() {
     )
     check(batchOk.boolOrNull("isError") == false && batchOk.objOrNull("structuredContent")!!.intOrNull("completed") == 3)
 
+    testDenseActions()
     // Unknown argument rejection
     val badArg = callTool("device_info", jObj("bogus" to 1))
     check(badArg.boolOrNull("isError") == true)
@@ -382,6 +481,7 @@ internal fun checkStandaloneMcp() {
                     """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"screenshot","arguments":"{\"quality\":\"tiny\"}"}}]}}]}"""
                 } else {
                     check(reqStr.contains("data:image/jpeg;base64,"))
+                    check(reqStr.contains("T02 [Button]") && reqStr.contains("安装"))
                     """{"choices":[{"message":{"role":"assistant","content":"屏幕检查完成，一切正常。"}}]}"""
                 }
                 val bytes = replyBody.toByteArray(Charsets.UTF_8)
@@ -537,6 +637,11 @@ internal fun checkStandaloneMcp() {
     check(!ContextCompactor.compactIfNeeded(ctxMsgs, 128_000))
     check(!ContextCompactor.compactIfNeeded(ctxMsgs, 128_000, 95_999, ctxMsgs.size, estimatedToolTokens = 2_000))
     check(JsonCodec.stringify(jArrFromList(ctxMsgs)) == prefix)
+    val visual = ArrayList(ctxMsgs)
+    check(ContextCompactor.trimScreenshots(visual))
+    check(visual.count { it["content"] is JArr } == 4)
+    check(visual[1].str("content") == "goal" && visual.last() === ctxMsgs.last())
+    check(!ContextCompactor.trimScreenshots(visual))
     val manyShort = ArrayList(ctxMsgs.take(2))
     repeat(125) {
         manyShort.add(jObj("role" to "assistant", "content" to "ok"))
@@ -893,12 +998,35 @@ internal fun checkStandaloneMcp() {
 
     // LlmProfileStore multi-profile CRUD + transparent migration from legacy LlmConfig JSON
     val legacyJson = LlmConfig("https://api.example.com/v1", "sk-1", "gpt-4.1", true, 0, 1_000_000).toJson()
+    legacyJson.remove("provider")
+    legacyJson.remove("system_prompt")
     var profStore = LlmProfileStore.fromJson(legacyJson)
     check(profStore.profiles.size == 1 && profStore.activeConfig.model == "gpt-4.1")
+    check(profStore.activeConfig.provider == LlmProvider.CUSTOM && profStore.activeConfig.systemPrompt.isEmpty())
+    check(profStore.activeConfig.effectiveSystemPrompt.contains("clean image"))
+    check(profStore.activeConfig.copy(vision = false).effectiveSystemPrompt.contains("Vision is disabled"))
+    for (provider in LlmProvider.entries.filterNot { it == LlmProvider.CUSTOM }) {
+        val cfg = LlmConfig.fromJson(jObj("base_url" to provider.baseUrl + "/chat/completions/"))
+        check(cfg.provider == provider)
+        check(cfg.chatEndpoint() == provider.baseUrl + "/chat/completions")
+        check(cfg.modelsEndpoint() == provider.baseUrl + "/models")
+    }
+    check(LlmProvider.infer("https://api.openai.com.proxy.example/v1") == LlmProvider.CUSTOM)
+    val custom = LlmConfig(LlmProvider.OPENAI.baseUrl, provider = LlmProvider.CUSTOM)
+    check(LlmConfig.fromJson(custom.toJson()) == custom)
     profStore = profStore.upsert(LlmProfile("p2", "DeepSeek", LlmConfig("https://api.deepseek.com/v1", "sk-2", "deepseek-reasoner")))
     check(profStore.profiles.size == 2 && profStore.activeId == "p2" && profStore.activeConfig.model == "deepseek-reasoner")
     val roundTripProf = LlmProfileStore.fromJson(profStore.toJson())
     check(roundTripProf.profiles.size == 2 && roundTripProf.activeId == "p2")
+    val promptA = "使用简体中文。\n保留列表格式。"
+    val promptB = "只输出结果，使用 \"JSON\"。"
+    val customized = roundTripProf.copy(profiles = roundTripProf.profiles.map {
+        it.copy(config = it.config.copy(systemPrompt = if (it.id == "p2") promptB else promptA))
+    })
+    val restored = LlmProfileStore.fromJson(JsonCodec.parseObject(customized.toJson().toString()))
+    check(restored.activeConfig.provider == LlmProvider.DEEPSEEK && restored.activeConfig.effectiveSystemPrompt == promptB)
+    check(restored.select("default").activeConfig.effectiveSystemPrompt == promptA)
+    check(restored.activeConfig.copy(systemPrompt = "  ").effectiveSystemPrompt == restored.activeConfig.defaultSystemPrompt())
     profStore = roundTripProf.delete("p2")
     check(profStore.profiles.size == 1 && profStore.activeConfig.model == "gpt-4.1")
 
@@ -992,11 +1120,13 @@ internal fun checkStandaloneMcp() {
                 }
                 thinkReqs.add(String(buf, Charsets.UTF_8))
                 val cNo = thinkTurn.incrementAndGet()
-                val respBody = if (cNo == 1) {
+                val respBody = (if (cNo == 3) {
+                    """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"first","type":"function","function":{"name":"screenshot","arguments":"{}"}},{"id":"next","type":"function","function":{"name":"device_info","arguments":"{}"}}]}}],"usage":{"prompt_tokens":600,"completion_tokens":90}}"""
+                } else if (cNo == 1) {
                     """{"choices":[{"message":{"role":"assistant","reasoning_content":"First check the UI tree","content":null,"tool_calls":[{"id":"tc_r1","type":"function","function":{"name":"ui_tree","arguments":"{\"compact\":true}"}}]}}],"usage":{"prompt_tokens":500,"completion_tokens":80}}"""
                 } else {
                     """{"choices":[{"message":{"role":"assistant","content":"完成检查"}}],"usage":{"prompt_tokens":900,"completion_tokens":40}}"""
-                }.toByteArray(Charsets.UTF_8)
+                }).toByteArray(Charsets.UTF_8)
                 val h = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBody.size}\r\nConnection: close\r\n\r\n"
                 s.getOutputStream().write(h.toByteArray(Charsets.ISO_8859_1))
                 s.getOutputStream().write(respBody)
@@ -1009,16 +1139,149 @@ internal fun checkStandaloneMcp() {
         val thinkCfg = LlmConfig("http://127.0.0.1:${thinkServer.localPort}/v1", "sk-t", "deepseek-reasoner", false, 0, 131_072)
         val fetched = ModelContextResolver.fetchModels(thinkCfg).getOrThrow()
         check(fetched.size == 2 && fetched.any { it.id == "gpt-4.1" && it.contextWindow == 1_048_576 })
-        val th = MiniHarness(engine = engine, config = thinkCfg)
+        val th = MiniHarness(engine = engine, config = thinkCfg.copy(systemPrompt = promptA))
+        val framesBefore = backend.captures
         val res = th.run("检查页面")
+        check(backend.captures == framesBefore && thinkReqs.none { "data:image/" in it })
+        check(JsonCodec.parseObject(thinkReqs[0]).arrOrNull("tools")!!.items.none {
+            (it as JObj).objOrNull("function")!!.str("name") == "screenshot"
+        })
+        check("[EditText]" in thinkReqs[1])
         check(res.ok && res.promptTokens == 1400 && res.completionTokens == 120)
+        for (body in thinkReqs) {
+            val messages = JsonCodec.parseObject(body).arrOrNull("messages")!!
+            val system = messages[0] as JObj
+            check(system.str("role") == "system" && system.str("content") == promptA)
+            check(!body.contains("只输出结果"))
+        }
         check(res.lastAppPackage == "com.example.demo" && res.keyFacts.contains("Search Notes"))
         // Preflight injected Visible UI digest on Turn 1, and reasoning_content was preserved on Turn 2
         check(thinkReqs[0].contains("[Visible UI digest:"))
         check(thinkReqs[1].contains("First check the UI tree"))
+        lateinit var stopping: MiniHarness
+        var toolsCompleted = 0
+        stopping = MiniHarness(engine, thinkCfg.copy(vision = true), onProgress = { event ->
+            if (event.kind == "tool") {
+                toolsCompleted++
+                stopping.cancel()
+            }
+        })
+        val stopped = stopping.run("查看当前页面后停止")
+        check(stopped.cancelled && toolsCompleted == 1 && stopped.promptTokens == 600 && stopped.completionTokens == 90)
+        check(stopped.lastAppPackage == "com.example.demo" && stopped.keyFacts.contains("Search Notes"))
     } finally {
         runCatching { thinkServer.close() }
     }
 
     println("Standalone MCP engine, HTTP server, vision, and MiniHarness tests passed")
+}
+
+private fun checkFrameRegressions() {
+    val device = FakeDeviceBackend()
+    val renderer = FakeRenderer()
+    var time = 0L
+    val engine = McpEngine(device, renderer, clockMs = { time }, sleeper = { time += it })
+    val args = jObj("include_ui" to true, "annotate" to false)
+    device.blankTree = true
+    device.policy = SecurityPolicy.FULL_ACCESS
+    device.currentPkg = "io.manoe.agent"
+    val denied = engine.executeTool("screenshot", args)
+    check(denied.objOrNull("structuredContent")?.str("code") == "protected_package")
+    check(engine.executeTool("screenshot", jObj("annotate" to false)).boolOrNull("isError") == false)
+    device.policy = SecurityPolicy.BALANCED
+    device.currentPkg = "com.example.demo"
+    check(engine.executeTool("screenshot", args).objOrNull("structuredContent")?.has("ui") == true)
+    device.blankTree = false
+    device.combinedCaptures = 0
+    device.captures = 0
+    device.reads = 0
+    val observation = engine.executeTool("click", jObj("x" to 30, "y" to 40, "observe" to "screenshot",
+        "wait_stable" to true, "wait_ms" to 1500, "include_ui" to true))
+    check(observation.objOrNull("structuredContent")?.has("ui") == true)
+    check(device.captures >= 2 && device.reads == 1 && device.combinedCaptures == 0)
+
+    val buffer = ThoughtBuffer()
+    buffer.append("first\r")
+    buffer.append("\n  \t\r\n次段开始" + "长".repeat(900))
+    check(buffer.opening().length == 400 && buffer.opening().startsWith("次段开始"))
+    buffer.append("\r\n\r\n   ")
+    check(buffer.opening().startsWith("次段开始"))
+    buffer.append("最后一段\n\n")
+    check(buffer.opening() == "最后一段")
+    buffer.append("Next\r\nLine")
+    check(ThoughtSummarizer.extractOpeningSnippet(buffer.opening()) == "Next Line")
+
+    val region = Box(0, 0, 400, 600)
+    val target = Box(300, 480, 400, 600)
+    val output = renderer.render(PixelImage(400, 600, IntArray(400 * 600)), region, 400, 600,
+        listOf(Proposal("target", target, "T01")), false, 70, 1)
+    val label = output.labels.single()
+    check(output.width == 200 && output.height == 300)
+    check(label.nativeBox == target && label.imageBox == Box(150, 240, 200, 300))
+    val last = label.copy(imageBox = Box(399, 599, 400, 600))
+    check(listOf(last).scaledLabels(400, 600, 201, 301).single().imageBox == Box(200, 300, 201, 301))
+}
+
+private fun testDenseActions() {
+    val device = FakeDeviceBackend()
+    var time = 0L
+    var stop = false
+    val engine = McpEngine(device, FakeRenderer(), clockMs = { time }, sleeper = { time += it })
+    fun call(name: String, args: JObj, cancel: () -> Boolean = { stop }): JObj {
+        val req = jObj("jsonrpc" to "2.0", "id" to 1, "method" to "tools/call",
+            "params" to jObj("name" to name, "arguments" to args))
+        val resp = engine.handleJsonRpc(req.toString(), cancel).first!!
+        return JsonCodec.parseObject(resp).objOrNull("result")!!.objOrNull("structuredContent")!!
+    }
+    val tap = jObj("action" to "tap", "x" to 50, "y" to 850)
+    val slide = jObj("action" to "swipe", "x1" to 100, "y1" to 400, "x2" to 600, "y2" to 700,
+        "duration_ms" to 100, "coord_space" to "norm1000")
+    val parallel = jObj("action" to "parallel", "fingers" to jArr(tap, slide))
+    val burst = jObj("steps" to jArr(tap, slide, parallel))
+    val result = call("batch", burst)
+    check(result.intOrNull("completed") == 3 && result.intOrNull("touches") == 4)
+    check(device.groups.size == 2 && device.groups[0][1].start == device.groups[0][0].duration + 1)
+    check(device.groups[1].all { it.start == 0 } && device.groups[1][1].x == 108)
+    val bad = parallel.copy().put("fingers", jArr(tap, tap.copy().put("y", 9000)))
+    check(call("batch", jObj("steps" to jArr(tap, bad))).str("code") == "pixel_outside_image")
+    check(device.recorded.isEmpty())
+    val repeat = tap.copy().put("action", "repeat_tap").put("count", 10).put("interval_ms", 50)
+    val limited = repeat.copy().put("until", jObj("label" to "安装"))
+    check(call("batch", jObj("steps" to jArr(limited, tap))).boolOrNull("stopped_early") == true)
+    check(device.recorded.isEmpty())
+    check(call("batch", jObj("steps" to jArr(repeat))).intOrNull("touches") == 10)
+    check(device.groups.size == 3 && device.groups.last().map { it.start } == List(10) { it * 130 })
+    val rapid = tap.copy().put("action", "repeat_tap").put("count", 20)
+    check(call("batch", jObj("steps" to jArr(rapid))).intOrNull("touches") == 20)
+    check(device.groups.size == 5 && device.groups.takeLast(2).all { paths ->
+        paths.size == 10 && paths.last().start == 9 * 81
+    })
+    val longSwipe = slide.copy().put("duration_ms", 4000)
+    call("batch", jObj("steps" to jArr(longSwipe, longSwipe, longSwipe, longSwipe)))
+    check(device.groups.size == 7 && device.groups.takeLast(2).all { it.size == 2 })
+    device.maxGestureStrokes = 3
+    call("batch", jObj("steps" to jArr(tap, tap, tap, tap, tap)))
+    check(device.groups.takeLast(2).map { it.size } == listOf(3, 2))
+    device.maxGestureStrokes = 10
+    check(call("batch", jObj("steps" to jArr(repeat.copy().put("count", 21)))).str("code") == "invalid_arguments")
+    val repeatSwipe = slide.copy().put("action", "repeat_swipe").put("count", 3)
+    val cut = call("batch", jObj("native_sequence" to false, "steps" to jArr(repeatSwipe))) { device.recorded.size >= 1 }
+    check(cut.str("error") == "cancelled" && device.recorded.size == 1)
+    device.recorded.clear()
+    val roi = jArr(20, 800, 80, 900)
+    device.animate = true
+    val wait = jObj("condition" to "changed", "region" to roi, "timeout" to 0.6)
+    check(call("wait_for", wait).str("code") == "wait_timeout")
+    check(call("wait_for", wait.copy().put("condition", "stable")).boolOrNull("ok") == true)
+    check(call("wait_for", wait.copy().put("region", jArr(600, 800, 950, 1500))).boolOrNull("ok") == true)
+    device.markOnTap = true
+    val observed = call("batch", jObj("steps" to jArr(tap, jObj("action" to "wait_change", "region" to roi),
+        jObj("action" to "wait_stable", "region" to roi)), "observe" to "screenshot",
+        "wait_stable" to true, "wait_ms" to 1500, "observe_region" to roi))
+    check(observed.boolOrNull("stable") == true && observed.intOrNull("completed") == 3)
+    check(observed.arrOrNull("source").toString() == roi.toString())
+    val timeout = call("batch", jObj("steps" to jArr(tap, jObj("action" to "wait_change",
+        "region" to roi, "timeout_ms" to 500), tap)))
+    check(timeout.str("error") == "wait_timeout" && timeout.intOrNull("completed") == 1)
+    check(device.recorded.size == 2)
 }
