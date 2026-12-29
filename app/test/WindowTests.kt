@@ -13,17 +13,25 @@ internal fun checkWindowGuards() {
         check(!acceptsWindow("com.android.permissioncontroller", op, true))
         check(acceptsWindow(screen.pkg, op, false))
     }
-    check(proof.fresh(key, 650) && !proof.fresh(key, 99) && !proof.fresh(key, 1601))
+    check(proof.fresh(key, 8100) && !proof.fresh(key, 99) && !proof.fresh(key, 8101))
     check(!proof.fresh(key.copy(generation = 6), 120))
     check(proof.reusable("info", key, 110L))
-    for (op in ops - "info") check(!proof.reusable(op, key, 110L))
+    check(proof.reusable("target", key, 8100) && !proof.reusable("target", key, 8101))
+    check(proof.reusable("tree", key, 1600) && !proof.reusable("tree", key, 1601))
     check(!proof.reusable("info", key, 701L))
     for (other in listOf(key.copy(id = 9), key.copy(generation = 6L), key.copy(bounds = key.bounds.copy(left = 1)),
         key.copy(ime = Frame(0, 1800, 1080, 2400)), key.copy(screen = screen.copy(rotation = 2)),
         key.copy(screen = screen.copy(pkg = "other.app")))) check(!proof.reusable("info", other, 110))
-    check(captureWait(1000, 1100, 2000, false) == 300L)
-    check(captureWait(1000, 1100, 2000, true) == 500L)
-    check(captureWait(1000, 1100, 1640, true) == null)
+    proof.onDispatch()
+    check(proof.reusable("target", key, 110))
+    for (op in listOf("info", "tree", "tap", "swipe", "input", "key")) check(!proof.reusable(op, key, 110))
+    for (sdk in 30..36) {
+        check(captureWait(sdk, 1000, 1100, 2000, false) == if (sdk >= 34) 0L else 100L)
+        check(captureWait(sdk, 0, 10, 1000, false) == 0L)
+        check(captureWait(sdk, 1000, 1100, 2000, true) == 400L)
+        check(captureWait(sdk, 1000, 1100, 1550, true) == null)
+        check(captureWait(sdk, 1000, 1900, 2000, false) == 0L)
+    }
 
     fun visible(pixel: (Int, Int) -> Int?) = visibleInterior(0, 0, 1080, 2400, pixel)
     val black = 0xff000000.toInt()
@@ -39,6 +47,15 @@ internal fun checkWindowGuards() {
         check(!visibleCapture(sdk, pixels, key, 1080, 2260) { _, _ -> black })
         check(visibleCapture(sdk, pixels, key, 1080, 2260, dark) == (sdk >= 34 && !pixels))
         check(!visibleCapture(sdk, pixels, key, 1080, 2259, dark))
+        for (window in listOf(key, keyboard)) for (height in listOf(2400, 2260, 2259)) {
+            var reads = 0
+            val batched = visibleCaptureRows(sdk, pixels, window, 1080, height) { row, y ->
+                reads++
+                for (x in row.indices) row[x] = dark(x, y)
+            }
+            check(batched == visibleCapture(sdk, pixels, window, 1080, height, dark))
+            check(reads <= 64 && (window.ime == null || reads < 64))
+        }
     }
     check(!visible { _, _ -> black })
     check(!visible { _, _ -> -1 })

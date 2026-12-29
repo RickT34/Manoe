@@ -1,5 +1,6 @@
 package io.manoe.agent
 
+import android.view.accessibility.AccessibilityEvent
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
@@ -210,10 +211,53 @@ internal fun evaluateOverlaps(
 internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
                               val bounds: Frame, val ime: Frame?, val window: Frame = bounds)
 
+internal fun invalidatesWindow(type: Int, pkg: String?, id: Int, current: WindowKey?): Boolean {
+    if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
+        type == AccessibilityEvent.TYPE_VIEW_FOCUSED || type == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED ||
+        type == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED) return true
+    return current != null && ((id >= 0 && id != current.id) || (pkg != null && pkg != current.screen.pkg))
+}
+
 internal class ForegroundCheck(val window: WindowKey, val time: Long) {
-    fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..1500L
-    fun reusable(op: String, current: WindowKey, now: Long) =
-        op == "info" && fresh(current, now) && now - time <= 600L
+    @Volatile private var dispatched = false
+    fun onDispatch() { dispatched = true }
+    // Window identity is useful for planning. FLAG_SECURE can change without a window event.
+    fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..8_000L
+    fun reusable(op: String, current: WindowKey, now: Long) = fresh(current, now) && when (op) {
+        "target" -> true
+        "tree" -> !dispatched && now - time <= 1500L
+        "info", "tap", "swipe", "input", "key" -> !dispatched && now - time <= 600L
+        else -> false
+    }
+}
+
+// Accessibility events and screen-off arrive on the main thread while probes run on a worker.
+internal class WindowProofs {
+    @Volatile var generation = 0L
+        private set
+    @Volatile var active: WindowKey? = null
+        private set
+    @Volatile var verified: ForegroundCheck? = null
+        private set
+
+    @Synchronized fun invalidate() {
+        generation++
+        active = null
+        verified = null
+    }
+
+    @Synchronized fun select(key: WindowKey) {
+        requireSafe(key.generation == generation, "not_ready", "window_changed")
+        if (active != key) clearProof()
+        active = key
+    }
+
+    @Synchronized fun record(key: WindowKey, time: Long) {
+        requireSafe(key == active && key.generation == generation, "not_ready", "window_changed")
+        verified = ForegroundCheck(key, time)
+    }
+
+    fun clearProof() { verified = null }
 }
 
 internal fun isSystemUiPackage(pkg: String): Boolean {
@@ -271,9 +315,28 @@ internal fun reconnectDelayMs(attempt: Int, serverDisabled: Boolean = false): Lo
     }
 }
 
-internal fun captureWait(last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
-    val wait = maxOf(0L, last + (if (retry) 600 else 400) - now)
+internal fun captureWait(sdk: Int, last: Long, now: Long, deadline: Long, retry: Boolean): Long? {
+    val interval = when {
+        retry -> 500L
+        sdk >= 34 || last == 0L -> 0L
+        else -> 200L
+    }
+    val wait = maxOf(0L, last + interval - now)
     return wait.takeIf { now + it + 50 < deadline }
+}
+
+// Keep the exact sample grid, including skipped IME rows and window-local coordinates.
+internal inline fun visibleCaptureRows(sdk: Int, pixels: Boolean, key: WindowKey, width: Int, height: Int,
+                                       read: (IntArray, Int) -> Unit): Boolean {
+    var lastRow = -1
+    val row = IntArray(width)
+    return visibleCapture(sdk, pixels, key, width, height) { x, y ->
+        if (y != lastRow) {
+            read(row, y)
+            lastRow = y
+        }
+        row[x]
+    }
 }
 
 // Window captures can be window-local. Only probes may accept that exact geometry.
@@ -426,9 +489,10 @@ internal class Ledger {
 }
 
 internal const val MAX_GESTURE_MS = 10_000
+internal const val MAX_SWIPE_HOLD_MS = 500
 
 internal fun gestureBudget(deadline: Long, now: Long, duration: Int): Long {
-    require(duration in 1..MAX_GESTURE_MS)
+    require(duration in 1..(MAX_GESTURE_MS + MAX_SWIPE_HOLD_MS))
     val remaining = deadline - now
     check(remaining > duration + 100L)
     return minOf(remaining, duration + 1500L)
@@ -458,15 +522,19 @@ internal fun replacement(old: String, start: Int, end: Int, text: String, clear:
     return old.replaceRange(minOf(start, end), maxOf(start, end), text)
 }
 
+private val protectedPackageFragments = arrayOf(
+    "permissioncontroller", "packageinstaller", "systemui", "keyguard", "credential",
+    "authenticator", "password", "securitycenter", "biometric", "keychain", "wallet",
+    "com.google.android.gms", "com.android.vending"
+)
+
 internal fun protectedPackage(pkg: String, policy: SecurityPolicy = SecurityPolicy.BALANCED): Boolean {
     val p = pkg.lowercase()
     if (p == "io.manoe.agent") return true
     if (policy == SecurityPolicy.FULL_ACCESS) return false
     if (policy == SecurityPolicy.BALANCED && isSystemUiPackage(p)) return false
-    return p == "android" || "settings" in p.split('.') ||
-        listOf("permissioncontroller", "packageinstaller", "systemui", "keyguard", "credential",
-            "authenticator", "password", "securitycenter", "biometric", "keychain", "wallet",
-            "com.google.android.gms", "com.android.vending").any { it in p }
+    return p == "android" || p == "settings" || p.startsWith("settings.") ||
+        p.endsWith(".settings") || ".settings." in p || protectedPackageFragments.any { it in p }
 }
 
 internal fun safeDiagnosticPackage(pkg: String): String {
@@ -483,38 +551,30 @@ internal fun safeDiagnosticPackage(pkg: String): String {
 
 internal fun hasAsciiToken(label: String, token: String): Boolean {
     if (label.isEmpty() || token.isEmpty()) return false
-    val parts = mutableListOf<String>()
-    val cur = StringBuilder()
+    var start = 0
     for (i in label.indices) {
         val c = label[i]
-        if (!c.isLetterOrDigit()) {
-            if (cur.isNotEmpty()) {
-                parts.add(cur.toString())
-                cur.setLength(0)
-            }
-            continue
+        val separator = !c.isLetterOrDigit()
+        if (!separator) {
+            if (i == start) continue
+            val prev = label[i - 1]
+            if (prev.isDigit() == c.isDigit() && !(c.isUpperCase() && (prev.isLowerCase() ||
+                    prev.isUpperCase() && i + 1 < label.length && label[i + 1].isLowerCase()))) continue
         }
-        if (cur.isNotEmpty()) {
-            val prev = cur[cur.length - 1]
-            val nextLower = i + 1 < label.length && label[i + 1].isLowerCase()
-            if ((prev.isLowerCase() && c.isUpperCase()) ||
-                (prev.isUpperCase() && c.isUpperCase() && nextLower) ||
-                (prev.isDigit() != c.isDigit())) {
-                parts.add(cur.toString())
-                cur.setLength(0)
-            }
-        }
-        cur.append(c)
+        if (i - start == token.length && label.regionMatches(start, token, 0, token.length, true)) return true
+        start = if (separator) i + 1 else i
     }
-    if (cur.isNotEmpty()) parts.add(cur.toString())
-    return parts.any { it.equals(token, ignoreCase = true) }
+    return label.length - start == token.length && label.regionMatches(start, token, 0, token.length, true)
 }
 
-internal fun sensitive(label: String): Boolean = hasAsciiToken(label, "otp") || listOf(
+private val sensitiveTerms = arrayOf(
     "password", "passcode", "passkey", "credential", "permission", "grantpermissions",
     "biometric", "keyguard", "confirmdevice", "twofactor", "verification code", "one-time code",
     "login", "signin", "sign in", "authorize", "授权请求", "允许访问", "密码", "口令", "验证码", "权限请求", "指纹验证", "安全验证"
-).any { label.contains(it, ignoreCase = true) }
+)
+
+internal fun sensitive(label: String): Boolean = label.isNotEmpty() &&
+    (hasAsciiToken(label, "otp") || sensitiveTerms.any { label.contains(it, ignoreCase = true) })
 
 internal fun isSensitiveInputNode(
     isPassword: Boolean,
@@ -547,10 +607,13 @@ internal fun shouldMaskNodeBounds(
     return nodeBounds.area * 100L <= screenArea * 40L
 }
 
-internal fun explicitSensitiveDialog(label: String): Boolean = listOf(
+private val dialogTerms = arrayOf(
     "grantpermissions", "confirmdevice", "biometric", "keyguard",
     "授权请求", "允许访问", "权限请求", "指纹验证", "安全验证"
-).any { label.contains(it, ignoreCase = true) }
+)
+
+internal fun explicitSensitiveDialog(label: String): Boolean =
+    label.isNotEmpty() && dialogTerms.any { label.contains(it, ignoreCase = true) }
 
 // Shared address space (100.64.0.0/10) used by Tailscale and some carriers.
 internal fun isSharedIpv4(bytes: ByteArray): Boolean =

@@ -159,7 +159,7 @@ internal interface ImageRenderer {
 
 internal object Vision {
     const val LIMIT = 24
-    const val DEFAULT_QUALITY = "tiny"
+    const val DEFAULT_QUALITY = "low"
     const val DEFAULT_TINY_MAX_BYTES = 9500
     const val DEFAULT_SUBTLE_GRID = true
     val PROFILES: Map<String, QualityProfile> = mapOf(
@@ -311,6 +311,23 @@ internal object Vision {
             )
         }
         return results
+    }
+
+    // Small navigation overlays can be the only accessible controls over a game or WebView.
+    fun needsVisualTargets(region: Box, controls: List<UiEngine.ControlSignature>): Boolean {
+        if (controls.isEmpty()) return true
+        if (controls.size > 2 || controls.sumOf { it.box.intersect(region).area } > region.area / 10) return false
+        return controls.all { control ->
+            val item = control.item
+            val flags = item.arrOrNull("flags")?.items.orEmpty()
+            "editable" !in flags && "checkable" !in flags && !item.strOrNull("class_name").orEmpty().endsWith("EditText") &&
+                listOf("text", "description", "hint").all { field ->
+                    when (item.strOrNull(field)?.trim()?.lowercase()) {
+                        null, "", "back", "navigate up", "close", "返回", "向上导航", "关闭" -> true
+                        else -> false
+                    }
+                }
+        }
     }
 
     fun propose(image: PixelImage, region: Box, controls: List<UiEngine.ControlSignature>,
@@ -522,12 +539,9 @@ internal class SnapshotView(
     val sizeH: Int,
     val labels: List<AnnotatedLabel>,
     val ui: SnapshotUi?,
-    val masks: Set<Box> = emptySet()
+    val masks: Set<Box> = emptySet(),
+    val controls: List<UiEngine.ControlSignature> = emptyList()
 ) {
-    val controls = ui?.controls.orEmpty().filter {
-        it.box.centerX in region.left until region.right && it.box.centerY in region.top until region.bottom
-    }.take(UiEngine.TARGET_LIMIT)
-
     fun point(px: Int, py: Int): Pair<Int, Int> {
         if (px !in 0 until sizeW || py !in 0 until sizeH) {
             throw VisionError("pixel_outside_image", "pixel outside image")
@@ -736,14 +750,19 @@ internal class SnapshotStore(
         val masks = parent.masks
         val ui = parent.ui
         if (includeUi == true && ui == null) throw VisionError("snapshot_ui_unavailable")
-        val controls = if (box == parent.region) parent.controls else ui?.controls.orEmpty().filter {
+        val candidates = ui?.controls.orEmpty().filter {
             it.box.centerX in box.left until box.right && it.box.centerY in box.top until box.bottom
-        }.take(UiEngine.TARGET_LIMIT)
-        val drawLabels = annotateView ?: (!grid && controls.isEmpty())
+        }
         val details = if (ui != null && (includeUi ?: (!grid && annotateView != false))) {
-            UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, controls)
+            UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, candidates)
         } else null
-        val effectiveQuality = quality ?: if (controls.isEmpty()) "low" else Vision.DEFAULT_QUALITY
+        // Numbered controls are the leading targets. Keep the same IDs in labels and validation.
+        val count = details?.arrOrNull("targets")?.items?.count { (it as JObj).has("target_id") }
+            ?: UiEngine.TARGET_LIMIT
+        val controls = candidates.take(count)
+        val sparse = Vision.needsVisualTargets(box, controls)
+        val drawLabels = annotateView ?: (!grid && sparse)
+        val effectiveQuality = quality ?: Vision.DEFAULT_QUALITY
         val profile = Vision.PROFILES.getValue(effectiveQuality)
         val tap = if (snapshotId == null) lastTap else null
         val fullBox = Box(0, 0, frame.width, frame.height)
@@ -766,7 +785,7 @@ internal class SnapshotStore(
             throw VisionError("snapshot_expired", "snapshot expired")
         }
         val sid = newId()
-        views[sid] = SnapshotView(frame, state, expiresMs, box, output.width, output.height, labels, ui, masks)
+        views[sid] = SnapshotView(frame, state, expiresMs, box, output.width, output.height, labels, ui, masks, controls)
         while (views.size > CAPACITY || views.values.map { it.frame }.distinct().sumOf { it.width.toLong() * it.height } > MAX_TOTAL_PIXELS) {
             val eldest = views.keys.firstOrNull() ?: break
             views.remove(eldest)
@@ -803,34 +822,40 @@ internal class SnapshotStore(
         view: SnapshotView,
         points: List<Pair<Int, Int>>,
         target: Box? = null,
-        strict: Boolean = true,
+        strict: Boolean = false,
         kind: Char? = null
     ) {
-        val (current, state) = if (kind == 'T') source.captureFrameWithTree() else source.captureFrame()
-        if (state != view.state || current.width != view.frame.width || current.height != view.frame.height ||
-            (strict && Vision.changed(view.frame, current, local = false))
-        ) {
-            throw VisionError("screen_changed", "screen changed")
+        val current = if (strict) {
+            val (image, state) = if (kind == 'T') source.captureFrameWithTree() else source.captureFrame()
+            if (state != view.state || image.width != view.frame.width || image.height != view.frame.height ||
+                Vision.changed(view.frame, image, local = false)) {
+                throw VisionError("screen_changed", "screen changed")
+            }
+            image
+        } else null
+        fun checkDisplay() {
+            val (w, h) = source.windowSize()
+            if (w != view.frame.width || h != view.frame.height || source.displayState() != view.state ||
+                view.expiresMs <= clockMs()) {
+                throw VisionError("expired_snapshot_or_display_changed", "expired snapshot or display changed")
+            }
         }
         if (kind == 'T') {
             val now = runCatching {
-                UiEngine.controls(source.dumpHierarchy().root, current.width, current.height)
-                    .associateBy { it.box }
+                UiEngine.controls(source.dumpHierarchy().root, view.frame.width, view.frame.height)
+                    .firstOrNull { it.box == target }
             }.getOrElse {
                 throw VisionError("cannot_verify_control", "cannot verify control")
             }
-            val matches = view.controls.filter { it.box == target }
-            if (matches.size != 1 || now[matches[0].box]?.signatures != matches[0].signatures) {
+            checkDisplay()
+            if (now == null || now.signatures != view.controls.singleOrNull { it.box == target }?.signatures) {
                 throw VisionError("control_changed", "control changed")
             }
         }
-        val checkPixels = strict || kind == 'V'
-        if (checkPixels && target != null &&
-            Vision.changed(view.frame.crop(target), current.crop(target), local = true)
-        ) {
-            throw VisionError("target_changed", "target changed")
-        }
-        if (checkPixels) {
+        if (current != null) {
+            if (target != null && Vision.changed(view.frame.crop(target), current.crop(target), local = true)) {
+                throw VisionError("target_changed", "target changed")
+            }
             for ((x, y) in points) {
                 val patch = Box(max(0, x - 28), max(0, y - 28), min(current.width, x + 29), min(current.height, y + 29))
                 if (Vision.changed(view.frame.crop(patch), current.crop(patch), local = true)) {
@@ -838,10 +863,7 @@ internal class SnapshotStore(
                 }
             }
         }
-        val (w, h) = source.windowSize()
-        if (w != current.width || h != current.height || source.displayState() != view.state || view.expiresMs <= clockMs()) {
-            throw VisionError("expired_snapshot_or_display_changed", "expired snapshot or display changed")
-        }
+        if (kind != 'T' || strict) checkDisplay()
     }
 
     fun resolve(
@@ -876,7 +898,7 @@ internal class SnapshotStore(
             resolved = points.map { (x, y) -> view.point(x, y) }
         }
         val checks = ArrayList(resolved)
-        if (resolved.size == 2) {
+        if (strictSnapshot && resolved.size == 2) {
             val (x, y) = resolved[0]
             val (tx, ty) = resolved[1]
             for (i in 1..3) {

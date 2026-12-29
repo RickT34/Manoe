@@ -39,6 +39,15 @@ async def verify_mcp(port: int, token: str) -> None:
                 "find", "wait_for", "app", "click", "swipe", "input_text", "key", "batch",
             }
             assert names == expected, f"unexpected tools: {names}"
+            assert all("remember" not in t.inputSchema["properties"] for t in tools.tools)
+            click = next(t for t in tools.tools if t.name == "click")
+            assert "optional visual correction" in click.description
+            for tool in tools.tools:
+                props = tool.inputSchema["properties"]
+                if "quality" in props:
+                    assert props["quality"]["default"] == "low"
+                if "observe" in props:
+                    assert props["wait_ms"]["default"] == 300
             batch_props = next(t for t in tools.tools if t.name == "batch").inputSchema["properties"]
             assert batch_props["native_sequence"]["default"] is True
             assert batch_props["steps"]["items"]["properties"]["interval_ms"]["default"] == 0
@@ -62,8 +71,10 @@ async def verify_mcp(port: int, token: str) -> None:
             clean = await session.call_tool("screenshot", {})
             assert not clean.isError and "labels" not in clean.structuredContent
             original = clean.structuredContent
+            assert original["size"] == [432, 768]
             target = original["ui"]["targets"][0]["target_id"]
             assert target == "T01"
+            assert original["ui"]["targets"][0]["center"] == [300, 260]
             shot = await session.call_tool(
                 "screenshot", {"snapshot_id": original["snapshot_id"], "annotate": True, "grid": True, "include_ui": True}
             )
@@ -79,6 +90,7 @@ async def verify_mcp(port: int, token: str) -> None:
             assert not numbered.isError and "labels" not in numbered.structuredContent
             assert numbered.structuredContent["ui"]["targets"][0]["target_id"] == "T01"
             assert numbered.structuredContent["snapshot_id"] != original["snapshot_id"]
+            assert numbered.structuredContent["size"] == original["size"]
 
             clicked = await session.call_tool("click", {"selector": {"label": "计算"}, "observe": "screenshot"})
             assert not clicked.isError
@@ -145,7 +157,7 @@ fun main(args: Array<String>) {
         override fun capturePixelImage(deadlineMs: Long) = PixelImage(1080, 1920, IntArray(1080 * 1920) { 0xff203040.toInt() }) to mkInfo()
         override fun apps(deadlineMs: Long) = listOf("com.example.sdk" to "SDK Demo")
         override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {}
-        override fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {}
+        override fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) {}
         override fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long) {}
         override fun key(keyName: String, deadlineMs: Long) { if (keyName == "home") pkg = "com.android.launcher3" }
         override fun openApp(pkg: String, deadlineMs: Long) { this.pkg = pkg }

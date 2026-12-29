@@ -125,7 +125,7 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-By default, `screenshot()` returns a clean image and a compact UI tree. An agent can tap a `target_id` from `ui.targets` even when no labels are drawn. Manoe automatically tries visual annotation when the current region has no actionable controls.
+By default, `screenshot()` returns an image and a compact UI tree. An agent can tap a `target_id` from `ui.targets` or use native center coordinates in `batch`. Manoe tries visual annotation when the region has no actionable controls or only one or two small navigation buttons or unlabeled icons.
 
 <div align="center">
   <img src="docs/assets/page-targeting-en.png" alt="Stopwatch screen, optional labels identifying Start as T06, and the running stopwatch" width="100%">
@@ -133,7 +133,7 @@ By default, `screenshot()` returns a clean image and a compact UI tree. An agent
   <sub>Redroid 15 stopwatch. The middle image redraws the app labels and omits system bar labels. Start is T06 in both views of this snapshot. IDs may change on a new capture.</sub>
 </div>
 
-- **Optional labels**. Pass an existing `snapshot_id` and `annotate=true` to draw controls (T) and visual candidates (V) on the saved frame. The two sets use independent IDs. Manoe checks control identity or local pixels before tapping. Set `annotate=false` to suppress labels.
+- **Optional labels**. Pass an existing `snapshot_id` and `annotate=true` to draw controls (T) and visual candidates (V) on the saved frame. The two sets use independent IDs. Manoe checks T control identity and tolerates animations on V targets by default. Use `strict_snapshot=true` for extra pixel checks or `annotate=false` to suppress labels.
 - **Explicit zoom**. Cropping requires a `region`. Specify a target ID, image coordinates or a tile such as `R05` for the center of the 3×3 grid.
 - **Normalized Coordinate Grid (`grid=true` + `coord_space="norm1000"`)**: Millisecond-fast 0–1000 ruler without needing a UI tree, ideal for pure canvas games and single-round-trip `batch` sequences.
 - **Drift Protection & Stability Wait (`wait_stable=true`)**: Verifies foreground and rotation before snapshot taps, waits for animations to settle, and uses adaptive lightweight JPEG compression by default (pass `quality="low"|"standard"|"high"|"original"` whenever higher detail is needed).

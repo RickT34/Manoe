@@ -156,8 +156,29 @@ internal data class DeviceInfoSnapshot(
 }
 
 internal data class TouchStroke(
-    val x: Int, val y: Int, val endX: Int, val endY: Int, val duration: Int, val start: Int = 0
-)
+    val x: Int, val y: Int, val endX: Int, val endY: Int, val duration: Int, val start: Int = 0,
+    val holdMs: Int = 0
+) {
+    // A stationary pointer may produce no MOVE events. Reserve the final pixel
+    // for a slow continuation so velocity trackers actually see the stop.
+    fun slowTail(): TouchStroke? {
+        if (holdMs == 0) return null
+        val dx = endX - x
+        val dy = endY - y
+        val span = max(kotlin.math.abs(dx), kotlin.math.abs(dy))
+        if (span < 2) return null
+        return TouchStroke(endX - (dx.toDouble() / span).roundToInt(),
+            endY - (dy.toDouble() / span).roundToInt(), endX, endY, holdMs)
+    }
+}
+
+private const val DEFAULT_SWIPE_HOLD_MS = 120
+
+private fun JObj.swipeHold(defaultMs: Int): Int {
+    val hold = intOrNull("hold_ms") ?: defaultMs
+    require(hold in 0..MAX_SWIPE_HOLD_MS) { "hold_ms must be 0..$MAX_SWIPE_HOLD_MS" }
+    return hold
+}
 
 internal data class CapturedFrame(val image: PixelImage, val info: DeviceInfoSnapshot, val xml: String? = null)
 
@@ -166,6 +187,9 @@ internal interface DeviceBackend {
     fun isAccessibilityReady(): Boolean
     fun deviceMetadata(): DeviceMeta
     fun info(deadlineMs: Long): DeviceInfoSnapshot
+    // Internal geometry for planning only. The backend must check safety again at dispatch.
+    fun actionTarget(deadlineMs: Long): DeviceInfoSnapshot = info(deadlineMs)
+    fun dashboardFocused(): Boolean = false
     fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot>
     fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot>
     fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
@@ -174,7 +198,8 @@ internal interface DeviceBackend {
     }
     fun apps(deadlineMs: Long): List<Pair<String, String>>
     fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
-    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
+    fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) =
+        gesture(listOf(stroke), expected, deadlineMs) {}
     fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
         throw McpToolError("unsupported_agent_capability")
     }
@@ -215,6 +240,7 @@ internal class McpEngine(
     companion object {
         const val VERSION = "0.8.0"
         const val DEVICE_ID = "local"
+        private const val OBSERVE_WAIT_MS = 300
         private val DYNAMIC_TEXT_RE = Regex("^[\\d:.,%/\\-\\s]+$")
         private val KEY_PATTERN = Regex("^[a-z0-9_]{1,48}$")
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
@@ -340,30 +366,13 @@ internal class McpEngine(
                 }
             }
         } catch (e: McpToolError) {
-            if (name == "input_text") {
-                val data = jObj("ok" to false, "code" to e.code, "retry" to false)
-                jObj(
-                    "isError" to true,
-                    "structuredContent" to data,
-                    "content" to jArr(jObj("type" to "text", "text" to e.code))
-                )
-            } else {
-                toolErrorResult(e.code, e.message ?: e.code)
-            }
+            if (name == "input_text") inputError(e.code, e.message?.removePrefix("${e.code} (")?.removeSuffix(")"))
+            else toolErrorResult(e.code, e.message ?: e.code)
         } catch (e: Rejected) {
             val code = if (!e.detail.isNullOrEmpty()) "${e.code} (${e.detail})" else e.code
-            if (name == "input_text") {
-                val data = jObj("ok" to false, "code" to e.code, "retry" to false)
-                jObj(
-                    "isError" to true,
-                    "structuredContent" to data,
-                    "content" to jArr(jObj("type" to "text", "text" to e.code))
-                )
-            } else {
-                toolErrorResult(e.code, code)
-            }
+            if (name == "input_text") inputError(e.code, e.detail) else toolErrorResult(e.code, code)
         } catch (e: UiEngineError) {
-            toolErrorResult(e.code, e.code)
+            toolErrorResult(e.code, e.message ?: e.code)
         } catch (e: VisionError) {
             toolErrorResult(e.code, e.code)
         } catch (e: IllegalArgumentException) {
@@ -371,6 +380,14 @@ internal class McpEngine(
         } catch (e: Exception) {
             toolErrorResult("internal_error", e.message ?: "internal_error")
         }
+    }
+
+    private fun inputError(code: String, detail: String?): JObj {
+        val safe = detail?.takeIf { it in setOf("no_input_focus", "editor_not_ready", "focus_changed",
+            "unknown_selection_use_clear", "set_text_rejected", "password_field") }
+        val result = toolErrorResult(code, if (safe != null) "$code ($safe)" else code)
+        result.objOrNull("structuredContent")!!.put("retry", false)
+        return result
     }
 
     private fun toolErrorResult(code: String, text: String): JObj = jObj(
@@ -498,7 +515,7 @@ internal class McpEngine(
             val device = backend.deviceMetadata()
             require(region.right <= device.width && region.bottom <= device.height) { "observe_region outside screen" }
         }
-        val waitMs = args.intOrNull("wait_ms") ?: 500
+        val waitMs = args.intOrNull("wait_ms") ?: OBSERVE_WAIT_MS
         if (waitMs !in 0..5000) throw IllegalArgumentException("wait_ms must be 0..5000")
         val quality = parseQuality(args)
         if (observe == "none") return null
@@ -527,8 +544,8 @@ internal class McpEngine(
         val waitStable: Boolean
     )
 
-    private fun makeSource(deadlineMs: Long): SnapshotSource = object : SnapshotSource {
-        private var cached: DeviceInfoSnapshot? = null
+    private fun makeSource(deadlineMs: Long, initial: DeviceInfoSnapshot? = null): SnapshotSource = object : SnapshotSource {
+        private var cached: DeviceInfoSnapshot? = initial
         private var capturedTree: String? = null
 
         private fun currentInfo(): DeviceInfoSnapshot =
@@ -891,18 +908,19 @@ internal class McpEngine(
                     pkg!!
                 }
                 if (!packagePattern.matches(targetPkg)) throw McpToolError("invalid_package")
-                val info = backend.info(deadline)
-                if (targetPkg in BLOCKED_PACKAGES && info.policy != SecurityPolicy.FULL_ACCESS.wire) {
+                val policy = backend.deviceMetadata().policy
+                if (protectedPackage(targetPkg, policy) ||
+                    targetPkg in BLOCKED_PACKAGES && policy != SecurityPolicy.FULL_ACCESS) {
                     throw McpToolError("invalid_package")
                 }
+                val fromDashboard = backend.dashboardFocused()
                 snapshots.clear()
                 onVisualEvent(VisualEvent.Action("打开应用", name ?: targetPkg.substringAfterLast('.')))
                 backend.openApp(targetPkg, deadline)
                 val baseRes = jObj("ok" to true, "package" to targetPkg)
-                if (obs == null && info.effectivePkg == "io.manoe.agent") {
+                if (obs == null && fromDashboard) {
                     sleeper(350L)
-                    val after = runCatching { backend.info(clockMs() + 3_000L) }.getOrNull()
-                    if (after != null && after.protectedDetail == "package=io.manoe.agent") {
+                    if (backend.dashboardFocused()) {
                         baseRes.put("launch_unverified", true)
                         baseRes.put("hint", "Foreground is still Manoe; on Xiaomi/OPPO/vivo please grant 'Display pop-up windows while running in the background' or press key('home') first.")
                     }
@@ -927,7 +945,7 @@ internal class McpEngine(
     }
 
     private fun requireActiveTargetScreen(deadlineMs: Long): DeviceInfoSnapshot {
-        val info = backend.info(deadlineMs)
+        val info = backend.actionTarget(deadlineMs)
         if (info.foregroundProtected) throw protectedError(info)
         return info
     }
@@ -987,14 +1005,14 @@ internal class McpEngine(
             point = if (coordSpace == "norm1000") {
                 normalizePoint(x, y, info.width, info.height, "norm1000")
             } else if (snapshotId != null) {
-                snapshots.resolve(makeSource(deadline), listOf(x to y), snapshotId, null, strictSnapshot)[0]
+                snapshots.resolve(makeSource(deadline, info), listOf(x to y), snapshotId, null, strictSnapshot)[0]
             } else {
                 normalizePoint(x, y, info.width, info.height, "native")
             }
         } else if (x == null && y == null && targetId != null && snapshotId != null) {
             val info = requireActiveTargetScreen(deadline)
             expected = info.toTargetScreen()
-            point = snapshots.resolve(makeSource(deadline), emptyList(), snapshotId, targetId, strictSnapshot)[0]
+            point = snapshots.resolve(makeSource(deadline, info), emptyList(), snapshotId, targetId, strictSnapshot)[0]
             visualLabel = targetId
         } else {
             throw IllegalArgumentException("choose exactly one complete click mode")
@@ -1028,6 +1046,7 @@ internal class McpEngine(
         val direction = args.strOrNull("direction")
         val distance = args.intOrNull("distance")
         val drag = args.boolOrNull("drag") ?: false
+        val holdMs = args.swipeHold(if (drag) 0 else DEFAULT_SWIPE_HOLD_MS)
         val scrollToObj = args.objOrNull("scroll_to")
         val maxSwipes = args.intOrNull("max_swipes") ?: 4
         if (maxSwipes !in 1..8) throw IllegalArgumentException("max_swipes must be 1..8")
@@ -1078,7 +1097,7 @@ internal class McpEngine(
                     normalizePoint(x2, y2, info.width, info.height, "norm1000")
                 )
             } else {
-                snapshots.resolve(makeSource(deadline), listOf(x1 to y1, x2 to y2), snapshotId, null, strictSnapshot)
+                snapshots.resolve(makeSource(deadline, info), listOf(x1 to y1, x2 to y2), snapshotId, null, strictSnapshot)
             }
             first = pts[0]
             last = pts[1]
@@ -1092,10 +1111,14 @@ internal class McpEngine(
             else -> ""
         }
         val durationMs = max(10, min(10_000, (durationSec * 1000.0).roundToInt()))
-        if (scrollSelector == null) {
+        val stroke = TouchStroke(first.first, first.second, last.first, last.second, durationMs, holdMs = holdMs)
+        fun swipeOnce() {
             snapshots.clear()
             onVisualEvent(VisualEvent.Swipe(first.first, first.second, last.first, last.second, swipeLabel))
-            backend.swipe(first.first, first.second, last.first, last.second, durationMs, expected, deadline)
+            backend.swipe(stroke, expected, deadline)
+        }
+        if (scrollSelector == null) {
+            swipeOnce()
             return observeAfterAction(jObj("ok" to true), obs)
         }
 
@@ -1128,11 +1151,9 @@ internal class McpEngine(
                 val res = jObj("ok" to true, "found" to false, "swipes" to count)
                 return observeAfterAction(res, obs)
             }
-            snapshots.clear()
-            onVisualEvent(VisualEvent.Swipe(first.first, first.second, last.first, last.second, swipeLabel))
-            backend.swipe(first.first, first.second, last.first, last.second, durationMs, expected, deadline)
+            swipeOnce()
             previousSig = sig
-            sleeper(350L)
+            sleeper((350L - holdMs).coerceAtLeast(100L))
         }
         return observeAfterAction(jObj("ok" to true, "found" to false, "swipes" to maxSwipes), obs)
     }
@@ -1208,11 +1229,14 @@ internal class McpEngine(
         val (tx, ty) = if (tap) x to y else point("2")
         val duration = step.intOrNull("duration_ms") ?: if (tap) 80 else 300
         require(duration in 1..5000) { "duration_ms must be 1..5000" }
-        return TouchStroke(x, y, tx, ty, duration)
+        return TouchStroke(x, y, tx, ty, duration, holdMs = step.swipeHold(0))
     }
 
     private fun parseBatchStep(step: JObj, screen: TargetScreen): BatchStep {
         val action = step.str("action")
+        require(!step.has("hold_ms") || action == "swipe" || action == "repeat_swipe") {
+            "hold_ms requires swipe or repeat_swipe"
+        }
         val repeated = action == "repeat_tap" || action == "repeat_swipe"
         require(repeated || (!step.has("count") && !step.has("interval_ms") && !step.has("until"))) {
             "count, interval_ms and until require a repeat action"
@@ -1231,6 +1255,7 @@ internal class McpEngine(
                 val strokes = fingers.items.map {
                     val f = it as? JObj ?: throw IllegalArgumentException("invalid finger")
                     require(f.str("action") in setOf("tap", "swipe")) { "finger requires tap or swipe" }
+                    require(!f.has("hold_ms")) { "parallel fingers do not support hold_ms" }
                     parseStroke(f, screen)
                 }
                 return BatchStep(action, step, strokes)
@@ -1258,6 +1283,7 @@ internal class McpEngine(
 
     private fun MutableList<TouchStroke>.appendStroke(next: TouchStroke, interval: Int = 0): Boolean {
         val previous = last()
+        if (previous.holdMs != 0 || next.holdMs != 0) return false
         // Distinct timestamps keep ACTION_UP and the next ACTION_DOWN separate.
         val start = previous.start + previous.duration + max(1, interval)
         if (start + next.duration > MAX_GESTURE_MS) return false
@@ -1305,7 +1331,7 @@ internal class McpEngine(
             when {
                 paths.size > 1 -> backend.gesture(paths, expected, deadline, ::active)
                 p.x == p.endX && p.y == p.endY -> backend.tap(p.x, p.y, p.duration, expected, deadline)
-                else -> backend.swipe(p.x, p.y, p.endX, p.endY, p.duration, expected, deadline)
+                else -> backend.swipe(p, expected, deadline)
             }
             touches += paths.size
         }
@@ -1402,7 +1428,7 @@ internal class McpEngine(
         ),
         "swipe" to setOf(
             "device_id", "x1", "y1", "x2", "y2", "duration", "snapshot_id", "observe", "quality",
-            "wait_ms", "strict_snapshot", "direction", "distance", "drag", "scroll_to", "max_swipes",
+            "wait_ms", "strict_snapshot", "direction", "distance", "drag", "scroll_to", "max_swipes", "hold_ms",
             "include_ui", "coord_space", "wait_stable"
         ),
         "input_text" to setOf(
@@ -1435,15 +1461,16 @@ internal class McpEngine(
 
     private fun qualityProp() = "quality" to jObj(
         "type" to "string", "enum" to jArr("tiny", "low", "standard", "high", "original"),
-        "description" to "Omit for tiny with UI controls or low on control-free screens."
+        "default" to Vision.DEFAULT_QUALITY,
+        "description" to "Default low: 768px long edge, JPEG Q70. Use tiny for a smaller payload."
     )
 
     private fun observeProps(): List<Pair<String, JObj>> = listOf(
         "observe_region" to regionSchema(),
         "observe" to jObj("type" to "string", "enum" to jArr("none", "screenshot", "annotated", "grid"), "default" to "none",
-            "description" to "screenshot: clean image with UI targets, auto-label if none. annotated: force labels. grid: coordinate ruler."),
+            "description" to "screenshot: UI targets and automatic labels for sparse screens. annotated: force labels. grid: coordinate ruler."),
         qualityProp(),
-        "wait_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to 500),
+        "wait_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to OBSERVE_WAIT_MS),
         "include_ui" to jObj("type" to "boolean", "description" to "Include UI targets (automatic for screenshot and annotated)."),
         "wait_stable" to jObj("type" to "boolean", "default" to false)
     )
@@ -1479,6 +1506,8 @@ internal class McpEngine(
                     "repeat_tap", "repeat_swipe", "parallel", "wait_change", "wait_stable")),
                 "count" to jObj("type" to "integer", "minimum" to 1, "maximum" to 20),
                 "interval_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to 5000, "default" to 0),
+                "hold_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to MAX_SWIPE_HOLD_MS,
+                    "description" to "swipe/repeat_swipe only. Default 0 for combos. Use 120 to reduce inertia between scrolls."),
                 "until" to selectorSchema(),
                 "region" to regionSchema(),
                 "timeout_ms" to jObj("type" to "integer", "minimum" to 1, "maximum" to 15000),
@@ -1516,7 +1545,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "screenshot",
-                "Clean image + snapshot_id + ui.targets with clickable T IDs. Auto-label only without controls. Reuse snapshot_id to annotate or crop the same image. V=visual. grid=true adds a 0-1000 ruler.",
+                "Image + snapshot_id + ui.targets with native centers and clickable T IDs. Sparse screens may get visual V labels. Reuse snapshot_id to annotate or crop. grid=true adds a 0-1000 ruler.",
                 props(
                     devId,
                     qualityProp(),
@@ -1560,7 +1589,7 @@ internal class McpEngine(
             ),
             toolDef(
                 "click",
-                "Tap, long-press or double-tap a unique selector/xpath, snapshot_id + target_id (T from ui.targets even if undrawn, or V from labels), or x,y coordinates (native, snapshot, or norm1000). Observe the magenta tap marker and check no_visual_change against the previous screenshot.",
+                "Tap, long-press or double-tap by selector/xpath, snapshot_id + target_id (T from ui.targets or V from labels), or x,y (native, snapshot, norm1000). Resolve ambiguous selectors with the returned index. For optional visual correction, observe='screenshot' may show a magenta marker and no_visual_change.",
                 withObs(
                     devId,
                     "x" to pixel, "y" to pixel,
@@ -1568,7 +1597,8 @@ internal class McpEngine(
                     "xpath" to jObj("type" to "string"),
                     "target_id" to jObj("type" to "string"),
                     "snapshot_id" to jObj("type" to "string"),
-                    "strict_snapshot" to jObj("type" to "boolean", "default" to false),
+                    "strict_snapshot" to jObj("type" to "boolean", "default" to false,
+                        "description" to "Recapture and compare pixels before tapping. Off by default, including V targets."),
                     "gesture" to jObj("type" to "string", "enum" to jArr("tap", "long", "double"), "default" to "tap"),
                     "hold_ms" to jObj("type" to "integer", "minimum" to 500, "maximum" to 5000, "default" to 800),
                     coordSpace
@@ -1581,8 +1611,11 @@ internal class McpEngine(
                     devId,
                     "x1" to pixel, "y1" to pixel, "x2" to pixel, "y2" to pixel,
                     "duration" to jObj("type" to "number", "exclusiveMinimum" to 0, "maximum" to 10, "default" to 0.5),
+                    "hold_ms" to jObj("type" to "integer", "minimum" to 0, "maximum" to MAX_SWIPE_HOLD_MS,
+                        "description" to "Extra slowdown before release to limit inertia. Default 120 ms (0 for drag). Use 0 for a fling."),
                     "snapshot_id" to jObj("type" to "string"),
-                    "strict_snapshot" to jObj("type" to "boolean", "default" to false),
+                    "strict_snapshot" to jObj("type" to "boolean", "default" to false,
+                        "description" to "Recapture and compare pixels along the swipe path."),
                     "direction" to jObj("type" to "string", "enum" to jArr("up", "down", "left", "right")),
                     "distance" to jObj("type" to "integer", "minimum" to 1, "maximum" to 65535),
                     "drag" to jObj("type" to "boolean", "default" to false),

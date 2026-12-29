@@ -125,7 +125,7 @@
 
 ## 🎯 精准页面定位
 
-`screenshot()` 默认返回原图和精简控件树。Agent 从 `ui.targets` 读取 `target_id` 就能点击，画面上无需绘制编号。如果当前区域没有可操作控件，Manoe 会自动尝试视觉标注。
+`screenshot()` 默认返回截图和精简控件树。Agent 可直接点击 `ui.targets` 里的 `target_id`，也可用控件中心的原生坐标执行 `batch`。当区域内没有可操作控件，或只有一两个小型导航按钮、无文字图标时，Manoe 会自动尝试视觉标注。
 
 <div align="center">
   <img src="docs/assets/page-targeting.png" alt="系统秒表原图、可选标注的 T06 启动键和秒表计时结果" width="100%">
@@ -133,7 +133,7 @@
   <sub>Redroid 15 系统秒表。中图按识别结果重绘应用内标签，省略系统栏标签。原图和补标图的启动键都是 T06，新截图的编号可能变化。</sub>
 </div>
 
-- **按需标注**。传入已有 `snapshot_id` 和 `annotate=true` 即可在原快照上标出控件（T）和视觉候选（V），两类独立编号。点击前会校验控件身份或局部像素。`annotate=false` 关闭标注。
+- **按需标注**。传入已有 `snapshot_id` 和 `annotate=true` 即可在原快照上标出控件（T）和视觉候选（V），两类独立编号。点击 T 时会校验控件身份。V 默认允许动画变化，传入 `strict_snapshot=true` 可额外校验像素。`annotate=false` 关闭标注。
 - **按需放大**。仅传入 `region` 时裁剪。可指定目标编号、图像坐标框或九宫格区域（如中间的 `R05`）。
 - **纯画布坐标网格（`grid=true` + `coord_space="norm1000"`）**：不依赖 UI 树、毫秒级叠加 0–1000 归一化坐标标尺，跨分辨率通用，配合 `batch` 一次下发多步点击/滑动/等待，流畅操控小游戏与复杂画布。
 - **防漂移校验 + 画面稳定等待（`wait_stable=true`）**：快照点击前校验前台与旋转未变化；自动等待动画稳定后再回图，默认提供自适应轻量化截屏（需要更高清晰度时随时可显式传入 `quality="low"|"standard"|"high"|"original"`）。

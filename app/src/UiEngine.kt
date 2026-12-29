@@ -364,12 +364,15 @@ internal object UiEngine {
         return item
     }
 
-    private fun actionable(node: UiNode, region: Box): Boolean {
-        val b = node.bounds
-        return visible(node) && node.attr("enabled") != "false" && node.attr("password") != "true" &&
-            b.centerX in region.left until region.right && b.centerY in region.top until region.bottom &&
+    private fun interactive(node: UiNode): Boolean =
+        node.attr("enabled") != "false" && node.attr("password") != "true" &&
             (node.attr("clickable") == "true" || node.attr("checkable") == "true" ||
                 node.attr("long-clickable") == "true" || node.attr("editable") == "true")
+
+    private fun actionable(node: UiNode, region: Box): Boolean {
+        val b = node.bounds
+        return visible(node) && interactive(node) &&
+            b.centerX in region.left until region.right && b.centerY in region.top until region.bottom
     }
 
     const val TARGET_LIMIT = 80
@@ -402,12 +405,10 @@ internal object UiEngine {
                 else -> labeledOnly.add(item)
             }
         }
-        val targets = ArrayList<JObj>(interactiveLabeled.size + interactiveOnly.size + labeledOnly.size).apply {
-            controls?.forEach { add(it.item) }
-            addAll(interactiveLabeled)
-            addAll(interactiveOnly)
-            addAll(labeledOnly)
-        }
+        val total = controls.orEmpty().size + interactiveLabeled.size + interactiveOnly.size + labeledOnly.size
+        val actionLimit = TARGET_LIMIT - minOf(15, labeledOnly.size)
+        val targets = (controls.orEmpty().asSequence().map { it.item } + interactiveLabeled + interactiveOnly)
+            .take(actionLimit).plus(labeledOnly).take(TARGET_LIMIT).toList()
         val hasDialog = visibleNodes.any { n ->
             n.attr("class").orEmpty().contains("dialog", ignoreCase = true) ||
                 n.attr("resource-id").orEmpty().endsWith("/alertTitle")
@@ -418,8 +419,8 @@ internal object UiEngine {
             "keyboard" to keyboard,
             "dialog" to hasDialog,
             "focus" to focused?.let(::compact),
-            "targets" to jArrFromList(targets.take(TARGET_LIMIT)),
-            "truncated" to (targets.size > TARGET_LIMIT)
+            "targets" to jArrFromList(targets),
+            "truncated" to (total > TARGET_LIMIT)
         )
     }
 
@@ -476,9 +477,18 @@ internal object UiEngine {
     fun singleNode(tree: ParsedHierarchy, selector: SelectorSpec? = null, xpath: String? = null): UiNode {
         val found = match(tree, selector, xpath)
         if (found.size != 1) {
+            if (selector != null) found.singleOrNull(::interactive)?.let { return it }
+            val candidates = found.take(4).mapIndexed { index, node ->
+                val label = if (node.attr("password") == "true") "[redacted]" else
+                    listOf("text", "content-desc", "hint", "hintText").firstNotNullOfOrNull {
+                        node.attr(it)?.takeIf(String::isNotBlank)
+                    }.orEmpty().take(40)
+                val cls = node.attr("class").orEmpty().take(80)
+                "index=$index class_name=$cls label=${JsonCodec.stringify(label)} @${node.bounds.centerJson()}"
+            }
             throw UiEngineError(
                 "ambiguous_or_missing_target",
-                "expected one visible target; specify selector.index or indexed XPath"
+                "matched=${found.size} ${candidates.joinToString(" | ")}. Specify selector.index or indexed XPath"
             )
         }
         if (found[0].attr("enabled") == "false") {
@@ -502,10 +512,20 @@ internal object UiEngine {
         "clickable", "checkable", "long-clickable", "checked", "selected", "editable", "enabled", "password", "hint"
     )
 
+    private val counter = Regex("^[\\d:.,%/\\-\\s]+$")
+
     private fun subtreeDigest(node: UiNode): String {
         val text = buildString {
             for (child in node.iter()) {
-                for (key in SIG_KEYS) append(child.attr(key).orEmpty()).append('\u001f')
+                append(child.children.size).append('\u001f')
+                for (key in SIG_KEYS) {
+                    val value = child.attr(key).orEmpty()
+                    // Numeric button labels are identities. Ignore counters on passive children and clocks.
+                    val dynamic = (key == "text" || key == "content-desc") &&
+                        (child !== node && !interactive(child) || ':' in value || '%' in value) &&
+                        counter.matches(value)
+                    append(if (dynamic) "<counter>" else value).append('\u001f')
+                }
                 append('\u001e')
             }
         }
@@ -530,9 +550,11 @@ internal object UiEngine {
             if (clipped.area <= 0 || clipped.area > maxArea) continue
             val item = compact(node).put("bounds", clipped.toJsonArray()).put("center", clipped.centerJson())
             if (!item.has("text") && !item.has("description") && !item.has("hint")) {
-                node.iter().drop(1).filter { visible(it) && it.attr("password") != "true" }
-                    .mapNotNull { it.attr("text")?.ifBlank { null } ?: it.attr("content-desc")?.ifBlank { null } }
-                    .firstOrNull()?.let { item.put("description", it.take(160)) }
+                val labels = node.iter().drop(1).filter { visible(it) && it.attr("password") != "true" }
+                    .mapNotNull { it.attr("text")?.ifBlank { null } ?: it.attr("content-desc") }
+                    .map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(4)
+                    .joinToString(" | ").take(160)
+                if (labels.isNotEmpty()) item.put("description", labels)
             }
             if (clipped !in items || item.has("text") || item.has("description")) items[clipped] = item
             grouped.getOrPut(clipped) { ArrayList() }.add(node)

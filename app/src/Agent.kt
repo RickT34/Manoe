@@ -187,6 +187,7 @@ class Agent : Application() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
                     Intent.ACTION_SCREEN_OFF -> {
+                        bridge?.invalidateWindow()
                         dismissReview?.invoke()
                         if (!config.keepOnLock && running) {
                             stop("屏幕已关闭，MCP 服务已暂停。", userInitiated = false)
@@ -825,6 +826,7 @@ class Agent : Application() {
         )
 
         override fun isAccessibilityReady(): Boolean = bridge != null
+        override fun dashboardFocused() = this@Agent.dashboardFocused
 
         override fun deviceMetadata(): DeviceMeta {
             val b = bridge
@@ -839,10 +841,13 @@ class Agent : Application() {
             )
         }
 
-        override fun info(deadlineMs: Long): DeviceInfoSnapshot {
+        override fun info(deadlineMs: Long) = readInfo("info", deadlineMs)
+        override fun actionTarget(deadlineMs: Long) = readInfo("target", deadlineMs)
+
+        private fun readInfo(op: String, deadlineMs: Long): DeviceInfoSnapshot {
             val service = activeBridge()
             val d = toElapsedDeadline(deadlineMs)
-            val res = service.execute("info", JSONObject(), d) { checkLive(service, d) }
+            val res = service.execute(op, JSONObject(), d) { checkLive(service, d) }
             return parseInfoObj(res)
         }
 
@@ -892,18 +897,6 @@ class Agent : Application() {
             val d = toElapsedDeadline(deadlineMs)
             val args = json("expected" to expectedJson(expected), "x" to x, "y" to y, "duration_ms" to durationMs)
             service.execute("tap", args, d) { checkLive(service, d) }
-        }
-
-        override fun swipe(
-            x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long
-        ) {
-            val service = activeBridge()
-            val d = toElapsedDeadline(deadlineMs)
-            val args = json(
-                "expected" to expectedJson(expected),
-                "x1" to x1, "y1" to y1, "x2" to x2, "y2" to y2, "duration_ms" to durationMs
-            )
-            service.execute("swipe", args, d) { checkLive(service, d) }
         }
 
         override fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
