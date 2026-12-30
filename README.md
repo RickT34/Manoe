@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.1-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放MCP 内核** 全部打包进了一个 **~2.4 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
 
 - **🤖 独立 AI 执行 + 实时屏幕可视化**：填入任意 OpenAI 兼容模型 API，直接在手机首页下达自然语言任务；执行时实时展示思考摘要与操作。
-- **🔌 精简而强大的MCP 内核**：内置与外部共用 `act`、`ask_user` 两个工具，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
+- **🔌 精简而强大的MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
 - **🎯 端侧融合视觉补全技术**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、密集画面 3×3 分区（`R`）等（详见 [精准页面定位](#-精准页面定位)）。
 - **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置 两档安全策略（`balanced` / `full-access`）。
 
@@ -69,7 +69,7 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–15）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.1.apk` 安装到手机；
+- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.2.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -125,9 +125,9 @@
 
 ## 🎯 精准页面定位
 
-内置 Agent 和外部 MCP 共用 `act` 和 `ask_user`。调用 `act` 并传入 `{"steps":[]}` 观察页面。如果当前控件编号是 T06，可传入 `{"steps":[{"tap":"T06"}]}` 点击并自动观察。外部客户端需保留初始化返回的会话 ID。
+内置 Agent 和外部 MCP 共用 `device`、`app`、`act` 和 `ask_user`。用 `app({"action":"open","name":"微信"})` 打开应用并观察，用 `device({})` 查看设备状态。调用 `act` 并传入 `{"steps":[]}` 观察页面。如果当前控件编号是 T06，可传入 `{"steps":[{"tap":"T06"}]}` 点击并自动观察。外部客户端需保留初始化返回的会话 ID。
 
-坐标以最近截图为准。需要标注时传入 `{"steps":[],"observe":{"annotate":true}}`。外部端调用 `ask_user` 后应展示消息，等待用户完成操作再继续。详见[工具参考](docs/mcp-tools.md)。
+可批量执行多个手势，放大后仍按最近全屏截图的坐标操作。纯视觉页面默认绘制标注和标尺，可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。外部端调用 `ask_user` 后应展示消息，等待用户完成操作再继续。详见[工具参考](docs/mcp-tools.md)。
 
 ## 🔧 开发者文档
 

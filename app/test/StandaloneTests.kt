@@ -11,6 +11,7 @@ import java.net.URL
 import java.util.concurrent.atomic.AtomicInteger
 
 private class FakeRenderer : ImageRenderer {
+    var lastRuler: Box? = null
     var draws = 0
     lateinit var encoded: PixelImage
     var jpegQuality = 0
@@ -23,8 +24,9 @@ private class FakeRenderer : ImageRenderer {
         proposals: List<Proposal>?,
         jpegQuality: Int?,
         maxBytes: Int?,
-        tap: Pair<Int, Int>?
+        tap: Pair<Int, Int>?, ruler: Box?
     ): RenderedFrame {
+        lastRuler = ruler
         val full = region == Box(0, 0, image.width, image.height)
         var output = if (full) image else image.crop(region)
         if (width != output.width || height != output.height) output = resize(output, width, height)
@@ -88,6 +90,7 @@ private class FakeDeviceBackend : DeviceBackend {
         </hierarchy>
     """.trimIndent()
     var failSecondTap = false
+    var ignoreOpen = false
     private var tapCount = 0
 
     private fun makeImage(): PixelImage {
@@ -166,6 +169,10 @@ private class FakeDeviceBackend : DeviceBackend {
     }
 
     val swipes = mutableListOf<TouchStroke>()
+    val gestures = mutableListOf<List<TouchStroke>>()
+    override fun gesture(paths: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long) {
+        gestures.add(paths)
+    }
     override fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) {
         swipes.add(stroke)
         val (x1, y1, x2, y2, durationMs) = stroke
@@ -184,7 +191,7 @@ private class FakeDeviceBackend : DeviceBackend {
 
     override fun openApp(pkg: String, deadlineMs: Long) {
         recorded.add("open:$pkg")
-        currentPkg = pkg
+        if (!ignoreOpen) currentPkg = pkg
     }
 }
 
@@ -243,12 +250,12 @@ private fun checkVisualFeedback() {
         check(meta.boolOrNull("no_visual_change") == true)
     }
 
-    // No baseline: coordinates and marker are still available, with no invented diff.
+    // No baseline: coordinates are available, but a miss cannot be inferred.
     val first = tap()
     check(JsonCodec.stringify(first["tapped_native"]) == "[250,600]")
     check(device.captureCount == 0 && !first.has("screen_changed"))
     check(!shot().has("screen_changed") && renderer.encoded.width == 768 && renderer.jpegQuality == 70)
-    check(pixel(192, 460) == pink)
+    check(pixel(192, 460) != pink)
 
     // Ending a turn changes only a small counter far from the tap.
     tap()
@@ -330,11 +337,309 @@ private fun checkVisualFeedback() {
     check(small.single().second.intersect(Box(42, 42, 49, 49)).area == 0L)
 }
 
+private fun checkAdaptiveObservation() {
+    val device = FakeDeviceBackend()
+    var now = 0L
+    val engine = McpEngine(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
+    var failures = 0
+    var code = "display_changed"
+    val act = HarnessAct(engine, true, { false }, { now += it }) { name, args, settle ->
+        when {
+            name == "screenshot" && failures > 0 -> {
+                failures--
+                jObj("isError" to true, "structuredContent" to jObj("code" to code, "error" to code))
+            }
+            settle -> engine.stableScreenshot(args) { false }
+            else -> engine.executeTool(name, args)
+        }
+    }
+    fun run(vararg steps: JObj) = act.execute(jObj("steps" to jArr(*steps))).objOrNull("structuredContent")!!
+    device.xml = """<hierarchy><node class="android.view.SurfaceView" content-desc="Game view" focused="true" bounds="[0,0][1080,2400]"/></hierarchy>"""
+    val first = run()
+    check(first["visual_only"] == true && first["package"] == "com.example.demo" && !first.has("ui") && !first.has("frame_signature"))
+    val start = now
+    check(!run().has("stable") && now - start == 300L)
+    val tap = jObj("tap" to jArr(100, 200))
+    check(run(tap)["no_visual_change"] == true)
+    val secondMiss = run(jObj("hold" to jArr(102, 201)))
+    check(secondMiss.has("region") && secondMiss.has("screen_size"))
+    val missedTwice = secondMiss.str("hint")
+    check("Nearby" in missedTwice && "Last tap marked" !in missedTwice)
+    check(act.diagnostics["loop"] == "miss")
+    val before = now
+    val count = device.recorded.size
+    failures = 2
+    check(run(tap, jObj("wait" to 50))["ok"] == true)
+    check(now - before == 650L && device.recorded.size == count + 1)
+    check(act.diagnostics["observation_retries"] == 2 && act.diagnostics["strategy"] == "explicit")
+    // Transient not_ready(no_active_root) also retries observation cleanly
+    code = "not_ready"
+    failures = 1
+    val transientAct = HarnessAct(engine, true, { false }, { now += it }) { name, args, settle ->
+        if (name == "screenshot" && failures > 0) {
+            failures--
+            jObj("isError" to true, "structuredContent" to jObj("code" to "not_ready", "error" to "not_ready (no_active_root)"))
+        } else if (settle) engine.stableScreenshot(args) { false } else engine.executeTool(name, args)
+    }
+    check(transientAct.execute(jObj("steps" to jArr()))["isError"] == false && transientAct.diagnostics["observation_retries"] == 1)
+    val doubleTap = jObj("steps" to jArr(jObj("double" to "[100,200]")))
+    check(transientAct.execute(doubleTap).objOrNull("structuredContent")!!["no_visual_change"] == true)
+    val zoomed = transientAct.execute(doubleTap).objOrNull("structuredContent")!!
+    check(transientAct.diagnostics["loop"] == "miss" && zoomed.has("region") && zoomed.has("screen_size"))
+    check(device.gestures.size == 2)
+    // Trailing {"wait": "stable"} folds into stableScreenshot without an extra capture
+    val capturesBeforeStable = device.captures
+    check(run(jObj("wait" to "stable"))["stable"] == true)
+    check(device.captures == capturesBeforeStable + 2 && act.diagnostics["strategy"] == "explicit")
+    code = "protected_screen"
+    failures = 2
+    check(run(tap)["observation_error"] == code && failures == 1)
+    check(device.recorded.size == count + 2)
+
+    val waits = ObservationWait()
+    waits.record(false, 1500)
+    waits.record(true, 600)
+    check(waits.delay(false) == null && waits.delay(true) == 400)
+    // Repeated swipes must stay on 400ms and never force a 1200ms probe on the 10th swipe
+    repeat(12) {
+        check(waits.delay(true) == 400)
+        waits.record(null, 0, fromSwipe = true)
+    }
+    check(waits.delay(true) == 400)
+    check(waits.record(true, 1300) != null && waits.delay(false) == 300)
+    val loops = LoopDetector()
+    // Repeated empty observations and repeated multi-step batches are caught
+    repeat(2) { check(loops.record("app", "observe", "", jObj("frame_signature" to 0L)) == null) }
+    check(loops.record("app", "observe", "", jObj("frame_signature" to 0L))?.kind == "repeat")
+    loops.reset()
+    repeat(2) { check(loops.record("app", "batch", "swipe:up;tap:More", jObj("frame_signature" to 0L)) == null) }
+    check(loops.record("app", "batch", "swipe:up;tap:More", jObj("frame_signature" to 0L))?.kind == "repeat")
+    fun record(i: Int, frame: Long = i.toLong(), pkg: String = "game") =
+        loops.record(pkg, "tap", null, jObj("tapped_native" to jArr(100 * i, 25), "frame_signature" to frame))
+    for ((period, kind) in listOf(1 to "repeat", 2 to "alternating", 3 to "cycle")) {
+        loops.reset()
+        repeat(period * 3 - 1) { check(record(it % period) == null) }
+        check(record(period - 1)?.kind == kind)
+        check(record(0) == null)
+    }
+    loops.reset()
+    check(record(0, 0) == null && record(0, -1) == null && record(0, 0) == null)
+    check(record(0, 0, "other") == null)
+    loops.reset()
+    fun page(label: String) = jObj("targets" to jArr(jObj("text" to label)))
+    repeat(18) { i ->
+        val result = jObj("ui" to page("Page $i"), "frame_signature" to 0L, "tapped_native" to jArr(50, 100))
+        check(loops.record("catalog", "tap", "Next", result) == null)
+        check(loops.record("catalog", "swipe", "up", page("Item $i")) == null)
+    }
+    repeat(9) { i ->
+        check(loops.record("form", "type", "answer", page("Input")) == null)
+        check(loops.record("form", "tap", "Next", page("Input")) == null)
+    }
+    repeat(3) { i ->
+        val warning = loops.record("search", "find", "item", page("item"))
+        check(warning?.kind == if (i == 2) "repeat" else null)
+    }
+    repeat(12) {
+        val result = jObj("frame_signature" to 0L, "regional_change" to true, "tapped_native" to jArr(50, 100))
+        check(loops.record("counter", "tap", "Add", result) == null)
+    }
+    val missed = jObj("frame_signature" to 0L, "no_visual_change" to true, "tapped_native" to jArr(50, 100))
+    check(loops.record("canvas", "double", null, missed) == null)
+    check(loops.record("canvas", "double", null, missed)?.kind == "miss")
+}
+
+private fun checkGestureArguments() {
+    val device = FakeDeviceBackend()
+    var now = 0L
+    val engine = McpEngine(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
+    val act = HarnessAct(engine, true, { false }, { now += it }) { name, args, settle ->
+        if (settle) engine.stableScreenshot(args) { false } else engine.executeTool(name, args)
+    }
+    fun run(vararg steps: JObj) = act.execute(jObj("steps" to jArr(*steps))).objOrNull("structuredContent")!!
+    val encoded = jObj("tap" to "[288,605]")
+    check(run(encoded)["ok"] == false)
+    check(run()["ok"] == true)
+    val switched = run(jObj("key" to "home"), encoded)
+    check(switched["completed"] == 1 && switched["failed_step"] == 2 && switched.has("ui"))
+    check(device.recorded == listOf("key:home"))
+    device.recorded.clear()
+    run()
+    check(run(jObj("tap" to "[12.3,45]"))["ok"] == false)
+    check(run(jObj("tap" to "[-1,45]"))["ok"] == false)
+    check(run(jObj("tap" to "[9999,9999]"))["ok"] == false)
+    check(device.recorded.isEmpty())
+    fun invalidStep(step: JObj, message: String) {
+        val result = run(jObj("key" to "back"), step)
+        check(result["completed"] == 0 && result["ok"] == false && message in result.str("error"))
+        check(device.recorded.isEmpty() && device.gestures.isEmpty())
+    }
+    for (op in listOf("foreground", "leave")) {
+        invalidStep(jObj("wait" to jObj(op to "Demo App")), "package name")
+    }
+    invalidStep(jObj("wait" to jObj("changed" to false)), "must be true")
+    invalidStep(jObj("wait" to jObj("stable" to true, "timeout_ms" to 0)), "timeout_ms")
+    invalidStep(jObj("parallel" to jArr(encoded, jObj("hold" to "[20,30]"))), "tap or swipe")
+    invalidStep(jObj("parallel" to jArr(encoded, jObj("swipe" to "[20,30]"))), "4 integer")
+    invalidStep(jObj("parallel" to jArr(encoded, jObj("tap" to "[20,65536]"))), "65535")
+    val fingers = jArr(jObj("tap" to jArr(288,605)), jObj("swipe" to jArr(172,600,172,250)))
+    check(run(jObj("parallel" to fingers))["ok"] == true)
+    check(run(jObj("parallel" to jArr(encoded, jObj("swipe" to "[172,600,172,250]"))))["ok"] == true)
+    check(device.gestures.size == 2 && device.gestures.first() == device.gestures.last())
+    fun equivalent(op: String, raw: String, coords: JArr) {
+        run()
+        val count = device.recorded.size
+        check(run(jObj(op to raw))["ok"] == true)
+        check(run(jObj(op to coords))["ok"] == true)
+        check(device.recorded.size == count + 2 && device.recorded[count] == device.recorded.last())
+    }
+    equivalent("tap", "[288,605]", jArr(288, 605))
+    equivalent("hold", " [288, 605] ", jArr(288, 605))
+    equivalent("swipe", "[172,600,172,250]", jArr(172, 600, 172, 250))
+    equivalent("drag", "[172,600,172,250]", jArr(172, 600, 172, 250))
+    val count = device.recorded.size
+    for (label in listOf("1,234", "(285,575)", "[Inbox, 2]")) {
+        check(run(jObj("tap" to label))["code"] == "not_found")
+    }
+    check(device.recorded.size == count)
+    check(run(jObj("type" to "[288,605]"))["ok"] == true && device.recorded.last() == "input:[288,605]")
+    val encodedCrop = act.execute(jObj("steps" to jArr(), "observe" to jObj("region" to "[100,30,300,150]")))
+        .objOrNull("structuredContent")!!
+    check(encodedCrop["ok"] == true && encodedCrop["region"].toString() == "[100,30,300,150]")
+    val badCrop = act.execute(jObj("steps" to jArr(), "observe" to jObj("region" to "[12.3,30,300,150]")))
+        .objOrNull("structuredContent")!!
+    check(badCrop["ok"] == false)
+}
+
+private fun checkBatchAndZoom() {
+    val device = FakeDeviceBackend()
+    var now = 0L
+    val events = mutableListOf<VisualEvent>()
+    val engine = McpEngine(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it },
+        onVisualEvent = { events.add(it) })
+    val session = engine.Session()
+    fun act(vararg steps: JObj, observe: JObj = JObj()) =
+        session.call("act", jObj("steps" to jArr(*steps), "observe" to observe)) { false }
+            .objOrNull("structuredContent")!!
+    fun zoom(box: JArr) = act(observe = jObj("region" to box, "quality" to "original"))
+    val full = act()
+    val hits = device.captures
+    val area = jArr(100, 30, 300, 150)
+    val crop = zoom(area)
+    check(crop["region"].toString() == area.toString() && crop["screen_size"].toString() == full["size"].toString())
+    check((crop.objOrNull("ui")!!.arrOrNull("targets")!![0] as JObj)["center"].toString() == "[173,57]")
+    check(zoom(jArr(0, 600, 346, 768))["region"].toString() == "[0,600,346,768]")
+    check(device.captures == hits)
+    val tap = jObj("tap" to jArr(120, 130))
+    device.failSecondTap = true
+    val partial = act(tap, tap, jObj("key" to "home"))
+    check(partial["completed"] == 1 && partial["failed_step"] == 2 && partial["code"] == "display_changed" && partial.has("ui"))
+    check(device.recorded == listOf("tap:376,407,80"))
+    act()
+    val before = device.captures
+    val done = act(tap, jObj("wait" to 100), jObj("swipe" to jArr(20,50,100,150)),
+        jObj("hold" to jArr(120,130)), tap, jObj("wait" to 0))
+    check(done["completed"] == 6 && done["ok"] == true && device.captures == before + 1)
+    check(done["no_visual_change"] == true)
+    check(device.recorded.takeLast(2) == listOf("tap:376,407,800", "tap:376,407,80"))
+    val outside = act(tap, jObj("tap" to jArr(350, 780)), tap)
+    check(outside["completed"] == 1 && outside["failed_step"] == 2 && outside["code"] == "pixel_outside_image")
+    check(device.recorded.size == 6)
+    check(act(jObj("open" to "Calculator"))["ok"] == false)
+    fun tool(name: String, vararg args: Pair<String, Any?>) =
+        session.call(name, jObj(*args)) { false }.objOrNull("structuredContent")!!
+    check(tool("device")["package"] == device.currentPkg)
+    check(tool("app", "action" to 123)["code"] == "invalid_arguments")
+    check(tool("app", "action" to "list", "query" to "calc")["total"] == 1)
+    val opened = tool("app", "action" to "open", "name" to "Calculator")
+    check(opened["opened"] == "com.android.calculator2" && opened.has("size"))
+    check(act(observe = jObj("mode" to "ui"))["ok"] == true)
+    check(act(jObj("double" to jArr(120,130)), jObj("drag" to jArr(120,130,30,40)),
+        jObj("parallel" to jArr(jObj("tap" to jArr(120,130)), jObj("swipe" to jArr(40,90,20,100)))))["completed"] == 3)
+    check(device.gestures.first().map { it.start } == listOf(0,150))
+    check(device.gestures.last().map { it.start } == listOf(0,0) && device.swipes.last().drag)
+    val feedback = events.takeLast(3)
+    check((feedback[0] as VisualEvent.Tap).gesture == "double")
+    check((feedback[1] as VisualEvent.Swipe).label == "拖动")
+    check(feedback[2] == VisualEvent.Action("多指手势", "2 指"))
+    check(act(jObj("wait" to jObj("visible" to "安装")), jObj("wait" to jObj("gone" to "Missing")),
+        jObj("wait" to jObj("foreground" to "com.android.calculator2")))["completed"] == 3)
+    check(act(jObj("wait" to jObj("visible" to "Missing", "timeout_ms" to 100)), tap)["failed_step"] == 1)
+    check(act(tap, tap)["completed"] == 2)
+    device.ignoreOpen = true
+    val blocked = tool("app", "action" to "open", "name" to "Demo App")
+    check(blocked["code"] == "launch_unverified" && blocked["ok"] == false && !blocked.has("opened"))
+    device.frame = PixelImage(1080, 2400, IntArray(1080 * 2400) { -1 })
+    check(act(tap, jObj("wait" to jObj("changed" to true)))["ok"] == true)
+}
+
+private fun checkChangedBaseline() {
+    val device = FakeDeviceBackend().apply {
+        width = 200
+        height = 200
+        blankTree = true
+    }
+    fun frame(rows: Int) = PixelImage(200, 200, IntArray(40000) { if (it < rows * 200) -1 else 0xff000000.toInt() })
+    val start = frame(0)
+    val middle = frame(2)
+    val end = frame(4)
+    check(!Vision.changed(start, middle) && !Vision.changed(middle, end) && Vision.changed(start, end))
+    var now = 0L
+    val session = McpEngine(device, FakeRenderer(), clockMs = { now }, sleeper = {
+        now += it
+        if (device.frame === middle) device.frame = end
+    }).Session()
+    fun act(vararg steps: JObj, mode: String = "none") = session.call("act",
+        jObj("steps" to jArr(*steps), "observe" to jObj("mode" to mode))) { false }.objOrNull("structuredContent")!!
+    val wait = jObj("wait" to jObj("changed" to true, "timeout_ms" to 600))
+    device.frame = start
+    check(act(mode = "screen")["ok"] == true)
+    device.frame = end
+    val before = device.captures
+    check(act(wait)["ok"] == true && device.captures == before + 1)
+    now += SnapshotStore.TTL_MS
+    check(act(wait)["code"] == "wait_timeout")
+    device.frame = start
+    check(act(mode = "screen")["ok"] == true)
+    device.frame = middle
+    val count = device.captures
+    check(act(jObj("tap" to jArr(30, 30)), wait)["completed"] == 2)
+    check(device.captures == count + 2)
+}
+
+private fun checkLaunchHint() {
+    val device = FakeDeviceBackend()
+    val hint = "Check background launch permission."
+    val backend = object : DeviceBackend by device {
+        override fun dashboardFocused() = true
+        override fun deviceMetadata() = device.deviceMetadata().copy(launchHint = hint)
+    }
+    var now = 0L
+    val engine = McpEngine(backend, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
+    var protected = false
+    val actions = HarnessAct(engine, true, { false }, { now += it }) { name, args, settle ->
+        if (protected && name == "screenshot") throw Rejected("protected_package")
+        if (settle) engine.stableScreenshot(args) { false } else engine.executeTool(name, args)
+    }
+    fun open() = actions.execute("app", jObj("action" to "open", "name" to "Calculator"))
+        .objOrNull("structuredContent")!!
+    device.ignoreOpen = true
+    val unverified = open()
+    check(unverified["code"] == "launch_unverified" && unverified["hint"] == hint)
+    protected = true
+    val blocked = open()
+    check(blocked["code"] == "protected_package" && blocked["hint"] == hint)
+    protected = false
+    device.ignoreOpen = false
+    val confirmed = open()
+    check(confirmed["opened"] == "com.android.calculator2" && !confirmed.has("hint"))
+}
+
 private fun checkHarnessAct() {
     val device = FakeDeviceBackend()
     var now = 100L
     val engine = McpEngine(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
-    val act = HarnessAct(true, { false }, { now += it }) { name, args, settle ->
+    val act = HarnessAct(engine, true, { false }, { now += it }) { name, args, settle ->
         if (settle) engine.stableScreenshot(args) { false } else engine.executeTool(name, args)
     }
     fun run(vararg steps: JObj, opts: JObj = JObj()) =
@@ -343,34 +648,38 @@ private fun checkHarnessAct() {
     val first = run()
     check(first["stable"] == true && now == 500L)
     check("snapshot_id" !in first.toString() && "norm1000" !in first.toString())
-    check(run(jObj("tap" to "T01"), jObj("tap" to "T02"))["ok"] == false && device.recorded.isEmpty())
+    check(run(jObj("tap" to "T01"), jObj("tap" to "T02"))["completed"] == 2)
+    check(device.recorded == listOf("tap:540,180,80", "tap:910,350,80"))
+    device.recorded.clear()
     check(run(jObj("tap" to "T01"), jObj("type" to "hi"), opts = none)["completed"] == 2)
     check(device.recorded == listOf("tap:540,180,80", "input:hi"))
     check(run(jObj("tap" to jArr(20, 30)))["ok"] == false)
-    run(opts = jObj("wait" to 0))
+    check(run(opts = jObj("wait" to 0))["ok"] == false)
+    run(jObj("wait" to 0))
     val cropped = run(opts = jObj("region" to jArr(0, 0, 173, 192), "quality" to "original"))
     check(cropped["ok"] == true)
     check(run(jObj("tap" to jArr(120,130)), opts = none)["ok"] == true)
-    check(device.recorded.last() == "tap:120,130,80")
+    check(device.recorded.last() == "tap:376,407,80")
     val partial = run(jObj("tap" to "安装"), jObj("tap" to "missing"), jObj("key" to "home"))
     check(partial["completed"] == 1 && partial["failed_step"] == 2 && partial["ok"] == false)
     check(device.recorded.last() == "tap:910,350,80")
     device.animate = true
-    repeat(3) { index ->
+    repeat(2) { index ->
         val out = run()
         check(out["ok"] == true && out["stable"] == false && out.has("hint") == (index == 1))
     }
     val before = now
-    check(!run(opts = jObj("wait" to 0)).has("stable") && now == before)
+    check(!run(jObj("wait" to 0)).has("stable") && now == before)
     repeat(9) { check(!run().has("stable")) }
     check(now == before + 2700)
     device.animate = false
     check(run()["stable"] == true && run()["stable"] == true)
     device.animate = true
-    repeat(3) { check(run(opts = jObj("wait" to "stable"))["stable"] == false) }
-    check(run(jObj("open" to "Calculator"))["stable"] == false)
+    repeat(3) { check(run(jObj("wait" to "stable"))["stable"] == false) }
+    check(act.execute("app", jObj("action" to "open", "name" to "Calculator")).objOrNull("structuredContent")!!["stable"] == false)
     check(run().has("hint"))
-    check(run(jObj("open" to "Demo App"), jObj("tap" to "安装"), opts = none)["completed"] == 2)
+    check(act.execute("app", jObj("action" to "open", "name" to "Demo App"))["isError"] == false)
+    check(run(jObj("tap" to "安装"), opts = none)["completed"] == 1)
     device.xml = """<hierarchy>
         <node class="android.widget.RelativeLayout" content-desc="PigBot, 2条未读" clickable="true" bounds="[0,100][1000,300]"/>
         <node class="android.widget.Button" content-desc="取消发送" clickable="true" bounds="[0,500][100,600]"/>
@@ -383,7 +692,12 @@ private fun checkHarnessAct() {
 }
 
 internal fun checkStandaloneMcp() {
+    checkChangedBaseline()
+    checkLaunchHint()
     checkHarnessAct()
+    checkBatchAndZoom()
+    checkGestureArguments()
+    checkAdaptiveObservation()
     checkVisualFeedback()
     // 1. JsonCodec round-trip & strictness
     val parsed = JsonCodec.parseObject("""{"a":1,"b":true,"c":"你好\n\"x\"","d":[1,2.5,null]}""")
@@ -462,7 +776,7 @@ internal fun checkStandaloneMcp() {
     fun callTool(name: String, args: JObj = JObj()): JObj = engine.executeTool(name, args)
     val (listResp, _) = engine.handleJsonRpc("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
     val toolList = JsonCodec.parseObject(listResp!!).objOrNull("result")!!.arrOrNull("tools")!!
-    check(toolList.items.map { (it as JObj).str("name") } == listOf("act", "ask_user"))
+    check(toolList.items.map { (it as JObj).str("name") } == listOf("act", "app", "device", "ask_user"))
     val old = engine.handleJsonRpc("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"click","arguments":{"x":100,"y":100}}}""")
     check(!old.third && "unknown_tool" in old.first!!)
 
@@ -524,14 +838,17 @@ internal fun checkStandaloneMcp() {
     for (type in listOf("android.view.SurfaceView", "android.webkit.WebView")) {
         backend.xml = """<hierarchy><node class="$type" bounds="[0,0][1080,2400]"/>$back</hierarchy>"""
         val game = screen()
-        check(!game.has("labels") && game.arrOrNull("size").toString() == "[576,1280]")
+        check(game.has("labels") && game.arrOrNull("size").toString() == "[576,1280]")
         check(renderer.jpegQuality == 80)
         val closeup = screen(jObj("snapshot_id" to game.str("snapshot_id"), "region" to "R01"))
-        check(!closeup.has("labels") && renderer.jpegQuality == 80)
+        check(renderer.lastRuler != null && renderer.jpegQuality == 80)
+        check(closeup.has("screen_size"))
+        check(!screen(jObj("annotate" to false)).has("labels") && renderer.lastRuler != null)
+        check(screen(jObj("ruler" to false)).has("labels") && renderer.lastRuler == null)
         check(screen(jObj("quality" to "low")).arrOrNull("size").toString() == "[346,768]")
         check(callTool("click", jObj("x" to 300, "y" to 600)).boolOrNull("isError") == false)
         val clean = screen()
-        check(clean.has("tapped_native") && !clean.has("labels") && 0xffff2d95.toInt() !in renderer.encoded.pixels)
+        check(clean.has("tap_marked") && clean.has("labels") && 0xffff2d95.toInt() in renderer.encoded.pixels)
         check(callTool("click", jObj("x" to 300, "y" to 600)).boolOrNull("isError") == false)
         val markedGame = screen(jObj("annotate" to true))
         check(markedGame.objOrNull("labels")!!.has("V01") && 0xffff2d95.toInt() in renderer.encoded.pixels)
@@ -668,7 +985,7 @@ internal fun checkStandaloneMcp() {
                 val turn = llmTurn.incrementAndGet()
                 val replyBody = if (turn == 1) {
                     check(reqStr.contains("\"tools\""))
-                    """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"act","arguments":"{\"steps\":[],\"observe\":{\"quality\":\"tiny\",\"wait\":0}}"}}]}}]}"""
+                    """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"act","arguments":"{\"steps\":[{\"wait\":0}],\"observe\":{\"quality\":\"tiny\"}}"}}]}}]}"""
                 } else {
                     check(reqStr.contains("data:image/jpeg;base64,"))
                     check(reqStr.contains("T02 [Button]") && reqStr.contains("安装"))
@@ -1087,7 +1404,7 @@ internal fun checkStandaloneMcp() {
         DebugTraceExporter.buildTrace(
             traceReloaded,
             DebugTraceEnv(
-                appVersion = "0.9.1", deviceModel = "TestPhone", manufacturer = "Test", androidSdk = 35,
+                appVersion = "0.9.2", deviceModel = "TestPhone", manufacturer = "Test", androidSdk = 35,
                 screenWidth = 1080, screenHeight = 2400, securityPolicy = "balanced",
                 provider = "openai", model = "gpt-5", vision = true,
                 recentMcpCalls = listOf(McpCallLog(1000L, "default", "screenshot", true, 310L, "mn_secretToken123456"))
@@ -1111,6 +1428,20 @@ internal fun checkStandaloneMcp() {
     check((traceSummary.arrOrNull("errors")?.size ?: 0) == 1)
 
     // 10c. DebugTraceStore ZIP bundle: raw untruncated events, screenshots, and gesture/HUD diagnostics
+    val longRun = JArr()
+    repeat(134) { i ->
+        longRun.add(jObj("event" to "llm_turn", "step" to i, "llm_ms" to 9, "cached_tokens" to 7))
+        longRun.add(jObj("event" to "tool_call", "step" to i, "duration_ms" to 20,
+            "tool_name" to "act", "ok" to (i >= 9), "execution" to jObj("strategy" to "short", "capture_ms" to 5)))
+    }
+    longRun.add(jObj("event" to "checkpoint", "reason" to "loop"))
+    longRun.add(jObj("event" to "error", "step" to 135, "message" to "执行失败：HTTP 502"))
+    val totals = DebugTraceExporter.buildTrace(finishedTrace, rawEvents = longRun).objOrNull("summary")!!
+    check(totals["llm_calls"] == 134 && totals["tool_calls"] == 134 && totals["tool_errors"] == 9)
+    check((totals.arrOrNull("errors")?.size ?: 0) == 10)
+    check(totals["cached_tokens"] == 938 && totals["tool_duration_ms"] == 2680L && totals["loop_nudges"] == 1)
+    check(totals.objOrNull("execution_totals")!!["capture_ms"] == 670L)
+    check(totals.objOrNull("observation_strategies")!!["short"] == 134)
     val tmpDebugRoot = java.nio.file.Files.createTempDirectory("manoe-debug-test").toFile()
     try {
         val debugStore = DebugTraceStore(tmpDebugRoot, maxBundles = 2)
@@ -1150,7 +1481,7 @@ internal fun checkStandaloneMcp() {
         val zipOut = ByteArrayOutputStream()
         val bundleStats = debugStore.writeZipBundle(
             finishedTrace,
-            DebugTraceEnv(appVersion = "0.9.1", deviceModel = "TestPhone", androidSdk = 35),
+            DebugTraceEnv(appVersion = "0.9.2", deviceModel = "TestPhone", androidSdk = 35),
             zipOut
         )
         check(bundleStats.fileName.endsWith(".zip") && bundleStats.frameCount == 1 && bundleStats.rawEventCount == 1 && bundleStats.gestureCount == 1)
@@ -1293,7 +1624,7 @@ internal fun checkStandaloneMcp() {
     val missingOpen = rpc("tools/call", jObj("name" to "app", "arguments" to jObj("action" to "open", "name" to "nonexistent_xyz")))
         .objOrNull("result")!!
     check(missingOpen.boolOrNull("isError") == true)
-    check(missingOpen.objOrNull("structuredContent")?.strOrNull("error")?.contains("Calculator") == true)
+    check(missingOpen.objOrNull("structuredContent")?.strOrNull("error")?.contains("Calculator") == false)
 
     // LlmProfileStore multi-profile CRUD
     var profStore = LlmProfileStore(
@@ -1544,7 +1875,7 @@ private fun checkInlineObservations() {
                     val args = when (i) {
                         2 -> jObj("steps" to jArr(jObj("tap" to "T02")), "observe" to jObj("mode" to "none"))
                         3 -> jObj("steps" to jArr(), "observe" to jObj("mode" to "ui"))
-                        else -> jObj("steps" to jArr(), "observe" to jObj("wait" to 0))
+                        else -> jObj("steps" to jArr(jObj("wait" to 0)))
                     }
                     if (i == 1) message.put("reasoning_content", "x".repeat(35000))
                     message.put("content", "observed item $i " + "b".repeat(210))
@@ -1577,12 +1908,22 @@ private fun checkInlineObservations() {
             check("Compare only" in summaries.single().toString())
             check(result.promptTokens == 5000 + if (fail) 0 else 77)
             val firstSchema = decisions.first().arrOrNull("tools")!!
-            check(firstSchema.size == 2 && "snapshot_id" !in firstSchema.toString())
+            check(firstSchema.size == 4 && "snapshot_id" !in firstSchema.toString())
             val prompt = cfg.defaultSystemPrompt()
             check("remember" !in prompt && "observe.annotate=true" in prompt && "observe.region" in prompt)
-            val clickDesc = firstSchema.items.map { (it as JObj).objOrNull("function")!! }
-                .single { it.str("name") == "act" }.str("description")
-            check("automatically observe" in clickDesc && "norm1000" !in firstSchema.toString())
+            check("timeout_ms" in prompt && "foreground" in prompt && "resource_id" in prompt)
+            val actSchema = firstSchema.items.map { (it as JObj).objOrNull("function")!! }
+                .single { it.str("name") == "act" }
+            check("automatically observe" in actSchema.str("description") && "norm1000" !in firstSchema.toString())
+            val operations = actSchema.objOrNull("parameters")!!.objOrNull("properties")!!
+                .objOrNull("steps")!!.objOrNull("items")!!.objOrNull("properties")!!
+            val coord = operations.objOrNull("drag")!!.objOrNull("items")!!
+            check(coord.intOrNull("minimum") == 0 && coord.intOrNull("maximum") == 65535)
+            val finger = operations.objOrNull("parallel")!!.objOrNull("items")!!
+            check(finger.intOrNull("minProperties") == 1 && finger.intOrNull("maxProperties") == 1)
+            val paths = finger.objOrNull("properties")!!
+            check(finger["additionalProperties"] == false && paths.keys() == setOf("tap", "swipe"))
+            check(paths.objOrNull("tap")!!.intOrNull("maxItems") == 2 && paths.objOrNull("swipe")!!.intOrNull("minItems") == 4)
             for (request in decisions.subList(1, 4)) {
                 val content = request.arrOrNull("messages")!!.toString()
                 check("Screen from step 1" in content && "T01 [EditText]" in content && "@[173,57]" in content)

@@ -268,7 +268,7 @@ internal class DebugTraceStore(
             }
         }
 
-        val traceObj = DebugTraceExporter.buildTrace(record, env, exportedAtMs)
+        val traceObj = DebugTraceExporter.buildTrace(record, env, exportedAtMs, rawEvents)
         traceObj.put("schema_version", 2)
         traceObj.put("raw_trace_mode", "complete_untruncated")
         traceObj.objOrNull("summary")?.apply {

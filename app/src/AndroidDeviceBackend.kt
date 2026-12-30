@@ -70,11 +70,14 @@ internal class AndroidDeviceBackend(private val agent: Agent) : DeviceBackend {
 
     override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) =
         withBridge(deadlineMs) { d, live ->
-            performTouch(TouchStroke(x, y, x, y, durationMs), expected, d, live, tap = true)
+            performTouch(listOf(TouchStroke(x, y, x, y, durationMs)), expected, d, live, tap = true)
         }
 
     override fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) =
-        withBridge(deadlineMs) { d, live -> performTouch(stroke, expected, d, live, tap = false) }
+        withBridge(deadlineMs) { d, live -> performTouch(listOf(stroke), expected, d, live, tap = false) }
+
+    override fun gesture(paths: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long) =
+        withBridge(deadlineMs) { d, live -> performTouch(paths, expected, d, live, tap = false) }
 
     override fun input(text: String, expected: TargetScreen, deadlineMs: Long) =
         withBridge(deadlineMs) { d, live -> enterText(text, expected, d, live) }

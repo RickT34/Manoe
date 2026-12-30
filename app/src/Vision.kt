@@ -117,7 +117,8 @@ internal interface ImageRenderer {
         proposals: List<Proposal>?,
         jpegQuality: Int?,
         maxBytes: Int?,
-        tap: Pair<Int, Int>? = null
+        tap: Pair<Int, Int>? = null,
+        ruler: Box? = null
     ): RenderedFrame
 
     fun resize(image: PixelImage, targetW: Int, targetH: Int): PixelImage =
@@ -267,6 +268,39 @@ internal object Vision {
                     }
                 }
         }
+    }
+
+    // Compare adjacent 3x3-averaged samples on the masked, unannotated frame.
+    fun signature(frame: PixelImage): Long {
+        val w = frame.width
+        val h = frame.height
+        val px = frame.pixels
+        var bits = 0L
+        for (row in 0 until 8) {
+            val cy = (2 * row + 1) * h / 16
+            var previous = 0
+            for (col in 0..8) {
+                val cx = (2 * col + 1) * w / 18
+                var sum = 0
+                var count = 0
+                val y0 = max(0, cy - 1)
+                val y1 = min(h - 1, cy + 1)
+                val x0 = max(0, cx - 1)
+                val x1 = min(w - 1, cx + 1)
+                for (y in y0..y1) {
+                    val base = y * w
+                    for (x in x0..x1) {
+                        val rgb = px[base + x]
+                        sum += ((rgb shr 16) and 255) + ((rgb shr 8) and 255) * 2 + (rgb and 255)
+                        count++
+                    }
+                }
+                val brightness = sum / count
+                if (col > 0) bits = (bits shl 1) or (if (brightness > previous + 16) 1L else 0L)
+                previous = brightness
+            }
+        }
+        return bits
     }
 
     fun visualSurface(screen: Box, ui: SnapshotUi?): Boolean {
@@ -501,28 +535,24 @@ internal object Vision {
 internal data class DisplayState(val rotation: Int, val pkg: String)
 
 private class LastTap(
-    val x: Int, val y: Int, val screen: TargetScreen, val baseline: SnapshotView?, val timeMs: Long
+    val x: Int, val y: Int, val screen: TargetScreen, baseline: SnapshotView?, val timeMs: Long
 ) {
+    private val before = baseline?.frame
+    private val masks = baseline?.masks.orEmpty()
     fun coordinates(): JObj = jObj("tapped_native" to jArr(x, y))
 
-    fun feedback(view: SnapshotView): JObj {
+    fun feedback(frame: PixelImage, currentMasks: Set<Box>): Pair<JObj, List<Box>> {
         val result = coordinates()
-        val before = baseline?.frame ?: return result
-        val frame = view.frame
+        if (before == null) return result to emptyList()
         val patch = Box(max(0, x - 60), max(0, y - 60), min(frame.width, x + 61), min(frame.height, y + 61))
         val global = Vision.changed(before, frame)
         val local = Vision.changed(before.crop(patch), frame.crop(patch), local = true)
         result.put("screen_changed", global)
         result.put("touch_area_changed", local)
-        if (!global) {
-            val regions = Vision.changedRegions(before, frame, baseline.masks + view.masks)
-            if (regions.isNotEmpty()) {
-                result.put("regional_change", true)
-                val visible = regions.mapNotNull { view.imageBox(it) }.take(4)
-                result.put("changed_regions", jArrFromList(visible.map { it.toJsonArray() }))
-            } else if (!local) result.put("no_visual_change", true)
-        }
-        return result
+        if (global || local) return result to emptyList()
+        val regions = Vision.changedRegions(before, frame, masks + currentMasks)
+        if (regions.isEmpty()) result.put("no_visual_change", true)
+        return result to regions
     }
 }
 
@@ -545,6 +575,7 @@ internal class SnapshotView(
     val state: DisplayState,
     val expiresMs: Long,
     val region: Box,
+    // Always the dimensions of the last full screenshot, including on zoomed views.
     val sizeW: Int,
     val sizeH: Int,
     val labels: List<AnnotatedLabel>,
@@ -554,13 +585,13 @@ internal class SnapshotView(
 ) {
     // Round outwards so cropCoords can recover the entire changed area after JPEG resizing.
     fun imageBox(native: Box): Box? {
-        val b = native.intersect(region)
+        val b = native.intersect(Box(0, 0, frame.width, frame.height))
         if (b.area == 0L) return null
         return Box(
-            (b.left - region.left) * sizeW / region.width,
-            (b.top - region.top) * sizeH / region.height,
-            ((b.right - region.left) * sizeW + region.width - 1) / region.width,
-            ((b.bottom - region.top) * sizeH + region.height - 1) / region.height
+            b.left * sizeW / frame.width,
+            b.top * sizeH / frame.height,
+            (b.right * sizeW + frame.width - 1) / frame.width,
+            (b.bottom * sizeH + frame.height - 1) / frame.height
         )
     }
 
@@ -568,8 +599,8 @@ internal class SnapshotView(
         if (px !in 0 until sizeW || py !in 0 until sizeH) {
             throw VisionError("pixel_outside_image", "pixel outside image")
         }
-        val nx = region.left + (2 * px + 1) * region.width / (2 * sizeW)
-        val ny = region.top + (2 * py + 1) * region.height / (2 * sizeH)
+        val nx = (2 * px + 1) * frame.width / (2 * sizeW)
+        val ny = (2 * py + 1) * frame.height / (2 * sizeH)
         return nx to ny
     }
 
@@ -579,8 +610,8 @@ internal class SnapshotView(
             val index = label.last() - '1'
             val x = index % 3
             val y = index / 3
-            val tile = Box(region.left + region.width * x / 3, region.top + region.height * y / 3,
-                region.left + region.width * (x + 1) / 3, region.top + region.height * (y + 1) / 3)
+            val tile = Box(frame.width * x / 3, frame.height * y / 3,
+                frame.width * (x + 1) / 3, frame.height * (y + 1) / 3)
             if (tile.area <= 0) throw VisionError("empty_region")
             return tile
         }
@@ -597,10 +628,10 @@ internal class SnapshotView(
         }
         if (x >= right || y >= bottom) throw VisionError("empty_region", "empty region")
         return Box(
-            region.left + x * region.width / sizeW,
-            region.top + y * region.height / sizeH,
-            region.left + ((right * region.width + sizeW - 1) / sizeW),
-            region.top + ((bottom * region.height + sizeH - 1) / sizeH)
+            x * frame.width / sizeW,
+            y * frame.height / sizeH,
+            (right * frame.width + sizeW - 1) / sizeW,
+            (bottom * frame.height + sizeH - 1) / sizeH
         )
     }
 }
@@ -631,17 +662,35 @@ internal class SnapshotStore(
     private val views = LinkedHashMap<String, SnapshotView>(4, 0.75f, false)
     private var lastTap: LastTap? = null
 
-    fun clear() {
+    // Only the original batch may keep resolving its coordinates after a mutation.
+    // A different session's action or a policy reset drops the reference.
+    private var batchView: Pair<String, SnapshotView>? = null
+
+    fun clear(keepId: String? = null) {
+        batchView = keepId?.let { id ->
+            views[id]?.let { id to it } ?: batchView?.takeIf { it.first == id }
+        }
         views.clear()
         lastTap = null
     }
 
-    fun latestView(screen: TargetScreen): SnapshotView? {
+    fun releaseBatch(id: String) {
+        if (batchView?.first == id) batchView = null
+    }
+
+    fun batchFrame(id: String?): SnapshotView? {
+        if (id == null) return null
+        val view = batchView?.takeIf { it.first == id }?.second ?: views[id]
+        return view?.takeIf { it.expiresMs > clockMs() }
+    }
+
+    fun latestView(screen: TargetScreen, batchId: String? = null): SnapshotView? {
         val now = clockMs()
         val state = DisplayState(screen.rotation, screen.pkg)
-        return views.values.reversed().filter {
-            it.state == state && it.expiresMs > now && it.frame.width == screen.width && it.frame.height == screen.height
-        }.maxByOrNull { it.expiresMs }
+        fun matches(v: SnapshotView) =
+            v.state == state && v.expiresMs > now && v.frame.width == screen.width && v.frame.height == screen.height
+        return batchFrame(batchId)?.takeIf(::matches) ?:
+            views.values.reversed().filter(::matches).maxByOrNull { it.expiresMs }
     }
 
     fun recordTap(point: Pair<Int, Int>, screen: TargetScreen, baseline: SnapshotView?): JObj {
@@ -681,6 +730,7 @@ internal class SnapshotStore(
         source: SnapshotSource,
         quality: String? = null,
         annotateView: Boolean? = null,
+        showRuler: Boolean? = null,
         regionLabel: String? = null,
         regionBox: Box? = null,
         snapshotId: String? = null,
@@ -692,6 +742,13 @@ internal class SnapshotStore(
         if (quality != null && quality !in Vision.PROFILES) throw IllegalArgumentException("unknown quality $quality")
         var stable: Boolean? = null
         var waitedMs: Int? = null
+        var captureNs = 0L
+        fun captureTimed(withTree: Boolean): CapturedFrame {
+            val start = System.nanoTime()
+            val captured = capture(source, withTree)
+            captureNs += System.nanoTime() - start
+            return captured
+        }
         val parent: SnapshotView
         val frame: PixelImage
         val state: DisplayState
@@ -711,7 +768,7 @@ internal class SnapshotStore(
                 val initial = min(budgetMs, if (harnessProbe != null) 200L else 250L)
                 if (initial > 0) sleeper(initial)
                 harnessProbe?.invoke()
-                var cur = capture(source, withTree = false)
+                var cur = captureTimed(withTree = false)
                 var curState = DisplayState(cur.info.rotation, cur.info.effectivePkg)
                 stable = false
                 for (probe in 0 until (if (harnessProbe != null) 5 else 3)) {
@@ -720,7 +777,7 @@ internal class SnapshotStore(
                     sleeper(min(if (harnessProbe != null) 200L else 280L, remaining - 100L))
                     harnessProbe?.invoke()
                     if (clockMs() >= deadline) break
-                    val next = capture(source, withTree = false)
+                    val next = captureTimed(withTree = false)
                     val nextState = DisplayState(next.info.rotation, next.info.effectivePkg)
                     val same = nextState == curState && !Vision.changed(cur.image, next.image, region = regionBox)
                     cur = next
@@ -734,7 +791,7 @@ internal class SnapshotStore(
                 captured = cur
             } else {
                 if (waitMs != null && waitMs > 0) sleeper(waitMs.toLong())
-                captured = capture(source, withTree = true)
+                captured = captureTimed(withTree = true)
             }
             frame = captured.image
             state = DisplayState(captured.info.rotation, captured.info.effectivePkg)
@@ -776,7 +833,7 @@ internal class SnapshotStore(
         val candidates = ui?.controls.orEmpty().filter {
             it.box.centerX in box.left until box.right && it.box.centerY in box.top until box.bottom
         }
-        val details = if (ui != null && (includeUi ?: (annotateView != false))) {
+        val details = if (ui != null && includeUi != false) {
             UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, candidates, ui.truncated)
         } else null
         val count = details?.arrOrNull("targets")?.items?.count { (it as JObj).has("target_id") }
@@ -784,20 +841,25 @@ internal class SnapshotStore(
         val controls = candidates.take(count)
         val fullBox = Box(0, 0, frame.width, frame.height)
         val visual = Vision.visualSurface(fullBox, ui)
-        val drawLabels = annotateView == true
+        val drawLabels = annotateView ?: visual
         val effectiveQuality = quality ?: if (visual) "standard" else Vision.DEFAULT_QUALITY
         val profile = Vision.PROFILES.getValue(effectiveQuality)
         val tap = if (snapshotId == null) lastTap else null
-        val showTap = drawLabels || (!visual && box == fullBox)
+        val feedback = tap?.feedback(frame, masks)
+        val missed = feedback?.first?.get("no_visual_change") == true
+        val showTap = annotateView == true || (missed && box == fullBox)
         val zoom = (regionLabel != null || regionBox != null) && box != fullBox
         val scale = profile.limit?.let {
             min(if (zoom) 4.0 else 1.0, it.toDouble() / max(box.width, box.height))
         } ?: 1.0
         val proposals = if (drawLabels) Vision.propose(frame, box, controls, renderer) else null
+        val ruler = if (showRuler ?: (zoom || visual)) regionBox ?: parent.imageBox(box) else null
         val output = renderer.render(frame, box, max(1, (box.width * scale).roundToInt()),
             max(1, (box.height * scale).roundToInt()), proposals, profile.jpegQuality,
             if (effectiveQuality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null,
-            tap = if (showTap) tap?.let { it.x to it.y } else null)
+            tap = if (showTap) tap?.let { it.x to it.y } else null,
+            ruler = if (snapshotId != null || zoom || ruler == null) ruler else Box(0, 0,
+                max(1, (box.width * scale).roundToInt()), max(1, (box.height * scale).roundToInt())))
         val labels = output.labels
         val rawBytes = output.bytes
         val mime = if (profile.jpegQuality == null) "image/png" else "image/jpeg"
@@ -805,7 +867,10 @@ internal class SnapshotStore(
             throw VisionError("snapshot_expired", "snapshot expired")
         }
         val sid = newId()
-        val view = SnapshotView(frame, state, expiresMs, box, output.width, output.height, labels, ui, masks, controls)
+        val inheritSize = snapshotId != null || zoom
+        val view = SnapshotView(frame, state, expiresMs, box,
+            if (inheritSize) parent.sizeW else output.width, if (inheritSize) parent.sizeH else output.height,
+            labels, ui, masks, controls)
         views[sid] = view
         while (views.size > CAPACITY || views.values.map { it.frame }.distinct().sumOf { it.width.toLong() * it.height } > MAX_TOTAL_PIXELS) {
             val eldest = views.keys.firstOrNull() ?: break
@@ -816,14 +881,37 @@ internal class SnapshotStore(
             "size" to jArr(output.width, output.height),
             "source" to box.toJsonArray()
         )
-        if (tap != null) {
-            for ((key, value) in tap.feedback(view).entries) meta.put(key, value)
+        meta.put("capture_ms", captureNs / 1_000_000L)
+        if (inheritSize) {
+            meta.put("screen_size", jArr(view.sizeW, view.sizeH))
+            meta.put("screen_source", fullBox.toJsonArray())
+            meta.put("region", (ruler ?: Box(0, 0, view.sizeW, view.sizeH)).toJsonArray())
+        }
+        meta.put("frame_signature", Vision.signature(frame))
+        if (feedback != null) {
+            for ((key, value) in feedback.first.entries) meta.put(key, value)
+            val visible = feedback.second.mapNotNull { view.imageBox(it) }.take(4)
+            if (visible.isNotEmpty()) {
+                meta.put("regional_change", true)
+                meta.put("changed_regions", jArrFromList(visible.map { it.toJsonArray() }))
+            }
+            if (missed && showTap) meta.put("tap_marked", true)
             lastTap = null
         }
+        if (visual && ui != null && ui.controls.isEmpty() && !ui.truncated && ui.keyboard != true &&
+            details != null && details["dialog"] != true && details.arrOrNull("targets")?.items.orEmpty().all {
+                val item = it as JObj
+                val type = item.strOrNull("class_name").orEmpty()
+                (type.endsWith("SurfaceView") || type.endsWith("TextureView") || type.endsWith("WebView")) &&
+                    !item.has("text") && !item.has("target_id")
+            }) meta.put("visual_only", true)
         if (details != null) meta.put("ui", details)
         if (labels.isNotEmpty()) {
             val labelObj = JObj()
-            for (l in labels) labelObj.put(l.label, l.imageBox.toJsonArray())
+            for (l in labels) {
+                val bounds = if (inheritSize) view.imageBox(l.nativeBox) ?: continue else l.imageBox
+                labelObj.put(l.label, bounds.toJsonArray())
+            }
             meta.put("labels", labelObj)
         }
         if (stable != null) {
@@ -850,7 +938,7 @@ internal class SnapshotStore(
                 x to y
             }
         }
-        val view = get(snapshotId)
+        val view = batchView?.takeIf { it.first == snapshotId }?.second ?: get(snapshotId)
         var box: Box? = null
         val resolved: List<Pair<Int, Int>>
         if (targetId != null) {

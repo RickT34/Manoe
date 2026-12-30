@@ -30,15 +30,35 @@ async def verify_mcp(port: int, token: str) -> None:
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             assert init.serverInfo.name == "Manoe", init.serverInfo
-            assert init.serverInfo.version == "0.9.1", init.serverInfo
+            assert init.serverInfo.version == "0.9.2", init.serverInfo
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert names == {"act", "ask_user"}, names
+            assert names == {"device", "app", "act", "ask_user"}, names
+            info = await session.call_tool("device", {})
+            assert info.structuredContent["package"] == "com.example.sdk"
+            apps = await session.call_tool("app", {"action": "list", "query": "sdk"})
+            assert apps.structuredContent["total"] == 1
+            launch = await session.call_tool("app", {"action": "open", "name": "SDK Demo"})
+            assert launch.structuredContent["opened"] == "com.example.sdk"
+            assert launch.content[0].type == "image"
+            found = await session.call_tool("act", {"steps": [
+                {"wait": {"visible": {"resource_id": "com.example.sdk:id/calc"}}},
+                {"find": "Calculate"}], "observe": {"mode": "none"}})
+            assert not found.isError and found.structuredContent["completed"] == 2
             act = next(t for t in tools.tools if t.name == "act")
             assert set(act.inputSchema["properties"]) == {"steps", "observe"}
             assert act.inputSchema["required"] == ["steps"]
             assert "norm1000" not in str(act.inputSchema)
+            ops = act.inputSchema["properties"]["steps"]["items"]["properties"]
+            for name, count in (("tap", 2), ("hold", 2), ("swipe", 4)):
+                shape = next(s for s in ops[name]["anyOf"] if s["type"] == "array")
+                assert shape["minItems"] == shape["maxItems"] == count
+                assert shape["items"]["type"] == "integer"
+            assert "wait" not in act.inputSchema["properties"]["observe"]["properties"]
+            immediate = await session.call_tool("act", {"steps": [{"wait": 0}]})
+            assert not immediate.isError and "stable" not in immediate.structuredContent
+            assert "frame_signature" not in immediate.structuredContent
             clean = await session.call_tool("act", {"steps": []})
             assert not clean.isError and clean.content[0].type == "image"
             original = clean.structuredContent
@@ -54,10 +74,19 @@ async def verify_mcp(port: int, token: str) -> None:
                     assert stale.isError and stale.structuredContent["completed"] == 0
             clicked = await session.call_tool("act", tap)
             assert not clicked.isError and clicked.structuredContent["completed"] == 1
+            for value in ("[288,605]", [288, 605]):
+                result = await session.call_tool("act", {"steps": [{"tap": value}]})
+                assert not result.isError and result.structuredContent["completed"] == 1
             crop = await session.call_tool("act", {
                 "steps": [], "observe": {"region": [100, 90, 150, 120], "quality": "original"}
             })
             assert not crop.isError and crop.structuredContent["size"] == [125, 75]
+            assert crop.structuredContent["screen_size"] == [432, 768]
+            assert crop.structuredContent["region"] == [100, 90, 150, 120]
+            gestures = await session.call_tool("act", {
+                "steps": [{"tap": [200, 400]}, {"tap": [100, 90]}, {"swipe": [111, 444, 111, 150]}]
+            })
+            assert not gestures.isError and gestures.structuredContent["completed"] == 3
             ask = await session.call_tool("ask_user", {"message": "Please confirm"})
             assert ask.structuredContent["needs_user"] and ask.structuredContent["message"] == "Please confirm"
             assert (await session.call_tool("act", tap)).isError
@@ -108,7 +137,7 @@ fun main(args: Array<String>) {
     val renderer = object : ImageRenderer {
         override fun render(
             image: PixelImage, region: Box, width: Int, height: Int,
-            proposals: List<Proposal>?, jpegQuality: Int?, maxBytes: Int?, tap: Pair<Int, Int>?
+            proposals: List<Proposal>?, jpegQuality: Int?, maxBytes: Int?, tap: Pair<Int, Int>?, ruler: Box?
         ): RenderedFrame {
             val full = region == Box(0, 0, image.width, image.height)
             var out = if (full) image else image.crop(region)
@@ -166,7 +195,7 @@ fun main(args: Array<String>) {
                 raise RuntimeError(f"Kotlin server failed to start: {ready!r}\n{err}")
             port = int(ready.split()[1])
             asyncio.run(verify_mcp(port, token))
-            print("MCP Python SDK Streamable HTTP interop test passed (act, ask_user).")
+            print("MCP Python SDK Streamable HTTP interop test passed (device, app, act, ask_user).")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

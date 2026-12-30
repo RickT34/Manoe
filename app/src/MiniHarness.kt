@@ -601,26 +601,23 @@ internal data class LlmConfig(
     val effectiveSystemPrompt: String get() = systemPrompt.ifBlank { defaultSystemPrompt() }
 
     fun defaultSystemPrompt(): String = buildString {
-        append("You are an Android agent controlling the user's phone through `act` and `ask_user`.\n\n")
-        append("How to operate:\n")
-        append("- Call `act` with an ordered list of single-key steps, e.g. {\"steps\":[{\"open\":\"QQ\"},{\"tap\":\"PigBot\"}]}. ")
-        append("Each `act` call automatically observes the screen at the end; use {\"steps\":[]} to refresh the view.\n")
-        append("- Available steps: `open` (app name or package), `tap` / `hold` (unique label, T/V ID, or [x,y]), ")
-        append("`type` (into the focused field), `swipe` (up/down/left/right or [x1,y1,x2,y2]), ")
-        append("`key` (home/back/recent/notifications/quick_settings), `wait` (0..5000 ms or \"stable\"), `find` (label substring).\n")
-        append("- If Manoe is in the foreground, start by opening the target app or pressing `home`.\n")
-        append("- Group predictable steps together (such as `tap` then `type`), and end the batch where the next screen is uncertain. ")
-        append("If a batch stops early (`failed_step`), check `completed` and continue from the remaining steps.\n")
-        append("- `observe.wait` uses adaptive stability waiting by default; on pages with continuous animation (`stable=false`), set `observe.wait=300` for faster turns.\n")
+        append("You control an Android phone using `device`, `app`, `act`, and `ask_user`.\n\n")
+        append("Workflow:\n")
+        append("- To open a named app that is not in the foreground, call `app` with `{\"action\":\"open\",\"name\":\"...\"}`. If the name does not match, list installed apps with `app({\"action\":\"list\",\"query\":\"...\"})` to find the exact package. Use `device` to check device status and the foreground app.\n")
+        append("- Use `act` with an ordered list of single-key steps, e.g. `{\"steps\":[{\"tap\":\"Search\"},{\"wait\":{\"focused\":\"Search\"}}]}`. Each `act` call automatically observes the screen at the end; pass `{\"steps\":[]}` to refresh.\n")
+        append("- Target controls by unique label, selector (`text`, `label`, `description`, `*_contains`, `resource_id`, `class_name`, `index`), or T/V ID before falling back to `[x,y]` coordinates. Combine predictable steps (such as `tap` then `type`) in one batch, and stop where the next screen is uncertain. On `failed_step`, check `completed` and continue from the remaining steps.\n")
+        append("- Screen settling is automatic. Add a `wait` step for an explicit delay or condition (`visible`/`gone`/`focused` with a label or selector, `foreground`/`leave` with a package name, `changed`/`stable` with `true`, plus optional `timeout_ms`). A trailing `wait` replaces automatic waiting; when `stable=false`, judge progress from the returned observation.\n")
         if (vision) {
-            append("- T/V IDs and [x,y] coordinates belong to the latest screenshot and apply before the screen changes; subsequent steps in the same batch use text labels. ")
-            append("Request `observe.annotate=true` when a visible control is missing from the UI list, or crop with `steps=[]` and `observe.region` to inspect small details.\n")
+            append("\nTargeting & vision:\n")
+            append("- All pixel coordinates (`tap`, `hold`, `double`, `drag`, `swipe`, `parallel`) and crops use the last FULL screenshot's pixel space. T/V IDs belong to the latest observation. Request `observe.annotate=true` when a visible control is missing from the UI list, or zoom with `steps=[]` and `observe.region`.\n")
+            append("- On `visual_only` screens, prefer V IDs; for unmarked targets, read the ruler and pass `[x,y]` arrays. A marked tap means the previous tap had no visible change; recheck the center or zoom in before tapping again.\n")
         } else {
-            append("- Vision is disabled. Use labels from the automatic UI tree and `find` rather than image IDs or coordinates.\n")
+            append("\nTargeting:\n")
+            append("- Vision is disabled; operate using labels, selectors, and `find` against the automatic UI tree.\n")
         }
-        append("\nUser handoff and replies:\n")
+        append("\nHandoff & replies:\n")
         append("- Call `ask_user(message)` whenever manual action or confirmation is needed: login, passwords, 2FA/SMS codes, CAPTCHA, payment or biometric confirmation, system permission popups, locked or protected screens, or ambiguous choices.\n")
-        append("- Stop and explain clearly if `accessibility_not_ready` or `window_access_denied` prevents completing the task.\n")
+        append("- If `accessibility_not_ready` or `window_access_denied` blocks the task, stop and explain the cause clearly.\n")
         append("- Before each tool call, state your next step in one short sentence in the user's language. When finished, answer directly in the user's language based on what you observed on screen.")
     }
 
@@ -843,8 +840,6 @@ internal class MiniHarness(
         var totalCompletionTokens = 0
         var lastKnownPkg = initialPkg
         var step = 0
-        var lastToolSig = ""
-        var sameToolStreak = 0
         var errorStreak = 0
 
         fun finishResult(ok: Boolean, text: String, cancelledRun: Boolean = false): HarnessRunResult =
@@ -1077,6 +1072,7 @@ internal class MiniHarness(
 
                 val observations = JArr()
                 var stepLoopNudge: String? = null
+                var loopDetected = false
 
                 for (i in 0 until toolCalls.size) {
                     if (cancelled.get()) {
@@ -1112,9 +1108,7 @@ internal class MiniHarness(
                                 if (reply.isNotEmpty()) "你已恢复并附言：$reply" else "你已完成操作，AI 继续执行…"
                             )
                         )
-                        sameToolStreak = 0
                         errorStreak = 0
-                        lastToolSig = ""
                         val toolResp = jObj(
                             "ok" to true,
                             "resumed" to true,
@@ -1143,9 +1137,7 @@ internal class MiniHarness(
                         if (!resumed || cancelled.get()) {
                             return finishResult(false, "已手动停止任务。", cancelledRun = true)
                         }
-                        sameToolStreak = 0
                         errorStreak = 0
-                        lastToolSig = ""
                         if (reply.isNotEmpty()) {
                             context.followUp(messages.size, reply)
                             onProgress(HarnessStepEntry(step, "note", "已按补充指令重新规划：$reply"))
@@ -1173,17 +1165,10 @@ internal class MiniHarness(
                         }
                     }
 
-                    val sig = "$fnName:${JsonCodec.stringify(argsObj)}"
-                    if (sig == lastToolSig) {
-                        sameToolStreak++
-                    } else {
-                        lastToolSig = sig
-                        sameToolStreak = 1
-                    }
-
                     val argsSummary = summarizeArgs(argsObj)
                     val t0 = System.currentTimeMillis()
                     val (toolText, imagePair, isToolError, structured) = invokeMcpTool(fnName, argsObj)
+                    if (fnName == "act" && actions.diagnostics.has("loop")) loopDetected = true
                     val toolMs = (System.currentTimeMillis() - t0).coerceAtLeast(0L)
                     if (isToolError) errorStreak++ else errorStreak = 0
 
@@ -1213,6 +1198,7 @@ internal class MiniHarness(
                             "tool_text" to toolText
                         )
                         if (structured != null) ev.put("structured", structured)
+                        if (fnName == "act" || fnName == "app") ev.put("execution", actions.diagnostics)
                         if (imagePair != null) {
                             ev.put("image_mime", imagePair.first)
                             ev.put("image_bytes", savedImage?.second ?: (imagePair.second.length * 3 / 4))
@@ -1259,22 +1245,34 @@ internal class MiniHarness(
                         observations.add(jObj("type" to "image_url", "image_url" to jObj("url" to "data:$mime;base64,$data")))
                     }
 
-                    if (sameToolStreak >= 3) {
-                        stepLoopNudge = "The last 3 calls repeated the same action ($fnName). " +
-                            "Refresh with act steps=[], try a different approach, or call ask_user if manual input is needed."
-                        sameToolStreak = 0
-                    } else if (errorStreak >= 3) {
+                    if (errorStreak >= 3) {
                         stepLoopNudge = "The last 3 tool calls returned errors. " +
                             "Refresh the current state with act steps=[], or call ask_user if manual help is needed."
                         errorStreak = 0
                     }
                 }
-                if (stepLoopNudge != null) {
+                if (stepLoopNudge != null || loopDetected) {
+                    val reason = if (stepLoopNudge != null) "errors" else "loop"
                     onProgress(HarnessStepEntry(step, "note", "检测到重复/连续失败，已提示模型切换策略"))
-                    observations.add(jObj("type" to "text", "text" to stepLoopNudge))
+                    runCatching { onDebugEvent(jObj("event" to "checkpoint", "step" to step, "reason" to reason)) }
+                    val reminder = buildString {
+                        val instructions = context.instructions(messages.size)
+                        append("Progress checkpoint. Goal: ")
+                        append(if (instructions.length <= 700) instructions else instructions.take(350) + " ... " + instructions.takeLast(350))
+                        append("\nVerify what has progressed toward the goal and pick the most direct next step (change approach or call ask_user if stuck).")
+                        if (stepLoopNudge != null) append(' ').append(stepLoopNudge)
+                    }
+                    observations.add(jObj("type" to "text", "text" to reminder))
                 }
                 // Chat Completions requires all tool replies before any user image blocks.
-                if (observations.size > 0) messages.add(jObj("role" to "user", "content" to observations))
+                // Send plain String content when there are no images (required by text-only APIs like DeepSeek).
+                if (observations.size > 0) {
+                    val hasImage = observations.items.any { (it as? JObj)?.get("type") != "text" }
+                    val content: Any = if (hasImage) observations else observations.items
+                        .mapNotNull { (it as? JObj)?.strOrNull("text") }
+                        .joinToString("\n")
+                    messages.add(jObj("role" to "user", "content" to content))
+                }
             }
             val limitMsg = "已达到最大步数上限（$maxSteps 步），任务暂停。"
             onProgress(HarnessStepEntry(step, "done", limitMsg))
@@ -1284,6 +1282,7 @@ internal class MiniHarness(
                 return finishResult(false, "已手动停止任务。", cancelledRun = true)
             }
             val msg = "执行失败：${e.message ?: e.javaClass.simpleName}"
+            runCatching { onDebugEvent(jObj("event" to "error", "step" to step, "message" to msg)) }
             onProgress(HarnessStepEntry(step, "error", msg, detail = msg, ok = false))
             return finishResult(false, msg)
         }
@@ -1293,7 +1292,9 @@ internal class MiniHarness(
         if (parsed == null) return null
         val ui = parsed.objOrNull("ui")
         val opened = parsed.strOrNull("opened")?.takeIf { it.isNotEmpty() }
-        val pkg = ui?.strOrNull("package")?.takeIf { it.isNotEmpty() } ?: opened
+        val pkg = ui?.strOrNull("package")?.takeIf { it.isNotEmpty() }
+            ?: parsed.strOrNull("package")?.takeIf { it.isNotEmpty() }
+            ?: opened
         val targets = ui?.arrOrNull("targets")
         val fact = if (targets != null && targets.size > 0) {
             val labels = ArrayList<String>()
@@ -1313,6 +1314,7 @@ internal class MiniHarness(
     }
 
     private fun awaitPause(step: Int, message: String, fromAskUser: Boolean): Pair<Boolean, String> {
+        runCatching { onDebugEvent(jObj("event" to "pause", "step" to step, "ask_user" to fromAskUser)) }
         actions.invalidate()
         val cb = onPauseState ?: run {
             pauseRequested.set(false)
@@ -1453,7 +1455,7 @@ internal class MiniHarness(
         }
     }
 
-    private val actions = HarnessAct(config.vision, { cancelled.get() || pauseRequested.get() }, sleeper) { name, args, settle ->
+    private val actions = HarnessAct(engine, config.vision, { cancelled.get() || pauseRequested.get() }, sleeper) { name, args, settle ->
         reviewTool(name, args) {
             val stopping = { cancelled.get() || pauseRequested.get() }
             if (settle) engine.stableScreenshot(args, stopping) else engine.executeTool(name, args, stopping)
@@ -1461,8 +1463,7 @@ internal class MiniHarness(
     }
 
     private fun invokeMcpTool(name: String, arguments: JObj): ToolInvocation {
-        if (name != "act") return ToolInvocation("Use act with steps, or ask_user.", null, true)
-        val res = actions.execute(arguments)
+        val res = actions.execute(name, arguments)
         val isError = res.boolOrNull("isError") == true
         val content = res.arrOrNull("content")
         var imagePair: Pair<String, String>? = null

@@ -136,7 +136,7 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.9.1"
+        const val VERSION = "0.9.2"
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
         private val BLOCKED_PACKAGES = setOf(
             "com.android.permissioncontroller",
@@ -148,6 +148,19 @@ internal class McpEngine(
 
     private val execLock = Any()
     private val snapshots = SnapshotStore(renderer, clockMs, sleeper)
+    private val batchId = ThreadLocal<String>()
+
+    // Do not hold execLock across waits or a user window review.
+    internal fun withBatch(id: String?, run: () -> JObj): JObj {
+        if (id == null) return run()
+        batchId.set(id)
+        try {
+            return run()
+        } finally {
+            batchId.remove()
+            synchronized(execLock) { snapshots.releaseBatch(id) }
+        }
+    }
 
     fun clearSnapshots() {
         synchronized(execLock) { snapshots.clear() }
@@ -155,7 +168,7 @@ internal class McpEngine(
 
     internal inner class Session {
         private var stop: () -> Boolean = { false }
-        private val actions = HarnessAct(true, { stop() }, sleeper) { name, args, settle ->
+        private val actions = HarnessAct(this@McpEngine, true, { stop() }, sleeper) { name, args, settle ->
             if (settle) stableScreenshot(args, stop) else executeTool(name, args, stop)
         }
         fun schemas() = actions.mcpTools()
@@ -165,7 +178,7 @@ internal class McpEngine(
             stop = cancelled
             try {
                 return when (name) {
-                    "act" -> actions.execute(args)
+                    "device", "app", "act" -> actions.execute(name, args)
                     "ask_user" -> {
                         val message = args["message"] as? String
                         if (message.isNullOrBlank() || args.size() != 1) {
@@ -175,7 +188,7 @@ internal class McpEngine(
                         wrapDataResult(jObj("ok" to true, "needs_user" to true, "message" to message,
                             "instruction" to "Show this message to the user. Wait for their reply, then refresh with act steps=[]."))
                     }
-                    else -> toolErrorResult("unknown_tool", "Use act or ask_user.")
+                    else -> toolErrorResult("unknown_tool", "Use device, app, act or ask_user.")
                 }
             } finally {
                 stop = { false }
@@ -211,10 +224,11 @@ internal class McpEngine(
                     "capabilities" to jObj("tools" to jObj("listChanged" to false)),
                     "serverInfo" to jObj("name" to "Manoe", "version" to VERSION),
                     "instructions" to (
-                        "Control the phone with `act` (ordered single-key steps followed by automatic observation; `steps: []` observes only) " +
-                            "and `ask_user` (pause for manual user input, then refresh with `steps: []`). " +
-                            "Image IDs and [x,y] coordinates refer to the latest screenshot before any screen change. " +
-                            "On partial errors, check `completed` and continue from the remaining steps."
+                        "Use `app` to open a named app (`action=\"open\"`) or search installed apps (`action=\"list\"`), " +
+                            "`device` to inspect status, `act` to run ordered single-key steps with automatic observation (`steps: []` observes only), " +
+                            "and `ask_user` when manual input or confirmation is needed (refresh with `steps: []` after the user replies). " +
+                            "All pixel coordinates and zoomed crops use the last full screenshot's pixel space. " +
+                            "On partial batch errors, check `completed` and continue from the remaining steps."
                         )
                 )
                 Triple(JsonCodec.stringify(rpcResult(id, result)), "initialize", true)
@@ -314,9 +328,22 @@ internal class McpEngine(
                     "screenshot" -> runScreenshot(args, if (settle) checkActive else null)
                     "find" -> wrapDataResult(runFind(args))
                     "wait_for" -> wrapDataResult(runWaitFor(args, checkActive))
-                    "app" -> runAppOpen(args)
+                    "app" -> runApp(args)
+                    "device" -> {
+                        val info = backend.info(clockMs() + 5000L)
+                        val meta = backend.deviceMetadata()
+                        val status = jObj("ok" to true, "model" to meta.model, "sdk" to meta.sdk,
+                            "width" to info.width, "height" to info.height, "rotation" to info.rotation,
+                            "screen_on" to info.screenOn, "policy" to meta.policy.wire,
+                            "capabilities" to jArrFromList(meta.capabilities))
+                        if (info.effectivePkg.isEmpty()) status.put("protected_reason",
+                            info.protectedReason ?: if (info.screenOn) "protected_screen" else "screen_locked")
+                        else status.put("package", info.effectivePkg).put("activity", info.effectiveActivity)
+                        wrapDataResult(status)
+                    }
                     "click" -> runClick(args)
                     "swipe" -> runSwipe(args)
+                    "gesture" -> runParallel(args)
                     "input_text" -> runInputText(args)
                     "key" -> runKey(args)
                     else -> toolErrorResult("unknown_tool", "Unknown tool: $name")
@@ -479,6 +506,7 @@ internal class McpEngine(
             source = makeSource(deadline),
             quality = quality,
             annotateView = annotate,
+            showRuler = args.boolOrNull("ruler"),
             regionLabel = regionLabel,
             regionBox = regionBox,
             snapshotId = snapshotId,
@@ -508,12 +536,23 @@ internal class McpEngine(
         checkActive()
     }
 
-    private fun waitStableVisual(deadline: Long, checkActive: () -> Unit): JObj {
+    private fun waitVisual(condition: String, deadline: Long, checkActive: () -> Unit): JObj {
         val source = makeSource(deadline)
         checkActive()
         val first = source.captureFrame(withTree = false)
         val firstState = DisplayState(first.info.rotation, first.info.effectivePkg)
         var previous = first.image
+        if (condition == "changed") {
+            val before = snapshots.batchFrame(batchId.get())
+            if (before != null) {
+                if (before.state != firstState || before.frame.width != first.image.width ||
+                    before.frame.height != first.image.height) throw McpToolError("display_changed")
+                previous = before.frame
+                if (Vision.changed(previous, first.image) && clockMs() <= deadline) {
+                    return jObj("ok" to true, "condition" to condition)
+                }
+            }
+        }
         while (clockMs() < deadline) {
             pauseFor(min(250L, deadline - clockMs()), checkActive)
             if (clockMs() >= deadline) break
@@ -522,10 +561,10 @@ internal class McpEngine(
             if (state != firstState || next.image.width != previous.width || next.image.height != previous.height) {
                 throw McpToolError("display_changed")
             }
-            if (!Vision.changed(previous, next.image) && clockMs() <= deadline) {
-                return jObj("ok" to true, "condition" to "stable")
+            if (Vision.changed(previous, next.image) == (condition == "changed") && clockMs() <= deadline) {
+                return jObj("ok" to true, "condition" to condition)
             }
-            previous = next.image
+            if (condition == "stable") previous = next.image
         }
         throw McpToolError("wait_timeout")
     }
@@ -536,15 +575,15 @@ internal class McpEngine(
         if (timeoutSec < 0.0 || timeoutSec > 30.0) {
             throw IllegalArgumentException("timeout must be 0..30")
         }
-        if (condition == "stable") {
+        if (condition in setOf("changed","stable")) {
             require(timeoutSec > 0)
-            return waitStableVisual(clockMs() + (timeoutSec * 1000).toLong(), checkActive)
+            return waitVisual(condition, clockMs() + (timeoutSec * 1000).toLong(), checkActive)
         }
-        if (condition != "visible" && condition != "foreground") {
+        if (condition !in setOf("visible","focused","gone","foreground","leave")) {
             throw IllegalArgumentException("invalid condition '$condition'")
         }
         val pkg = args.strOrNull("package")
-        val selector = if (condition == "foreground") {
+        val selector = if (condition == "foreground" || condition == "leave") {
             if (pkg.isNullOrEmpty() || !packagePattern.matches(pkg)) throw IllegalArgumentException("expected package")
             null
         } else {
@@ -557,12 +596,18 @@ internal class McpEngine(
                 throw McpToolError("wait_timeout", "wait_timeout")
             }
             val ok = try {
-                if (pkg != null) {
+                if (selector == null) {
                     val active = backend.info(max(clockMs() + 4000L, deadline)).effectivePkg
-                    active.isNotEmpty() && active == pkg
+                    active.isNotEmpty() && (active == pkg) == (condition == "foreground")
                 } else {
-                    val (parsed, _) = backend.tree(max(clockMs() + 5000L, deadline))
-                    UiEngine.match(parsed, selector!!).isNotEmpty()
+                    val (parsed, info) = backend.tree(max(clockMs() + 5000L, deadline))
+                    if (info.foregroundProtected) throw protectedError(info)
+                    val matches = UiEngine.match(parsed, selector)
+                    when (condition) {
+                        "gone" -> matches.isEmpty() && !parsed.truncated
+                        "focused" -> matches.any { it.attr("focused") == "true" }
+                        else -> matches.isNotEmpty()
+                    }
                 }
             } catch (e: Rejected) {
                 val transient = e.code in setOf("not_ready", "no_focused_app_window", "display_changed")
@@ -579,6 +624,16 @@ internal class McpEngine(
         }
     }
 
+    private fun searchApps(catalog: List<Pair<String, String>>, query: String): List<Pair<String, String>> {
+        val words = query.lowercase().split(Regex("[^\\p{L}\\p{N}]+")).filter { it.length >= 3 }
+        val needle = query.lowercase().filterNot(Char::isWhitespace)
+        if (needle.isEmpty()) return catalog
+        return catalog.filter { (pkg, label) ->
+            val key = label.lowercase().filterNot(Char::isWhitespace)
+            key.contains(needle) || pkg.lowercase().contains(needle) || words.any { it == key }
+        }
+    }
+
     private fun resolveAppMatch(catalog: List<Pair<String, String>>, name: String): Pair<String, String> {
         val raw = name.trim()
         if (raw.isEmpty()) throw McpToolError("ambiguous_or_missing_app")
@@ -586,13 +641,9 @@ internal class McpEngine(
         if (exact.size == 1) return exact[0]
         val exactCi = catalog.filter { it.second.equals(raw, ignoreCase = true) }
         if (exactCi.size == 1) return exactCi[0]
-        val normNeedle = raw.lowercase().replace(Regex("\\s+"), "")
-        val fuzzy = catalog.filter { (p, label) ->
-            val normLabel = label.lowercase().replace(Regex("\\s+"), "")
-            normLabel.contains(normNeedle) || p.lowercase().contains(normNeedle)
-        }
+        val fuzzy = searchApps(catalog, raw)
         if (fuzzy.size == 1) return fuzzy[0]
-        val suggestions = (if (fuzzy.isNotEmpty()) fuzzy else catalog).take(6)
+        val suggestions = fuzzy.take(6)
             .joinToString(", ") { (p, label) -> "$label ($p)" }
         val msg = if (suggestions.isNotEmpty()) {
             "ambiguous_or_missing_app: candidates=[$suggestions]"
@@ -602,8 +653,16 @@ internal class McpEngine(
         throw McpToolError("ambiguous_or_missing_app", msg)
     }
 
-    private fun runAppOpen(args: JObj): JObj {
+    private fun runApp(args: JObj): JObj {
         val action = args.str("action")
+        if (action == "list") {
+            require(!args.has("name") && !args.has("package")) { "Use query to filter the app list" }
+            val query = args.strOrNull("query").orEmpty().trim()
+            val matches = searchApps(backend.apps(clockMs() + 15_000L), query)
+            return wrapDataResult(jObj("ok" to true, "total" to matches.size,
+                "apps" to jArrFromList(matches.map { (p, label) -> jObj("name" to label, "package" to p) })))
+        }
+        require(!args.has("query")) { "Use name or package for open" }
         if (action != "open") throw IllegalArgumentException("invalid app action '$action'")
         val name = args.strOrNull("name")
         val pkg = args.strOrNull("package")
@@ -645,7 +704,7 @@ internal class McpEngine(
         val targetId = args.strOrNull("target_id")
         val snapshotId = args.strOrNull("snapshot_id")
         val gesture = args.strOrNull("gesture") ?: "tap"
-        if (gesture != "tap" && gesture != "long") throw IllegalArgumentException("invalid gesture")
+        if (gesture !in setOf("tap","long","double")) throw IllegalArgumentException("invalid gesture")
 
         val deadline = clockMs() + 20_000L
         val point: Pair<Int, Int>
@@ -684,14 +743,38 @@ internal class McpEngine(
             throw IllegalArgumentException("choose exactly one complete click mode")
         }
 
-        val baseline = snapshots.latestView(expected)
-        snapshots.clear()
+        val baseline = snapshots.latestView(expected, batchId.get())
+        snapshots.clear(batchId.get())
         val duration = if (gesture == "long") 800 else 80
         onVisualEvent(VisualEvent.Tap(point.first, point.second, visualLabel, visualBox, gesture))
-        backend.tap(point.first, point.second, duration, expected, deadline)
+        if (gesture == "double") {
+            val tap = TouchStroke(point.first, point.second, point.first, point.second, 70)
+            backend.gesture(listOf(tap, tap.copy(start = 150)), expected, deadline)
+        } else backend.tap(point.first, point.second, duration, expected, deadline)
         val result = snapshots.recordTap(point, expected, baseline)
         result.put("ok", true)
         return wrapDataResult(result)
+    }
+
+    private fun runParallel(args: JObj): JObj {
+        val deadline = clockMs() + 20_000L
+        val info = requireActiveTargetScreen(deadline)
+        val fingers = args.arrOrNull("fingers")!!.items
+        require(fingers.size in 2..5)
+        val source = makeSource(deadline, info)
+        val paths = fingers.map { finger ->
+            val coords = (finger as JArr).items
+            require(coords.size == 2 || coords.size == 4)
+            val pts = snapshots.resolve(source, coords.chunked(2).map {
+                (it[0] as Number).toInt() to (it[1] as Number).toInt()
+            }, args.str("snapshot_id"))
+            TouchStroke(pts.first().first, pts.first().second, pts.last().first, pts.last().second,
+                if (pts.size == 1) 80 else DEFAULT_SWIPE_DURATION_MS)
+        }
+        snapshots.clear(batchId.get())
+        onVisualEvent(VisualEvent.Action("多指手势", "${paths.size} 指"))
+        backend.gesture(paths, info.toTargetScreen(), deadline)
+        return wrapDataResult(jObj("ok" to true))
     }
 
     private fun runSwipe(args: JObj): JObj {
@@ -737,15 +820,17 @@ internal class McpEngine(
             last = pts[1]
         }
 
-        val swipeLabel = when (direction) {
+        val drag = args["drag"] == true
+        val swipeLabel = if (drag) "拖动" else when (direction) {
             "up" -> "向上"
             "down" -> "向下"
             "left" -> "向左"
             "right" -> "向右"
             else -> ""
         }
-        val stroke = TouchStroke(first.first, first.second, last.first, last.second, DEFAULT_SWIPE_DURATION_MS, holdMs = DEFAULT_SWIPE_HOLD_MS)
-        snapshots.clear()
+        val stroke = TouchStroke(first.first, first.second, last.first, last.second, DEFAULT_SWIPE_DURATION_MS,
+            holdMs = if (drag) 0 else DEFAULT_SWIPE_HOLD_MS, drag = drag)
+        snapshots.clear(batchId.get())
         onVisualEvent(VisualEvent.Swipe(first.first, first.second, last.first, last.second, swipeLabel))
         backend.swipe(stroke, expected, deadline)
         return wrapDataResult(jObj("ok" to true))
@@ -756,7 +841,7 @@ internal class McpEngine(
         if (text.length > 16384) throw McpToolError("invalid_length")
         val deadline = clockMs() + 15_000L
         val info = requireActiveTargetScreen(deadline)
-        snapshots.clear()
+        snapshots.clear(batchId.get())
         onVisualEvent(VisualEvent.Input(text.length, cleared = false))
         backend.input(text, info.toTargetScreen(), deadline)
         return wrapDataResult(jObj("ok" to true, "method" to "accessibility", "status" to "accepted"))
@@ -766,7 +851,7 @@ internal class McpEngine(
         val keyName = args.str("key")
         if (keyName !in SUPPORTED_KEYS) throw McpToolError("unsupported_agent_capability")
         val deadline = clockMs() + 15_000L
-        snapshots.clear()
+        snapshots.clear(batchId.get())
         val keyLabel = when (keyName) {
             "home" -> "回到桌面"
             "back" -> "返回"
@@ -782,12 +867,14 @@ internal class McpEngine(
 
     private val TOOL_ALLOWED_ARGS: Map<String, Set<String>> = mapOf(
         "ui_tree" to setOf("compact"),
-        "screenshot" to setOf("quality", "annotate", "region", "snapshot_id", "include_ui"),
+        "screenshot" to setOf("quality", "annotate", "region", "snapshot_id", "include_ui", "ruler"),
         "find" to setOf("selector"),
         "wait_for" to setOf("condition", "selector", "package", "timeout"),
-        "app" to setOf("action", "name", "package"),
+        "device" to emptySet(),
+        "app" to setOf("action", "name", "package", "query"),
         "click" to setOf("x", "y", "target_id", "snapshot_id", "selector", "gesture"),
-        "swipe" to setOf("x1", "y1", "x2", "y2", "snapshot_id", "direction"),
+        "swipe" to setOf("x1", "y1", "x2", "y2", "snapshot_id", "direction", "drag"),
+        "gesture" to setOf("fingers", "snapshot_id"),
         "input_text" to setOf("text"),
         "key" to setOf("key")
     )

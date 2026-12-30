@@ -483,7 +483,7 @@ class Agent : Application() {
     internal fun buildAgentConfigPrompt(key: ApiKeyRecord): String {
         val url = if (config.bindAll) primaryLanUrl() else loopbackUrl()
         val extra = if (config.bindAll) "\n如果是运行在这台手机本机的 Agent（如 dsh / Termux），请将 url 改为：${loopbackUrl()}" else ""
-        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中。确认工具列表为 act 和 ask_user，再调用 act({"steps":[],"observe":{"mode":"none"}}) 验收连通性。$extra
+        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中。确认工具列表为 device、app、act 和 ask_user，再调用 act({"steps":[],"observe":{"mode":"none"}}) 验收连通性。$extra
 
 ```json
 {

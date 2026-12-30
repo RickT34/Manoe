@@ -300,14 +300,22 @@ internal class OverlayHud(
             val prefix = if (aiActive && step > 0) "AI 第 $step 步" else "MCP"
             when (event) {
                 is VisualEvent.Tap -> {
-                    val verb = if (event.gesture == "long") "长按" else "点击"
+                    val verb = when (event.gesture) {
+                        "long" -> "长按"
+                        "double" -> "双击"
+                        else -> "点击"
+                    }
                     val targetDesc = if (event.label.isNotEmpty()) "「${event.label.take(18)}」" else "(${event.x}, ${event.y})"
                     currentTitle = "$prefix · $verb $targetDesc"
                     ensureAttachedAndVisible()
                     canvasView?.addTap(event.x.toFloat(), event.y.toFloat(), "$verb $targetDesc", event.box)
                 }
                 is VisualEvent.Swipe -> {
-                    val tag = if (event.label.isNotEmpty()) "滑动 · ${event.label}" else "滑动手势"
+                    val tag = when (event.label) {
+                        "拖动" -> event.label
+                        "" -> "滑动手势"
+                        else -> "滑动 · ${event.label}"
+                    }
                     currentTitle = "$prefix · $tag"
                     ensureAttachedAndVisible()
                     canvasView?.addSwipe(event.x1.toFloat(), event.y1.toFloat(), event.x2.toFloat(), event.y2.toFloat(), tag)

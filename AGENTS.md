@@ -6,7 +6,7 @@
 
 ## Step 1：获取并安装 Manoe APK（Android 11+）
 
-- **直接下载（推荐）**：引导用户从 GitHub Releases 下载最新 `manoe-v0.9.1.apk` 安装到手机。
+- **直接下载（推荐）**：引导用户从 GitHub Releases 下载最新 `manoe-v0.9.2.apk` 安装到手机。
 - **源码构建（Linux / macOS / WSL，仅需 JDK 21 + curl + unzip + python3）**：
   ```bash
   bash app/build.sh
@@ -49,14 +49,14 @@ Streamable HTTP MCP 配置模板：
 
 连通验收：
 1. `GET http://<地址>:18080/health` 返回 `{"ok":true,"server":"manoe-standalone","accessibility_ready":true,...}`。
-2. 确认 MCP 工具列表为 `act` 和 `ask_user`。调用 `act({"steps":[],"observe":{"mode":"none"}})`，确认 `ok: true`。
+2. 确认 MCP 工具列表为 `device`、`app`、`act` 和 `ask_user`。调用 `act({"steps":[],"observe":{"mode":"none"}})`，确认 `ok: true`。
 
 ---
 
 ## 安全红线、能力边界与开发测试
 
 - **禁止试图绕过手机端本地安全策略**；若遇到 `protected_screen`、`screen_locked`、`protected_package` 拦截，向用户说明原因，由用户决定是否在手机本地解锁或调整策略。
-- **Manoe 自身界面始终受保护**：不允许通过 MCP 点击或读取 Manoe 内的 API 密钥与模型配置；若前台停留在 Manoe 页面，请先用 `act({"steps":[{"key":"home"}]})` 或 `act({"steps":[{"open":"目标应用名"}]})` 切到目标应用。
+- **Manoe 自身界面始终受保护**：不允许通过 MCP 点击或读取 Manoe 内的 API 密钥与模型配置；若前台停留在 Manoe 页面，请先用 `act({"steps":[{"key":"home"}]})` 或 `app({"action":"open","name":"目标应用名"})` 切到目标应用。
 - **文本输入边界**：`type` 基于无障碍 `ACTION_SET_TEXT`，在部分复杂 WebView、游戏或自定义安全键盘下可能不被目标控件响应，此时请提示用户手动输入或改用界面交互。
 - **禁止将 API Key、模型密钥或构建产物（`app/build/`）提交到 Git**。
 - **开发测试命令**：

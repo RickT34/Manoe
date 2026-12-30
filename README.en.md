@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.1-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/Android-11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.4 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
 
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Plug in any OpenAI-compatible model API and submit natural-language tasks right on your phone's home tab; live thinking summaries and on-screen actions are displayed in real time as it executes.
-- **🔌 Lean Yet Powerful MCP Core**: Powered by `act` and `ask_user` and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
+- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act` and `ask_user` and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
 - **🎯 On-Device Hybrid Visual Targeting**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 dense-screen partitioning (`R`), and more (see [Precision Page Targeting](#-precision-page-targeting)).
 - **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, and two device-local security policies (`balanced` / `full-access`).
 
@@ -69,7 +69,7 @@
 
 #### Step 1: Install the Manoe APK (Android 11–15)
 
-- Download `manoe-v0.9.1.apk` from [Releases](../../releases) and install it on your phone;
+- Download `manoe-v0.9.2.apk` from [Releases](../../releases) and install it on your phone;
 - Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -125,9 +125,9 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-The built-in agent and external MCP clients share two tools, `act` and `ask_user`. To observe, call `act` with `{"steps":[]}`. To tap a control shown in that observation, use `{"steps":[{"tap":"T06"}]}` with its actual ID. Each batch observes automatically. Keep the session ID returned at initialization.
+The built-in agent and external MCP clients share four tools, `device`, `app`, `act` and `ask_user`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect status. To observe, call `act` with `{"steps":[]}`. To tap a control shown in that observation, use `{"steps":[{"tap":"T06"}]}` with its actual ID. Each batch observes automatically. Keep the session ID returned at initialization.
 
-Use pixels from the latest screenshot. Request drawn labels with `{"steps":[],"observe":{"annotate":true}}`. For manual intervention, show the message from `ask_user` and wait for the user before resuming.
+Batch gestures in order. Use pixels from the latest full screenshot, even after zooming. Visual surfaces include labels and rulers by default. Disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`. For manual intervention, show the message from `ask_user` and wait for the user before resuming.
 
 ## 🔧 Developer Docs
 

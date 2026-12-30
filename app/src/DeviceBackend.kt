@@ -38,7 +38,7 @@ internal data class DeviceInfoSnapshot(
 
 internal data class TouchStroke(
     val x: Int, val y: Int, val endX: Int, val endY: Int, val duration: Int, val start: Int = 0,
-    val holdMs: Int = 0
+    val holdMs: Int = 0, val drag: Boolean = false
 ) {
     // A stationary pointer may produce no MOVE events. Reserve the final pixel
     // for a slow continuation so velocity trackers actually see the stop.
@@ -77,6 +77,9 @@ internal interface DeviceBackend {
     fun apps(deadlineMs: Long): List<Pair<String, String>>
     fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
     fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long)
+    fun gesture(paths: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long) {
+        throw Rejected("unsupported_agent_capability")
+    }
     fun input(text: String, expected: TargetScreen, deadlineMs: Long)
     fun key(keyName: String, deadlineMs: Long)
     fun openApp(pkg: String, deadlineMs: Long)

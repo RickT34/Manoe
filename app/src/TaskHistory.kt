@@ -528,7 +528,8 @@ internal object DebugTraceExporter {
     fun buildTrace(
         record: TaskRecord,
         env: DebugTraceEnv = DebugTraceEnv(),
-        exportedAtMs: Long = System.currentTimeMillis()
+        exportedAtMs: Long = System.currentTimeMillis(),
+        rawEvents: JArr = JArr()
     ): JObj {
         val baseTimeMs = record.startedAtMs.takeIf { it > 0L }
             ?: record.steps.firstOrNull { it.timestampMs > 0L }?.timestampMs
@@ -552,7 +553,51 @@ internal object DebugTraceExporter {
         val errorRows = JArr()
         val stepRows = JArr()
 
-        record.steps.forEachIndexed { idx, s ->
+        val events = rawEvents.items.filterIsInstance<JObj>()
+        val useRaw = events.any { it["event"] == "llm_turn" || it["event"] == "tool_call" }
+        val timings = linkedMapOf<String, Long>()
+        val strategies = linkedMapOf<String, Int>()
+        var checkpoints = 0
+        val statsSteps = if (!useRaw) record.steps else events.mapNotNull { event ->
+            fun number(key: String) = (event[key] as? Number)?.toLong() ?: 0L
+            val step = number("step").toInt()
+            val timestamp = number("timestamp_ms")
+            when (event["event"]) {
+                "llm_turn" -> TaskStepDetail(step, "note", "", durationMs = number("llm_ms"),
+                    timestampMs = timestamp, promptTokens = number("prompt_tokens").toInt(),
+                    completionTokens = number("completion_tokens").toInt(), cachedTokens = number("cached_tokens").toInt())
+                "tool_call" -> {
+                    event.objOrNull("execution")?.let { execution ->
+                        for ((k, v) in execution.entries) {
+                            if (v is Number) timings[k] = (timings[k] ?: 0L) + v.toLong()
+                        }
+                        execution.strOrNull("strategy")?.let { strategies[it] = (strategies[it] ?: 0) + 1 }
+                    }
+                    val name = event.strOrNull("tool_name").orEmpty()
+                    TaskStepDetail(step, "tool", name, event.strOrNull("tool_text").orEmpty().take(400),
+                        name, event["ok"] != false, number("duration_ms"), timestamp)
+                }
+                "error" -> {
+                    val msg = event.strOrNull("message").orEmpty()
+                    TaskStepDetail(step, "error", msg, msg, ok = false, timestampMs = timestamp)
+                }
+                else -> {
+                    when (event["event"]) {
+                        "checkpoint" -> {
+                            checkpoints++
+                            loopNudges++
+                        }
+                        "pause" -> pauses++
+                        "compaction" -> compactions++
+                    }
+                    null
+                }
+            }
+        }.let { mapped ->
+            if (!useRaw || mapped.any { it.kind == "error" }) mapped
+            else mapped + record.steps.filter { it.kind == "error" }
+        }
+        statsSteps.forEachIndexed { idx, s ->
             val offsetMs = if (s.timestampMs > 0L) (s.timestampMs - baseTimeMs).coerceAtLeast(0L) else 0L
             val cleanSummary = sanitizeText(s.summary)
             val cleanDetail = sanitizeText(s.detail)
@@ -569,7 +614,7 @@ internal object DebugTraceExporter {
                 acc.totalMs += s.durationMs.coerceAtLeast(0L)
                 if (s.durationMs > acc.maxMs) acc.maxMs = s.durationMs
             } else if ((s.kind == "note" || s.kind == "done") &&
-                (s.durationMs > 0L || s.promptTokens > 0 || s.completionTokens > 0)
+                (useRaw || s.durationMs > 0L || s.promptTokens > 0 || s.completionTokens > 0)
             ) {
                 llmCalls++
                 llmDurationMs += s.durationMs.coerceAtLeast(0L)
@@ -602,6 +647,12 @@ internal object DebugTraceExporter {
                 )
             }
 
+        }
+
+        record.steps.forEachIndexed { idx, s ->
+            val offsetMs = if (s.timestampMs > 0L) (s.timestampMs - baseTimeMs).coerceAtLeast(0L) else 0L
+            val cleanSummary = sanitizeText(s.summary)
+            val cleanDetail = sanitizeText(s.detail)
             val row = jObj(
                 "index" to idx,
                 "step" to s.step,
@@ -704,6 +755,10 @@ internal object DebugTraceExporter {
             "summary" to jObj(
                 "turns_count" to record.turns.size,
                 "trace_entries" to record.steps.size,
+                "stats_source" to if (useRaw) "raw_events" else "steps",
+                "execution_totals" to jObj(*timings.toList().toTypedArray()),
+                "observation_strategies" to jObj(*strategies.toList().toTypedArray()),
+                "progress_checkpoints" to checkpoints,
                 "total_duration_ms" to record.durationMs,
                 "llm_calls" to llmCalls,
                 "llm_duration_ms" to llmDurationMs,

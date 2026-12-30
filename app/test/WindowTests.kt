@@ -184,14 +184,14 @@ internal fun checkWindowGuards() {
     val missingBoth = PermissionStatus(accessibility = false, notifications = false, batteryUnrestricted = false)
     check(!missingBoth.coreReady && missingBoth.missingCore == listOf("无障碍服务", "前台通知"))
     val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.BALANCED, sessionCapabilities(31))
-    check(toolsMissing.map { it.name } == listOf("act", "ask_user"))
-    check(!toolsMissing[0].available && toolsMissing[1].available)
+    check(toolsMissing.map { it.name } == listOf("act", "app", "device", "ask_user"))
+    check(toolsMissing.filter { it.available }.map { it.name } == listOf("ask_user"))
     check("无障碍服务" in toolsMissing[0].requirement && "前台通知" in toolsMissing[0].requirement)
 
     val readyPerms = PermissionStatus(accessibility = true, notifications = true, batteryUnrestricted = true)
     check(readyPerms.coreReady && readyPerms.missingCore.isEmpty())
     val toolsReady = evaluateTools(readyPerms, SecurityPolicy.BALANCED, sessionCapabilities(31))
-    check(toolsReady.size == 2 && toolsReady.all { it.available && it.requirement == "已就绪" })
+    check(toolsReady.size == 4 && toolsReady.all { it.available && it.requirement == "已就绪" })
 
     // Embedded launcher widget node package & virtual window checks (e.g. MIUI desktop widgets)
     check(acceptsNodePackage("com.miui.home", "com.miui.home", SecurityPolicy.BALANCED))

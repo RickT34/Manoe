@@ -11,7 +11,7 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
 
 1. 确认已开启 **前台通知** 权限，使 `ServerService` 以 `ForegroundService` 持续保活。
 2. 在 **设置** → **权限与运行** 中将 **电池优化** 设为 **无限制**。
-3. 小米 / 澎湃 OS 建议在应用详情中同步开启 **自启动** 与 **后台弹出界面**，确保后台调用 `act` 的 `open` 步骤 可顺利拉起目标应用。
+3. 小米 / 澎湃 OS 建议在应用详情中同步开启 **自启动** 与 **后台弹出界面**，确保后台调用 `app` 的 `open` 操作可顺利拉起目标应用。
 
 ## 3. 电脑端 Agent 连不上 `http://<手机IP>:18080/mcp`
 
@@ -21,7 +21,7 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
    ```bash
    curl http://<手机IP>:18080/health
    ```
-   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.9.1","accessibility_ready":true,...}`。
+   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.9.2","accessibility_ready":true,...}`。
 
 ## 4. 如何在不同网络 / 跨公网下安全远程接入？（Tailscale 指南）
 
@@ -51,7 +51,7 @@ Manoe 的 `type` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现，不�
 这是手机端安全策略的正常拦截：
 - 若为 `screen_locked`，请先解锁手机屏幕；
 - `balanced` 默认允许读取桌面和通知栏。大面积遮挡可能触发 `window_overlap`，内置 AI 可请求本机审查普通窗口。外部 MCP 用户需手动处理遮挡后重试。
-- 注意 **Manoe 自身界面始终受保护**：`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `act({"steps":[{"key":"home"}]})` 或 `act({"steps":[{"open":"目标应用名"}]})` 离开 Manoe 页面。
+- 注意 **Manoe 自身界面始终受保护**：`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `act({"steps":[{"key":"home"}]})` 或 `app({"action":"open","name":"目标应用名"})` 离开 Manoe 页面。
 
 ## 7. 内置 AI 任务提示接口错误或无法看图
 

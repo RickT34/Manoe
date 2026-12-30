@@ -166,8 +166,8 @@ class Bridge : AccessibilityService() {
         ask: (ReviewTarget) -> ReviewChoice, call: () -> JObj
     ): JObj {
         if (agent.policy != SecurityPolicy.BALANCED ||
-            name !in reviewTools || name == "key" && isEscapeKey(args.strOrNull("key").orEmpty()) ||
-            name == "app" && args.strOrNull("action") != "open") return call()
+            name !in reviewTools || name == "key" && isEscapeKey((args["key"] as? String).orEmpty()) ||
+            name == "app" && args["action"] != "open") return call()
         var request: ReviewTarget? = null
         try {
             surface(op = "info") { request = it }
@@ -733,16 +733,18 @@ class Bridge : AccessibilityService() {
             tree to surfaceInfo(current)
         }
 
-    internal fun performTouch(stroke: TouchStroke, target: TargetScreen, deadline: Long,
+    internal fun performTouch(paths: List<TouchStroke>, target: TargetScreen, deadline: Long,
                               live: () -> Unit, tap: Boolean) {
+        require(paths.size in 1..5)
+        val stroke = paths.first()
         val op = if (tap) "tap" else "swipe"
         val startedWallMs = System.currentTimeMillis()
         val startedElapsedMs = SystemClock.elapsedRealtime()
         val gestureRect = if (tap) {
             Rect(stroke.x - 1, stroke.y - 1, stroke.x + 1, stroke.y + 1)
         } else {
-            Rect(minOf(stroke.x, stroke.endX), minOf(stroke.y, stroke.endY),
-                maxOf(stroke.x, stroke.endX) + 1, maxOf(stroke.y, stroke.endY) + 1)
+            Rect(paths.minOf { minOf(it.x, it.endX) }, paths.minOf { minOf(it.y, it.endY) },
+                paths.maxOf { maxOf(it.x, it.endX) } + 1, paths.maxOf { maxOf(it.y, it.endY) } + 1)
         }
         var hudDebug: HudPassThroughDebug? = null
         var surfaceBounds: Box? = null
@@ -759,29 +761,37 @@ class Bridge : AccessibilityService() {
                 imeBounds = s.ime?.box()
                 fun inside(a: Int, b: Int) = screen.contains(a, b) && s.bounds.contains(a, b) &&
                     s.ime?.contains(a, b) != true
-                val (x, y, tx, ty, duration, start) = stroke
-                require(stroke.holdMs in 0..MAX_SWIPE_HOLD_MS)
-                require(start in 0 until MAX_GESTURE_MS && duration in 1..(MAX_GESTURE_MS - start))
-                requireSafe(inside(x, y) && inside(tx, ty), "invalid_args", "outside_interactive_bounds")
-                val pathBox = Rect(minOf(x, tx), minOf(y, ty), maxOf(x, tx) + 1, maxOf(y, ty) + 1)
-                requireSafe(s.ime?.let { Rect.intersects(pathBox, it) } != true, "invalid_args", "intersects_ime")
-                val tail = stroke.slowTail()
-                val path = Path().apply {
-                    moveTo(x.toFloat(), y.toFloat())
-                    if (x != tx || y != ty) lineTo((tail?.x ?: tx).toFloat(), (tail?.y ?: ty).toFloat())
-                }
-                val move = GestureDescription.StrokeDescription(path, start.toLong(), duration.toLong(), tail != null)
-                val gesture = GestureDescription.Builder().addStroke(move).build()
-                val release = tail?.let { t ->
-                    val finish = Path().apply {
-                        moveTo(t.x.toFloat(), t.y.toFloat())
-                        lineTo(tx.toFloat(), ty.toFloat())
+                val builder = GestureDescription.Builder()
+                var release: GestureDescription? = null
+                val dragDelay = 600L
+                for (finger in paths) {
+                    val (x, y, tx, ty, duration, start) = finger
+                    require(finger.holdMs in 0..MAX_SWIPE_HOLD_MS)
+                    require(start in 0 until MAX_GESTURE_MS && duration in 1..(MAX_GESTURE_MS - start))
+                    requireSafe(inside(x, y) && inside(tx, ty), "invalid_args", "outside_interactive_bounds")
+                    val pathBox = Rect(minOf(x, tx), minOf(y, ty), maxOf(x, tx) + 1, maxOf(y, ty) + 1)
+                    requireSafe(s.ime?.let { Rect.intersects(pathBox, it) } != true, "invalid_args", "intersects_ime")
+                    val tail = if (finger.drag) finger else finger.slowTail()
+                    require(tail == null || paths.size == 1)
+                    val path = Path().apply {
+                        moveTo(x.toFloat(), y.toFloat())
+                        if (!finger.drag && (x != tx || y != ty)) lineTo((tail?.x ?: tx).toFloat(), (tail?.y ?: ty).toFloat())
                     }
-                    GestureDescription.Builder().addStroke(
-                        move.continueStroke(finish, 0L, t.duration.toLong(), false)
-                    ).build()
+                    val move = GestureDescription.StrokeDescription(path, start.toLong(),
+                        if (finger.drag) dragDelay else duration.toLong(), tail != null)
+                    builder.addStroke(move)
+                    if (tail != null) {
+                        val finish = Path().apply {
+                            moveTo(tail.x.toFloat(), tail.y.toFloat())
+                            lineTo(tx.toFloat(), ty.toFloat())
+                        }
+                        release = GestureDescription.Builder().addStroke(
+                            move.continueStroke(finish, 0L, tail.duration.toLong(), false)
+                        ).build()
+                    }
                 }
-                val hold = stroke.start + stroke.duration + stroke.holdMs
+                val gesture = builder.build()
+                val hold = paths.maxOf { it.start + it.duration + it.holdMs + if (it.drag) dragDelay.toInt() else 0 }
                 val pending = PendingGesture()
                 val limit = gestureBudget(deadline, SystemClock.elapsedRealtime(), hold)
                 val expires = SystemClock.elapsedRealtime() + limit
@@ -867,7 +877,7 @@ class Bridge : AccessibilityService() {
                             imeBounds = imeBounds,
                             gestureRect = gestureRect.box(),
                             hud = hudDebug,
-                            strokes = listOf(stroke),
+                            strokes = paths,
                             result = outcome,
                             errorCode = errCode,
                             errorDetail = errDetail,

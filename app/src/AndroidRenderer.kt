@@ -104,6 +104,58 @@ internal class AndroidRenderer : ImageRenderer {
         canvas.drawLine(cx, cy - arm + 1f, cx, cy + arm - 1f, accent)
     }
 
+    private fun paintRuler(bmp: Bitmap, area: Box) {
+        if (bmp.width < 80 || bmp.height < 56) return
+        val canvas = Canvas(bmp)
+        val font = (max(bmp.width, bmp.height) / 64f).coerceIn(12f, 21f)
+        val text = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = font
+            typeface = Typeface.MONOSPACE
+            textAlign = Paint.Align.CENTER
+        }
+        val line = Paint().apply { strokeWidth = 1f }
+        fun label(value: Int, x: Float, y: Float) {
+            val number = value.toString()
+            text.style = Paint.Style.STROKE
+            text.strokeWidth = 3f
+            text.color = 0xe0101822.toInt()
+            canvas.drawText(number, x, y, text)
+            text.style = Paint.Style.FILL
+            text.color = 0xffffffff.toInt()
+            canvas.drawText(number, x, y, text)
+        }
+        val margin = text.measureText(max(area.right, area.bottom).toString()) / 2 + 4
+        fun ticks(start: Int, span: Int, pixels: Int, padding: Float, draw: (Int, Float) -> Unit) {
+            val spacing = max(2 * margin + 6, 3 * font)
+            val step = sequenceOf(1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000)
+                .firstOrNull { it * pixels.toFloat() / span >= spacing } ?: return
+            val first = (start + step - 1) / step * step
+            for (value in first until start + span step step) {
+                val pos = (value - start + 0.5f) * pixels / span
+                if (pos in padding..(pixels - padding)) draw(value, pos)
+            }
+        }
+        val w = bmp.width.toFloat()
+        val h = bmp.height.toFloat()
+        line.color = 0x6590a4ae
+        ticks(area.left, area.width, bmp.width, 2 * margin + 2) { value, x ->
+            canvas.drawLine(x, font + 5, x, h - font - 5, line)
+            label(value, x, font + 1)
+            label(value, x, h - 4)
+        }
+        val dualY = w >= 4 * margin + 12
+        ticks(area.top, area.height, bmp.height, font + 6) { value, y ->
+            if (dualY) {
+                canvas.drawLine(2 * margin, y, w - 2 * margin, y, line)
+                label(value, margin, y + font / 3)
+                label(value, w - margin, y + font / 3)
+            } else if (w > 2 * margin + 6) {
+                canvas.drawLine(2 * margin, y, w - 4, y, line)
+                label(value, margin, y + font / 3)
+            }
+        }
+    }
+
     override fun render(
         image: PixelImage,
         region: Box,
@@ -112,7 +164,8 @@ internal class AndroidRenderer : ImageRenderer {
         proposals: List<Proposal>?,
         jpegQuality: Int?,
         maxBytes: Int?,
-        tap: Pair<Int, Int>?
+        tap: Pair<Int, Int>?,
+        ruler: Box?
     ): RenderedFrame {
         val full = region == Box(0, 0, image.width, image.height)
         val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
@@ -127,6 +180,7 @@ internal class AndroidRenderer : ImageRenderer {
                 } finally { src.recycle() }
             }
             bmp.setHasAlpha(false)
+            if (ruler != null) paintRuler(bmp, ruler)
             val labels = proposals?.let { paintLabels(bmp, region, it, full) }.orEmpty()
             if (tap != null) paintTap(bmp, region, tap.first, tap.second)
             val out = ByteArrayOutputStream(16_384)
