@@ -61,19 +61,19 @@ internal class Vault(private val context: Context) {
     fun loadDesiredActive(): Boolean = policyPrefs.getBoolean("desired_active", false)
 
     fun saveDesiredActive(active: Boolean) {
-        policyPrefs.edit().putBoolean("desired_active", active).commit()
+        policyPrefs.edit().putBoolean("desired_active", active).apply()
     }
 
     fun loadOnboardingDone(): Boolean = policyPrefs.getBoolean("onboarding_done", false)
 
     fun saveOnboardingDone(done: Boolean) {
-        policyPrefs.edit().putBoolean("onboarding_done", done).commit()
+        policyPrefs.edit().putBoolean("onboarding_done", done).apply()
     }
 
     fun loadOverlayEnabled(): Boolean = policyPrefs.getBoolean("overlay_enabled", true)
 
     fun saveOverlayEnabled(enabled: Boolean) {
-        policyPrefs.edit().putBoolean("overlay_enabled", enabled).commit()
+        policyPrefs.edit().putBoolean("overlay_enabled", enabled).apply()
     }
 
     private fun getOrCreateKey(): SecretKey {
@@ -103,15 +103,18 @@ internal class Vault(private val context: Context) {
         check(keyPrefs.edit().putString("keys_enc", Base64.encodeToString(encrypted, Base64.NO_WRAP)).commit())
     }
 
+    fun hasStoredApiKeys(): Boolean = keyPrefs.contains("keys_enc")
+
     fun loadApiKeys(): List<ApiKeyRecord> {
         val encoded = keyPrefs.getString("keys_enc", null) ?: return emptyList()
         val bytes = Base64.decode(encoded, Base64.NO_WRAP)
-        if (bytes.size <= 12) return emptyList()
-        val key = store().getKey(alias, null) as? SecretKey ?: return emptyList()
+        check(bytes.size > 12) { "corrupt api key ciphertext" }
+        val key = store().getKey(alias, null) as? SecretKey
+            ?: error("keystore key missing")
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes, 0, 12))
         val raw = String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
-        val parsed = JsonCodec.parse(raw) as? JArr ?: return emptyList()
+        val parsed = JsonCodec.parse(raw) as? JArr ?: error("corrupt api key payload")
         val out = ArrayList<ApiKeyRecord>(parsed.size)
         for (i in 0 until parsed.size) {
             val item = parsed[i] as? JObj ?: continue
@@ -138,12 +141,4 @@ internal class Vault(private val context: Context) {
         val raw = String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
         return LlmProfileStore.fromJson(JsonCodec.parseObject(raw))
     }
-
-    fun saveLlmConfig(config: LlmConfig) {
-        val current = runCatching { loadLlmProfiles() }.getOrDefault(LlmProfileStore())
-        val active = current.activeProfile
-        saveLlmProfiles(current.upsert(active.copy(config = config), activate = true))
-    }
-
-    fun loadLlmConfig(): LlmConfig = loadLlmProfiles().activeConfig
 }

@@ -6,6 +6,8 @@ import java.text.SimpleDateFormat
 import java.util.Base64
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -114,24 +116,34 @@ internal class DebugTraceStore(
     private val maxFramesPerTask: Int = 200
 ) {
     private val lock = Any()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "manoe-debug-trace").apply { isDaemon = true }
+    }
 
     private fun safeTaskDir(taskId: String): File {
         val safe = taskId.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(48).ifEmpty { "task" }
         return File(rootDir, safe)
     }
 
+    private fun flushIo() {
+        runCatching { ioExecutor.submit {}.get() }
+    }
+
     fun startSession(taskId: String, stepOffset: Int = 0): DebugTraceSession {
+        flushIo()
         synchronized(lock) {
             rootDir.mkdirs()
             val dir = safeTaskDir(taskId)
             dir.mkdirs()
-            File(dir, "frames").mkdirs()
+            val framesDir = File(dir, "frames").apply { mkdirs() }
+            val existingFrames = framesDir.listFiles()?.size ?: 0
             trimOldBundlesLocked(keepId = dir.name)
-            return DebugTraceSession(this, dir, stepOffset)
+            return DebugTraceSession(this, dir, stepOffset, AtomicInteger(existingFrames))
         }
     }
 
     fun delete(taskId: String) {
+        flushIo()
         synchronized(lock) {
             runCatching { safeTaskDir(taskId).deleteRecursively() }
         }
@@ -150,18 +162,28 @@ internal class DebugTraceStore(
     }
 
     internal fun appendEvent(dir: File, event: JObj) {
-        synchronized(lock) {
-            runCatching {
-                dir.mkdirs()
-                val file = File(dir, "events.jsonl")
-                file.appendText(JsonCodec.stringify(event) + "\n", Charsets.UTF_8)
-                dir.setLastModified(System.currentTimeMillis())
+        val line = JsonCodec.stringify(event) + "\n"
+        ioExecutor.execute {
+            synchronized(lock) {
+                runCatching {
+                    dir.mkdirs()
+                    File(dir, "events.jsonl").appendText(line, Charsets.UTF_8)
+                    dir.setLastModified(System.currentTimeMillis())
+                }
             }
         }
     }
 
+    private fun decodedBase64Size(b64: String): Int {
+        val len = b64.length
+        if (len < 4) return 0
+        val pad = if (b64[len - 1] == '=') (if (b64[len - 2] == '=') 2 else 1) else 0
+        return (len / 4) * 3 - pad
+    }
+
     internal fun saveFrame(
         dir: File,
+        frameCounter: AtomicInteger,
         step: Int,
         seq: Int,
         toolName: String,
@@ -169,31 +191,37 @@ internal class DebugTraceStore(
         dataBase64: String
     ): Pair<String, Int>? {
         if (dataBase64.isBlank()) return null
-        synchronized(lock) {
-            return runCatching {
-                val framesDir = File(dir, "frames")
-                framesDir.mkdirs()
-                val existing = framesDir.listFiles()?.size ?: 0
-                if (existing >= maxFramesPerTask) return null
-                val bytes = Base64.getDecoder().decode(dataBase64)
-                val ext = when {
-                    mime.contains("png", ignoreCase = true) -> "png"
-                    mime.contains("webp", ignoreCase = true) -> "webp"
-                    else -> "jpg"
-                }
-                val safeTool = toolName.filter { it.isLetterOrDigit() || it == '_' }.take(24).ifEmpty { "frame" }
-                val fileName = "step%03d_%02d_%s.%s".format(Locale.US, step.coerceAtLeast(0), seq.coerceAtLeast(1), safeTool, ext)
-                var target = File(framesDir, fileName)
-                var suffix = 2
-                while (target.exists() && suffix < 100) {
-                    val alt = "step%03d_%02d_%s_%d.%s".format(Locale.US, step.coerceAtLeast(0), seq.coerceAtLeast(1), safeTool, suffix++, ext)
-                    target = File(framesDir, alt)
-                }
-                target.writeBytes(bytes)
-                dir.setLastModified(System.currentTimeMillis())
-                ("frames/" + target.name) to bytes.size
-            }.getOrNull()
+        val index = frameCounter.getAndIncrement()
+        if (index >= maxFramesPerTask) {
+            frameCounter.decrementAndGet()
+            return null
         }
+        val ext = when {
+            mime.contains("png", ignoreCase = true) -> "png"
+            mime.contains("webp", ignoreCase = true) -> "webp"
+            else -> "jpg"
+        }
+        val safeTool = toolName.filter { it.isLetterOrDigit() || it == '_' }.take(24).ifEmpty { "frame" }
+        val fileName = "step%03d_%02d_%s.%s".format(Locale.US, step.coerceAtLeast(0), seq.coerceAtLeast(1), safeTool, ext)
+        val estimatedBytes = decodedBase64Size(dataBase64)
+        ioExecutor.execute {
+            synchronized(lock) {
+                runCatching {
+                    val framesDir = File(dir, "frames")
+                    framesDir.mkdirs()
+                    val bytes = Base64.getDecoder().decode(dataBase64)
+                    var target = File(framesDir, fileName)
+                    var suffix = 2
+                    while (target.exists() && suffix < 100) {
+                        val alt = "step%03d_%02d_%s_%d.%s".format(Locale.US, step.coerceAtLeast(0), seq.coerceAtLeast(1), safeTool, suffix++, ext)
+                        target = File(framesDir, alt)
+                    }
+                    target.writeBytes(bytes)
+                    dir.setLastModified(System.currentTimeMillis())
+                }
+            }
+        }
+        return ("frames/$fileName") to estimatedBytes
     }
 
     fun suggestedZipName(record: TaskRecord, nowMs: Long = System.currentTimeMillis()): String {
@@ -209,6 +237,7 @@ internal class DebugTraceStore(
         output: OutputStream,
         exportedAtMs: Long = System.currentTimeMillis()
     ): DebugBundleStats {
+        flushIo()
         val dir = safeTaskDir(record.id)
         val rawEvents = JArr()
         val gestures = JArr()
@@ -286,7 +315,8 @@ internal class DebugTraceStore(
 internal class DebugTraceSession(
     private val store: DebugTraceStore,
     private val dir: File,
-    private val stepOffset: Int
+    private val stepOffset: Int,
+    private val frameCounter: AtomicInteger
 ) {
     fun recordEvent(event: JObj) {
         val copy = event.copy()
@@ -307,5 +337,5 @@ internal class DebugTraceSession(
     }
 
     fun saveFrame(step: Int, seq: Int, toolName: String, mime: String, dataBase64: String): Pair<String, Int>? =
-        store.saveFrame(dir, step + stepOffset, seq, toolName, mime, dataBase64)
+        store.saveFrame(dir, frameCounter, step + stepOffset, seq, toolName, mime, dataBase64)
 }

@@ -85,15 +85,6 @@ internal class PixelImage(
         }
         return PixelImage(w, h, out)
     }
-
-    fun thumbnail(maxEdge: Int): PixelImage {
-        val longest = max(width, height)
-        if (longest <= maxEdge) return copy()
-        val scale = maxEdge.toDouble() / longest
-        val tw = max(1, (width * scale).roundToInt())
-        val th = max(1, (height * scale).roundToInt())
-        return resizeBilinear(tw, th)
-    }
 }
 
 internal data class QualityProfile(val limit: Int?, val jpegQuality: Int?)
@@ -118,50 +109,25 @@ internal data class RenderedFrame(val width: Int, val height: Int, val bytes: By
                                   val labels: List<AnnotatedLabel>)
 
 internal interface ImageRenderer {
-    fun render(image: PixelImage, region: Box, width: Int, height: Int, proposals: List<Proposal>?,
-               grid: Boolean, jpegQuality: Int?, maxBytes: Int?, tap: Pair<Int, Int>? = null): RenderedFrame {
-        val full = region == Box(0, 0, image.width, image.height)
-        var output = if (full) image else image.crop(region)
-        if (width != output.width || height != output.height) output = resize(output, width, height)
-        else if (full && (proposals != null || grid || tap != null)) output = output.copy()
-        val labels = proposals?.let { annotate(output, region, it, full) }.orEmpty()
-        if (grid) drawGrid(output, region, image.width, image.height, Vision.DEFAULT_SUBTLE_GRID)
-        if (tap != null) Vision.drawTap(output, region, tap.first, tap.second)
-        val (encoded, data) = if (jpegQuality == null) output to encodePng(output)
-            else encodeJpegBudget(output, jpegQuality, maxBytes)
-        return RenderedFrame(encoded.width, encoded.height, data,
-            labels.scaledLabels(width, height, encoded.width, encoded.height))
-    }
+    fun render(
+        image: PixelImage,
+        region: Box,
+        width: Int,
+        height: Int,
+        proposals: List<Proposal>?,
+        jpegQuality: Int?,
+        maxBytes: Int?,
+        tap: Pair<Int, Int>? = null
+    ): RenderedFrame
 
     fun resize(image: PixelImage, targetW: Int, targetH: Int): PixelImage =
         image.resizeBilinear(targetW, targetH)
-
-    fun annotate(
-        image: PixelImage,
-        region: Box,
-        proposals: List<Proposal>,
-        fullFrame: Boolean
-    ): List<AnnotatedLabel>
-
-    fun drawGrid(
-        image: PixelImage,
-        region: Box,
-        fullWidth: Int,
-        fullHeight: Int,
-        subtle: Boolean
-    )
-
-    fun encodeJpeg(image: PixelImage, quality: Int): ByteArray
-    fun encodePng(image: PixelImage): ByteArray
-    fun encodeJpegBudget(image: PixelImage, level: Int, maxBytes: Int?): Pair<PixelImage, ByteArray> =
-        Vision.encodeJpegBudget(this, image, level, maxBytes)
 }
 
 internal object Vision {
     const val LIMIT = 24
     const val DEFAULT_QUALITY = "low"
     const val DEFAULT_TINY_MAX_BYTES = 9500
-    const val DEFAULT_SUBTLE_GRID = true
     val PROFILES: Map<String, QualityProfile> = mapOf(
         "tiny" to QualityProfile(512, 50),
         "low" to QualityProfile(768, 70),
@@ -169,31 +135,13 @@ internal object Vision {
         "high" to QualityProfile(1920, 90),
         "original" to QualityProfile(null, null)
     )
-
-    fun gridStep(span: Int, full: Int): Int = when {
-        span < full * 0.30 -> 25
-        span < full * 0.60 -> 50
-        else -> 100
-    }
+    internal val BUDGET_QUALITIES = intArrayOf(42, 34, 26, 20)
+    internal val BUDGET_SCALES = doubleArrayOf(0.8, 0.65, 0.5)
+    internal val BUDGET_SCALED_QUALITIES = intArrayOf(32, 24, 18)
 
     // Project the native pixel center, including when a small region is enlarged.
     internal fun project(pixel: Int, start: Int, span: Int, size: Int): Int =
         ((pixel - start) * 2 + 1) * size / (2 * span)
-
-    fun drawVisualCenters(image: PixelImage, region: Box, labels: List<AnnotatedLabel>) {
-        for (label in labels) {
-            if (!label.label.startsWith("V")) continue
-            val x = project(label.nativeBox.centerX, region.left, region.width, image.width)
-            val y = project(label.nativeBox.centerY, region.top, region.height, image.height)
-            for (dy in -3..3) for (dx in -3..3) {
-                val d = dx * dx + dy * dy
-                if (d <= 10 && x + dx in 0 until image.width && y + dy in 0 until image.height) {
-                    image.pixels[(y + dy) * image.width + x + dx] =
-                        if (d <= 4) 0xffffd35c.toInt() else 0xff071823.toInt()
-                }
-            }
-        }
-    }
 
     fun drawTap(image: PixelImage, region: Box, x: Int, y: Int) {
         if (x !in region.left until region.right || y !in region.top until region.bottom) return
@@ -235,7 +183,7 @@ internal object Vision {
             (299 * r + 587 * g + 114 * b) / 1000
         }
         val dilated = ByteArray(w * h)
-        // 3x3 FIND_EDGES kernel matching Pillow's ImageFilter.FIND_EDGES, excluding 2px border.
+        // 3x3 FIND_EDGES kernel, excluding 2px border.
         for (y in 2 until h - 2) {
             val row = y * w
             for (x in 2 until w - 2) {
@@ -244,7 +192,6 @@ internal object Vision {
                     gray[idx - w - 1] - gray[idx - w] - gray[idx - w + 1] -
                     gray[idx - 1] - gray[idx + 1] -
                     gray[idx + w - 1] - gray[idx + w] - gray[idx + w + 1]
-                // The two-pixel border leaves room to dilate each edge in place.
                 if (sum > 70) {
                     for (dy in -1..1) {
                         val center = idx + dy * w
@@ -391,7 +338,6 @@ internal object Vision {
         return false
     }
 
-    // Tap feedback only. Stability polling and strict snapshot checks keep their own thresholds.
     fun changedRegions(a: PixelImage, b: PixelImage, masks: Set<Box> = emptySet()): List<Box> {
         require(a.width == b.width && a.height == b.height)
         val tile = 64
@@ -404,7 +350,6 @@ internal object Vision {
             val right = min(left + tile, a.width)
             val bottom = min(top + tile, a.height)
             if (masks.any { it.left < right && it.right > left && it.top < bottom && it.bottom > top }) continue
-            // Sample every other pixel and require a changed neighbor to reject isolated noise.
             var count = 0
             for (y in top until bottom step 2) {
                 var i = y * a.width + left
@@ -418,7 +363,6 @@ internal object Vision {
             if (count >= 4) counts[row * columns + col] = count
         }
 
-        // Merge neighboring tiles before thresholding so digits straddling a boundary still count.
         val regions = ArrayList<Pair<Int, Box>>()
         val queue = IntArray(counts.size)
         for (start in counts.indices) {
@@ -459,6 +403,7 @@ internal object Vision {
         abs(((a ushr 8) and 255) - ((b ushr 8) and 255)) >= 24 ||
         abs(((a ushr 16) and 255) - ((b ushr 16) and 255)) >= 24
     )
+
     fun computeLabels(
         imageW: Int,
         imageH: Int,
@@ -523,26 +468,28 @@ internal object Vision {
     }
 
     fun encodeJpegBudget(
-        renderer: ImageRenderer,
         image: PixelImage,
         level: Int,
-        maxBytes: Int?
+        maxBytes: Int?,
+        resize: (PixelImage, Int, Int) -> PixelImage,
+        encode: (PixelImage, Int) -> ByteArray
     ): Pair<PixelImage, ByteArray> {
-        var data = renderer.encodeJpeg(image, level)
+        var data = encode(image, level)
         if (maxBytes == null || data.size <= maxBytes) return image to data
-        for (q in listOf(42, 34, 26, 20).filter { it < level }) {
-            data = renderer.encodeJpeg(image, q)
+        for (q in BUDGET_QUALITIES) {
+            if (q >= level) continue
+            data = encode(image, q)
             if (data.size <= maxBytes) return image to data
         }
         var current = image
-        for (scale in listOf(0.8, 0.65, 0.5)) {
-            val resized = renderer.resize(
+        for (scale in BUDGET_SCALES) {
+            val resized = resize(
                 image,
                 max(64, (image.width * scale).roundToInt()),
                 max(64, (image.height * scale).roundToInt())
             )
-            for (q in listOf(32, 24, 18)) {
-                data = renderer.encodeJpeg(resized, q)
+            for (q in BUDGET_SCALED_QUALITIES) {
+                data = encode(resized, q)
                 if (data.size <= maxBytes) return resized to data
             }
             current = resized
@@ -556,13 +503,7 @@ internal data class DisplayState(val rotation: Int, val pkg: String)
 private class LastTap(
     val x: Int, val y: Int, val screen: TargetScreen, val baseline: SnapshotView?, val timeMs: Long
 ) {
-    fun coordinates(): JObj {
-        fun norm(pixel: Int, size: Int) = (pixel * 1000.0 / max(1, size - 1)).roundToInt()
-        return jObj(
-            "tapped_native" to jArr(x, y),
-            "tapped_norm1000" to jArr(norm(x, screen.width), norm(y, screen.height))
-        )
-    }
+    fun coordinates(): JObj = jObj("tapped_native" to jArr(x, y))
 
     fun feedback(view: SnapshotView): JObj {
         val result = coordinates()
@@ -595,7 +536,8 @@ internal data class SnapshotUi(
     val root: UiNode,
     val activity: String,
     val keyboard: Boolean?,
-    val controls: List<UiEngine.ControlSignature>
+    val controls: List<UiEngine.ControlSignature>,
+    val truncated: Boolean = false
 )
 
 internal class SnapshotView(
@@ -666,8 +608,7 @@ internal class SnapshotView(
 internal interface SnapshotSource {
     fun displayState(): DisplayState
     fun windowSize(): Pair<Int, Int>
-    fun captureFrame(): Pair<PixelImage, DisplayState>
-    fun captureFrameWithTree(): Pair<PixelImage, DisplayState> = captureFrame()
+    fun captureFrame(withTree: Boolean = false): CapturedFrame
     fun dumpHierarchy(): ParsedHierarchy
     fun currentActivity(): String
     fun keyboardVisible(): Boolean? = null
@@ -682,12 +623,12 @@ internal class SnapshotStore(
         const val TTL_MS = 120_000L
         const val TAP_TTL_MS = 8_000L
         const val CAPACITY = 4
-        const val MAX_TOTAL_PIXELS = 32_000_000L
+        const val MAX_TOTAL_PIXELS = 12_000_000L
         const val STABLE_MAX_MS = 3_000L
     }
 
     private val rng = SecureRandom()
-    private val views = LinkedHashMap<String, SnapshotView>(8, 0.75f, false)
+    private val views = LinkedHashMap<String, SnapshotView>(4, 0.75f, false)
     private var lastTap: LastTap? = null
 
     fun clear() {
@@ -698,7 +639,6 @@ internal class SnapshotStore(
     fun latestView(screen: TargetScreen): SnapshotView? {
         val now = clockMs()
         val state = DisplayState(screen.rotation, screen.pkg)
-        // Crops inherit their parent's expiry, even when inserted after a newer capture.
         return views.values.reversed().filter {
             it.state == state && it.expiresMs > now && it.frame.width == screen.width && it.frame.height == screen.height
         }.maxByOrNull { it.expiresMs }
@@ -710,16 +650,16 @@ internal class SnapshotStore(
         return tap.coordinates()
     }
 
-    private fun capture(source: SnapshotSource, withTree: Boolean = false): Pair<PixelImage, DisplayState> {
-        val pair = if (withTree) source.captureFrameWithTree() else source.captureFrame()
-        val (frame, state) = pair
-        val tap = lastTap ?: return pair
+    private fun capture(source: SnapshotSource, withTree: Boolean = false): CapturedFrame {
+        val captured = source.captureFrame(withTree)
+        val tap = lastTap ?: return captured
         val screen = tap.screen
+        val state = DisplayState(captured.info.rotation, captured.info.effectivePkg)
         if (clockMs() - tap.timeMs !in 0 until TAP_TTL_MS ||
             state != DisplayState(screen.rotation, screen.pkg) ||
-            frame.width != screen.width || frame.height != screen.height
+            captured.image.width != screen.width || captured.image.height != screen.height
         ) lastTap = null
-        return pair
+        return captured
     }
 
     fun get(sid: String): SnapshotView {
@@ -746,8 +686,8 @@ internal class SnapshotStore(
         snapshotId: String? = null,
         waitMs: Int? = null,
         includeUi: Boolean? = null,
-        grid: Boolean = false,
-        waitStable: Boolean = false
+        waitStable: Boolean = false,
+        harnessProbe: (() -> Unit)? = null
     ): FramePayload {
         if (quality != null && quality !in Vision.PROFILES) throw IllegalArgumentException("unknown quality $quality")
         var stable: Boolean? = null
@@ -763,57 +703,60 @@ internal class SnapshotStore(
             state = parent.state
             expiresMs = parent.expiresMs
         } else {
+            val captured: CapturedFrame
             if (waitStable) {
                 val budgetMs = min(STABLE_MAX_MS, (waitMs ?: 1500).toLong())
                 val start = clockMs()
                 val deadline = start + budgetMs
-                val initial = min(budgetMs, 250L)
+                val initial = min(budgetMs, if (harnessProbe != null) 200L else 250L)
                 if (initial > 0) sleeper(initial)
-                var pair = capture(source)
-                var curFrame = pair.first
-                var curState = pair.second
+                harnessProbe?.invoke()
+                var cur = capture(source, withTree = false)
+                var curState = DisplayState(cur.info.rotation, cur.info.effectivePkg)
                 stable = false
-                for (probe in 0 until 3) {
+                for (probe in 0 until (if (harnessProbe != null) 5 else 3)) {
                     val remaining = deadline - clockMs()
                     if (remaining <= 150L) break
-                    sleeper(min(280L, remaining - 100L))
+                    sleeper(min(if (harnessProbe != null) 200L else 280L, remaining - 100L))
+                    harnessProbe?.invoke()
                     if (clockMs() >= deadline) break
-                    pair = capture(source, withTree = false)
-                    val same = pair.second == curState && !Vision.changed(curFrame, pair.first, region = regionBox)
-                    curFrame = pair.first
-                    curState = pair.second
+                    val next = capture(source, withTree = false)
+                    val nextState = DisplayState(next.info.rotation, next.info.effectivePkg)
+                    val same = nextState == curState && !Vision.changed(cur.image, next.image, region = regionBox)
+                    cur = next
+                    curState = nextState
                     if (same) {
                         stable = true
                         break
                     }
                 }
                 waitedMs = (clockMs() - start).toInt()
-                frame = curFrame
-                state = curState
+                captured = cur
             } else {
                 if (waitMs != null && waitMs > 0) sleeper(waitMs.toLong())
-                val pair = capture(source, withTree = true)
-                frame = pair.first
-                state = pair.second
+                captured = capture(source, withTree = true)
             }
+            frame = captured.image
+            state = DisplayState(captured.info.rotation, captured.info.effectivePkg)
             expiresMs = clockMs() + TTL_MS
-            val tree = try {
+            val tree = captured.tree ?: try {
                 source.dumpHierarchy()
             } catch (e: Exception) {
-                // A permitted screenshot can still have a protected or unavailable tree.
                 if (includeUi == true) throw e
                 null
             }
-            val masks = LinkedHashSet<Box>()
-            val ui = tree?.let {
+            val masks = LinkedHashSet<Box>(captured.masks)
+            val ui = tree?.let { parsed ->
                 if (source.displayState() != state) throw VisionError("foreground_changed_during_inspection")
-                for (n in it.root.iter()) {
-                    if (n.attr("password") != "true") continue
-                    if (n.bounds.area <= 0) throw VisionError("cannot_mask_password")
-                    masks.add(n.bounds)
+                parsed.root.forEachNode { n ->
+                    if (n.attr("password") == "true" && n.bounds.area > 0) masks.add(n.bounds)
                 }
-                SnapshotUi(it.root, source.currentActivity(), source.keyboardVisible(),
-                    UiEngine.controls(it.root, frame.width, frame.height))
+                SnapshotUi(parsed.root, source.currentActivity(), source.keyboardVisible(),
+                    UiEngine.controls(parsed.root, frame.width, frame.height), parsed.truncated)
+            }
+            // Mask in-place on freshly captured unmasked frames (avoids a full 10MB frame copy).
+            if (!captured.masked && masks.isNotEmpty()) {
+                for (m in masks) frame.fillRect(m, 0xff000000.toInt())
             }
             parent = SnapshotView(
                 frame, state, expiresMs,
@@ -833,10 +776,9 @@ internal class SnapshotStore(
         val candidates = ui?.controls.orEmpty().filter {
             it.box.centerX in box.left until box.right && it.box.centerY in box.top until box.bottom
         }
-        val details = if (ui != null && (includeUi ?: (!grid && annotateView != false))) {
-            UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, candidates)
+        val details = if (ui != null && (includeUi ?: (annotateView != false))) {
+            UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, candidates, ui.truncated)
         } else null
-        // Numbered controls are the leading targets. Keep the same IDs in labels and validation.
         val count = details?.arrOrNull("targets")?.items?.count { (it as JObj).has("target_id") }
             ?: UiEngine.TARGET_LIMIT
         val controls = candidates.take(count)
@@ -846,17 +788,14 @@ internal class SnapshotStore(
         val effectiveQuality = quality ?: if (visual) "standard" else Vision.DEFAULT_QUALITY
         val profile = Vision.PROFILES.getValue(effectiveQuality)
         val tap = if (snapshotId == null) lastTap else null
-        val showTap = drawLabels || grid || (!visual && box == fullBox)
-        val safe = if (masks.isEmpty()) frame else frame.copy().also { copy ->
-            for (m in masks) copy.fillRect(m, 0xff000000.toInt())
-        }
+        val showTap = drawLabels || (!visual && box == fullBox)
         val zoom = (regionLabel != null || regionBox != null) && box != fullBox
         val scale = profile.limit?.let {
             min(if (zoom) 4.0 else 1.0, it.toDouble() / max(box.width, box.height))
         } ?: 1.0
-        val proposals = if (drawLabels) Vision.propose(safe, box, controls, renderer) else null
-        val output = renderer.render(safe, box, max(1, (box.width * scale).roundToInt()),
-            max(1, (box.height * scale).roundToInt()), proposals, grid, profile.jpegQuality,
+        val proposals = if (drawLabels) Vision.propose(frame, box, controls, renderer) else null
+        val output = renderer.render(frame, box, max(1, (box.width * scale).roundToInt()),
+            max(1, (box.height * scale).roundToInt()), proposals, profile.jpegQuality,
             if (effectiveQuality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null,
             tap = if (showTap) tap?.let { it.x to it.y } else null)
         val labels = output.labels
@@ -887,10 +826,6 @@ internal class SnapshotStore(
             for (l in labels) labelObj.put(l.label, l.imageBox.toJsonArray())
             meta.put("labels", labelObj)
         }
-        if (grid) {
-            meta.put("coord_grid", "norm1000")
-            meta.put("native_size", jArr(frame.width, frame.height))
-        }
         if (stable != null) {
             meta.put("stable", stable)
             meta.put("waited_ms", waitedMs)
@@ -899,65 +834,15 @@ internal class SnapshotStore(
         return FramePayload(meta, mime, b64)
     }
 
-    fun validate(
-        source: SnapshotSource,
-        view: SnapshotView,
-        points: List<Pair<Int, Int>>,
-        target: Box? = null,
-        strict: Boolean = false,
-        kind: Char? = null
-    ) {
-        val current = if (strict) {
-            val (image, state) = if (kind == 'T') source.captureFrameWithTree() else source.captureFrame()
-            if (state != view.state || image.width != view.frame.width || image.height != view.frame.height ||
-                Vision.changed(view.frame, image, local = false)) {
-                throw VisionError("screen_changed", "screen changed")
-            }
-            image
-        } else null
-        fun checkDisplay() {
-            val (w, h) = source.windowSize()
-            if (w != view.frame.width || h != view.frame.height || source.displayState() != view.state ||
-                view.expiresMs <= clockMs()) {
-                throw VisionError("expired_snapshot_or_display_changed", "expired snapshot or display changed")
-            }
-        }
-        if (kind == 'T') {
-            val now = runCatching {
-                UiEngine.controls(source.dumpHierarchy().root, view.frame.width, view.frame.height)
-                    .firstOrNull { it.box == target }
-            }.getOrElse {
-                throw VisionError("cannot_verify_control", "cannot verify control")
-            }
-            checkDisplay()
-            if (now == null || now.signatures != view.controls.singleOrNull { it.box == target }?.signatures) {
-                throw VisionError("control_changed", "control changed")
-            }
-        }
-        if (current != null) {
-            if (target != null && Vision.changed(view.frame.crop(target), current.crop(target), local = true)) {
-                throw VisionError("target_changed", "target changed")
-            }
-            for ((x, y) in points) {
-                val patch = Box(max(0, x - 28), max(0, y - 28), min(current.width, x + 29), min(current.height, y + 29))
-                if (Vision.changed(view.frame.crop(patch), current.crop(patch), local = true)) {
-                    throw VisionError("touch_area_changed", "touch area changed")
-                }
-            }
-        }
-        if (kind != 'T' || strict) checkDisplay()
-    }
-
     fun resolve(
         source: SnapshotSource,
         points: List<Pair<Int, Int>>,
         snapshotId: String? = null,
-        targetId: String? = null,
-        strictSnapshot: Boolean = false
+        targetId: String? = null
     ): List<Pair<Int, Int>> {
         if (snapshotId == null) {
-            if (targetId != null || strictSnapshot) {
-                throw VisionError("invalid_snapshot_target", "target or strict mode requires snapshot")
+            if (targetId != null) {
+                throw VisionError("invalid_snapshot_target", "target requires snapshot")
             }
             val (w, h) = source.windowSize()
             return points.map { (x, y) ->
@@ -979,19 +864,27 @@ internal class SnapshotStore(
         } else {
             resolved = points.map { (x, y) -> view.point(x, y) }
         }
-        val checks = ArrayList(resolved)
-        if (strictSnapshot && resolved.size == 2) {
-            val (x, y) = resolved[0]
-            val (tx, ty) = resolved[1]
-            for (i in 1..3) {
-                checks.add((x + (tx - x) * i / 4) to (y + (ty - y) * i / 4))
+        fun checkDisplay() {
+            val (w, h) = source.windowSize()
+            if (w != view.frame.width || h != view.frame.height || source.displayState() != view.state ||
+                view.expiresMs <= clockMs()) {
+                throw VisionError("expired_snapshot_or_display_changed", "expired snapshot or display changed")
             }
         }
-        validate(
-            source, view, checks, box,
-            strict = strictSnapshot,
-            kind = targetId?.firstOrNull()
-        )
+        if (targetId?.firstOrNull() == 'T') {
+            val now = runCatching {
+                UiEngine.controls(source.dumpHierarchy().root, view.frame.width, view.frame.height)
+                    .firstOrNull { it.box == box }
+            }.getOrElse {
+                throw VisionError("cannot_verify_control", "cannot verify control")
+            }
+            checkDisplay()
+            if (now == null || now.signatures != view.controls.singleOrNull { it.box == box }?.signatures) {
+                throw VisionError("control_changed", "control changed")
+            }
+        } else {
+            checkDisplay()
+        }
         return resolved
     }
 }

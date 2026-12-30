@@ -67,8 +67,28 @@ class Dashboard : Activity() {
     private var taskVisibleLimit = TASK_PAGE_SIZE
     private var selectedTaskId: String? = null
     private val expandedStepIndices = LinkedHashSet<Int>()
+    private var renderedDetailTaskId: String? = null
+    private var renderedDetailStatus: String? = null
+    private var renderedDetailStepsCount: Int = -1
+    private var renderedDetailFinalText: String? = null
+    private var renderedDetailLiveRunning: Boolean = false
+    private var renderedDetailCanContinue: Boolean = false
+    private var detailTraceCountView: TextView? = null
+    private var detailToggleAllBtn: TextView? = null
+    private var detailEmptyHint: TextView? = null
+    private var detailStepsHost: LinearLayout? = null
+    private val detailStepHolders = ArrayList<StepRowHolder>()
     private var pendingExportTaskId: String? = null
     private var pendingExportName: String? = null
+
+    private data class StepRowHolder(
+        val index: Int,
+        val hasDetail: Boolean,
+        val headRow: LinearLayout,
+        val summaryView: TextView,
+        val chevronView: TextView?,
+        val detailBox: LinearLayout?
+    )
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
     private val dateTimeFmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
@@ -225,6 +245,9 @@ class Dashboard : Activity() {
     private fun closeTaskDetail() {
         selectedTaskId = null
         expandedStepIndices.clear()
+        renderedDetailTaskId = null
+        renderedDetailStepsCount = -1
+        detailStepHolders.clear()
         refreshUi(force = true)
     }
 
@@ -818,8 +841,8 @@ class Dashboard : Activity() {
         }
 
         val stamp = listOf(
-            showingOnboarding, showingDetail, selectedTaskId, expandedStepIndices.joinToString(","),
-            activeTab, perms, policy, cfg, agent.llmProfiles, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
+            showingOnboarding, showingDetail, selectedTaskId,
+            activeTab, perms, policy, cfg, agent.llmProfilesVersion, active, aiRunning, agent.harnessWaitingUser, agent.overlayEnabled,
             agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
             keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
@@ -1050,6 +1073,188 @@ class Dashboard : Activity() {
         }
     }
 
+    private fun syncDetailExpandToggleLabel() {
+        val btn = detailToggleAllBtn ?: return
+        val expandable = detailStepHolders.filter { it.hasDetail }
+        if (expandable.isEmpty()) {
+            btn.visibility = View.GONE
+            return
+        }
+        btn.visibility = View.VISIBLE
+        val allExpanded = expandable.all { it.index in expandedStepIndices }
+        btn.text = if (allExpanded) "全部收起" else "全部展开"
+    }
+
+    private fun applyStepExpandedState(holder: StepRowHolder) {
+        if (!holder.hasDetail) return
+        val expanded = holder.index in expandedStepIndices
+        holder.headRow.background = kit.ripple(
+            Palette.SURFACE_ALT, 9, if (expanded) Palette.BORDER_BRIGHT else Palette.BORDER, 1
+        )
+        holder.summaryView.maxLines = if (expanded) Int.MAX_VALUE else 2
+        holder.chevronView?.text = if (expanded) "收起 ▴" else "详情 ▾"
+        holder.detailBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+    }
+
+    private fun buildStepRowView(idx: Int, stepItem: TaskStepDetail, isLast: Boolean): View {
+        val hasDetail = stepItem.detail.isNotBlank()
+        val isExpanded = hasDetail && idx in expandedStepIndices
+
+        if (stepItem.kind == "user") {
+            val userBanner = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = kit.shape(Palette.EMERALD_BG, 10, Palette.EMERALD_DARK, 1)
+                setPadding(kit.dp(12), kit.dp(9), kit.dp(12), kit.dp(9))
+            }
+            val uHeader = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                addView(kit.icon("ic_play", 14, Palette.EMERALD))
+                addView(
+                    kit.text("用户追加指令", 12f, Palette.EMERALD, bold = true),
+                    LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(6) }
+                )
+                if (stepItem.timestampMs > 0L) {
+                    addView(kit.text(timeFmt.format(Date(stepItem.timestampMs)), 11f, Palette.TEXT_MUTED, mono = true))
+                }
+            }
+            userBanner.addView(uHeader)
+            userBanner.addView(
+                kit.text(stepItem.detail.ifBlank { stepItem.summary }, 13.5f, Palette.TEXT_PRIMARY, bold = true)
+                    .apply { setTextIsSelectable(true) },
+                kit.lpMatchWrap(5)
+            )
+            return userBanner
+        }
+
+        val stepContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.TOP
+            setPadding(0, kit.dp(10), 0, kit.dp(2))
+        }
+        val (icName, icTint) = when {
+            stepItem.kind == "done" -> "ic_check_circle" to Palette.EMERALD
+            stepItem.kind == "error" || !stepItem.ok -> "ic_error_circle" to Palette.CRIMSON
+            stepItem.kind == "wait" -> "ic_alert_triangle" to Palette.AMBER
+            stepItem.kind == "tool" -> "ic_terminal" to Palette.AI_BLUE
+            else -> "ic_sparkles" to Palette.TEXT_SECONDARY
+        }
+        val marker = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(kit.icon(icName, 16, icTint))
+            if (!isLast) {
+                addView(View(this@Dashboard).apply {
+                    setBackgroundColor(Palette.BORDER_BRIGHT)
+                    layoutParams = LinearLayout.LayoutParams(kit.dp(1), kit.dp(20)).apply { topMargin = kit.dp(4) }
+                })
+            }
+        }
+
+        val contentCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val titleCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val stepMeta = buildString {
+            if (stepItem.step > 0) append("第 ${stepItem.step} 步")
+            if (stepItem.toolName.isNotBlank()) {
+                if (isNotEmpty()) append(" · ")
+                append(stepItem.toolName)
+            }
+            if (stepItem.durationMs > 0L) {
+                if (isNotEmpty()) append(" · ")
+                append("${stepItem.durationMs}ms")
+            }
+            if (stepItem.timestampMs > 0L) {
+                if (isNotEmpty()) append(" · ")
+                append(timeFmt.format(Date(stepItem.timestampMs)))
+            }
+        }
+        if (stepMeta.isNotEmpty()) {
+            titleCol.addView(kit.text(stepMeta, 11f, Palette.TEXT_MUTED, mono = true, maxLines = 1))
+        }
+        val summaryColor = when {
+            stepItem.kind == "done" -> Palette.EMERALD
+            stepItem.kind == "error" || !stepItem.ok -> Palette.CRIMSON
+            stepItem.kind == "tool" -> Palette.TEXT_PRIMARY
+            else -> Palette.TEXT_SECONDARY
+        }
+        val summaryView = kit.text(
+            stepItem.summary,
+            13f,
+            summaryColor,
+            bold = stepItem.kind == "done" || stepItem.kind == "error" || stepItem.kind == "tool",
+            maxLines = if (isExpanded) 0 else 2
+        )
+        titleCol.addView(summaryView, kit.lpMatchWrap(2))
+
+        val chevronView = if (hasDetail) {
+            kit.text(if (isExpanded) "收起 ▴" else "详情 ▾", 11.5f, Palette.EMERALD, bold = true)
+        } else null
+
+        val detailBox = if (hasDetail) {
+            LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = kit.shape(Palette.TERMINAL_BG, 10, Palette.BORDER, 1)
+                setPadding(kit.dp(11), kit.dp(9), kit.dp(11), kit.dp(9))
+                visibility = if (isExpanded) View.VISIBLE else View.GONE
+                val detailTop = LinearLayout(this@Dashboard).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(
+                        kit.text("步骤详情", 11f, Palette.TEXT_MUTED, bold = true),
+                        LinearLayout.LayoutParams(0, -2, 1f)
+                    )
+                    addView(kit.compactChipButton("复制", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER) {
+                        copyText("第 ${stepItem.step} 步详情", stepItem.detail)
+                    })
+                }
+                addView(detailTop)
+                addView(
+                    kit.text(stepItem.detail, 11.8f, Palette.TERMINAL_INK, mono = true).apply {
+                        setTextIsSelectable(true)
+                    },
+                    kit.lpMatchWrap(6)
+                )
+            }
+        } else null
+
+        val headRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            if (hasDetail) {
+                background = kit.ripple(Palette.SURFACE_ALT, 9, if (isExpanded) Palette.BORDER_BRIGHT else Palette.BORDER, 1)
+                setPadding(kit.dp(10), kit.dp(8), kit.dp(10), kit.dp(8))
+                isClickable = true
+                isFocusable = true
+            } else {
+                setPadding(kit.dp(2), kit.dp(2), kit.dp(2), kit.dp(2))
+            }
+            addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
+            if (chevronView != null) {
+                addView(chevronView, LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(8) })
+            }
+        }
+        val holder = StepRowHolder(idx, hasDetail, headRow, summaryView, chevronView, detailBox)
+        detailStepHolders.add(holder)
+        if (hasDetail) {
+            headRow.setOnClickListener {
+                if (idx in expandedStepIndices) expandedStepIndices.remove(idx)
+                else expandedStepIndices.add(idx)
+                applyStepExpandedState(holder)
+                syncDetailExpandToggleLabel()
+            }
+        }
+        contentCol.addView(headRow, LinearLayout.LayoutParams(-1, -2))
+        if (detailBox != null) contentCol.addView(detailBox, kit.lpMatchWrap(6))
+
+        stepContainer.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(4) })
+        stepContainer.addView(contentCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) })
+        return stepContainer
+    }
+
     // -------------------------------------------------------------------------
     // Full-screen Task Trace Detail Page
     // -------------------------------------------------------------------------
@@ -1071,9 +1276,43 @@ class Dashboard : Activity() {
         }
         taskDetailStatusSlot.addView(kit.pill(statusLabel, statusBg, statusFg, statusFg).root)
 
+        val canContinue = !aiRunning && perms.accessibility && llm.isConfigured
+        // Incremental fast path while the same task is live-streaming new steps (avoids rebuilding all views)
+        val canIncremental = renderedDetailTaskId == rec.id &&
+            renderedDetailStatus == rec.status &&
+            renderedDetailFinalText == rec.finalText &&
+            renderedDetailLiveRunning == isThisRunning &&
+            renderedDetailCanContinue == canContinue &&
+            renderedDetailStepsCount in 0..rec.steps.size &&
+            detailStepsHost != null
+        if (canIncremental) {
+            val host = detailStepsHost!!
+            if (rec.steps.size > renderedDetailStepsCount) {
+                detailEmptyHint?.visibility = View.GONE
+                for (idx in renderedDetailStepsCount until rec.steps.size) {
+                    val stepItem = rec.steps[idx]
+                    val row = buildStepRowView(idx, stepItem, isLast = idx == rec.steps.lastIndex)
+                    host.addView(row, if (stepItem.kind == "user") kit.lpMatchWrap(10) else LinearLayout.LayoutParams(-1, -2))
+                }
+                renderedDetailStepsCount = rec.steps.size
+                detailTraceCountView?.text = "执行轨迹（${rec.steps.size} 条记录）"
+                syncDetailExpandToggleLabel()
+            }
+            if (isThisRunning) {
+                taskDetailRunningText.text = agent.harnessStatus.ifBlank { "AI 正在执行中…" }
+            }
+            return
+        }
+
         val savedScrollY = taskDetailScroll.scrollY
-        // Rebuild Scrollable Content (preserving scroll position during live updates)
         taskDetailColumn.removeAllViews()
+        detailStepHolders.clear()
+        renderedDetailTaskId = rec.id
+        renderedDetailStatus = rec.status
+        renderedDetailFinalText = rec.finalText
+        renderedDetailLiveRunning = isThisRunning
+        renderedDetailCanContinue = canContinue
+        renderedDetailStepsCount = rec.steps.size
 
         // Card 1: Original Goal + Metadata + Quick Actions (Reuse / Copy Markdown / Delete)
         val goalCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 14, 14)
@@ -1157,8 +1396,16 @@ class Dashboard : Activity() {
 
         // Card 3: Expandable Per-Step Execution Trace
         val traceCard = kit.card(Palette.SURFACE, Palette.BORDER, 16, 15, 14)
-        val expandableIndices = rec.steps.mapIndexedNotNull { i, s -> if (s.detail.isNotBlank()) i else null }
-        val allExpanded = expandableIndices.isNotEmpty() && expandableIndices.all { it in expandedStepIndices }
+        val traceTitleTv = kit.text("执行轨迹（${rec.steps.size} 条记录）", 15.5f, Palette.TEXT_PRIMARY, bold = true)
+        detailTraceCountView = traceTitleTv
+        val toggleAllChip = kit.compactChipButton("全部展开", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER_BRIGHT) {
+            val expandable = detailStepHolders.filter { it.hasDetail }
+            val allExp = expandable.isNotEmpty() && expandable.all { it.index in expandedStepIndices }
+            if (allExp) expandedStepIndices.clear() else expandable.forEach { expandedStepIndices.add(it.index) }
+            for (h in expandable) applyStepExpandedState(h)
+            syncDetailExpandToggleLabel()
+        }
+        detailToggleAllBtn = toggleAllChip.getChildAt(0) as? TextView
         val traceActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -1167,189 +1414,31 @@ class Dashboard : Activity() {
                     exportDebugTrace(rec.id)
                 }
             )
-            if (expandableIndices.isNotEmpty()) {
-                addView(
-                    kit.compactChipButton(
-                        if (allExpanded) "全部收起" else "全部展开",
-                        null,
-                        Palette.SURFACE_ALT,
-                        Palette.TEXT_SECONDARY,
-                        Palette.BORDER_BRIGHT
-                    ) {
-                        if (allExpanded) expandedStepIndices.clear() else expandedStepIndices.addAll(expandableIndices)
-                        refreshUi(force = true)
-                    },
-                    LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) }
-                )
-            }
+            addView(toggleAllChip, LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) })
         }
-        traceCard.addView(kit.sectionHeader("执行轨迹（${rec.steps.size} 条记录）", traceActions))
-
-        if (rec.steps.isEmpty()) {
-            traceCard.addView(
-                kit.text(
-                    if (isThisRunning) "正在等待第一步执行记录…" else "无详细步骤记录。",
-                    12.5f, Palette.TEXT_MUTED
-                ),
-                kit.lpMatchWrap(10)
-            )
-        } else {
-            rec.steps.forEachIndexed { idx, stepItem ->
-                val isLast = idx == rec.steps.lastIndex
-                val hasDetail = stepItem.detail.isNotBlank()
-                val isExpanded = hasDetail && idx in expandedStepIndices
-
-                if (stepItem.kind == "user") {
-                    val userBanner = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = kit.shape(Palette.EMERALD_BG, 10, Palette.EMERALD_DARK, 1)
-                        setPadding(kit.dp(12), kit.dp(9), kit.dp(12), kit.dp(9))
-                    }
-                    val uHeader = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        addView(kit.icon("ic_play", 14, Palette.EMERALD))
-                        addView(
-                            kit.text("用户追加指令", 12f, Palette.EMERALD, bold = true),
-                            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(6) }
-                        )
-                        if (stepItem.timestampMs > 0L) {
-                            addView(kit.text(timeFmt.format(Date(stepItem.timestampMs)), 11f, Palette.TEXT_MUTED, mono = true))
-                        }
-                    }
-                    userBanner.addView(uHeader)
-                    userBanner.addView(
-                        kit.text(stepItem.detail.ifBlank { stepItem.summary }, 13.5f, Palette.TEXT_PRIMARY, bold = true)
-                            .apply { setTextIsSelectable(true) },
-                        kit.lpMatchWrap(5)
-                    )
-                    traceCard.addView(userBanner, kit.lpMatchWrap(10))
-                    return@forEachIndexed
-                }
-
-                val stepContainer = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.TOP
-                    setPadding(0, kit.dp(10), 0, kit.dp(2))
-                }
-                val (icName, icTint) = when {
-                    stepItem.kind == "done" -> "ic_check_circle" to Palette.EMERALD
-                    stepItem.kind == "error" || !stepItem.ok -> "ic_error_circle" to Palette.CRIMSON
-                    stepItem.kind == "wait" -> "ic_alert_triangle" to Palette.AMBER
-                    stepItem.kind == "tool" -> "ic_terminal" to Palette.AI_BLUE
-                    else -> "ic_sparkles" to Palette.TEXT_SECONDARY
-                }
-                val marker = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                    gravity = Gravity.CENTER_HORIZONTAL
-                    addView(kit.icon(icName, 16, icTint))
-                    if (!isLast) {
-                        addView(View(this@Dashboard).apply {
-                            setBackgroundColor(Palette.BORDER_BRIGHT)
-                            layoutParams = LinearLayout.LayoutParams(kit.dp(1), kit.dp(20)).apply { topMargin = kit.dp(4) }
-                        })
-                    }
-                }
-
-                val contentCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                val headRow = LinearLayout(this).apply {
-                    orientation = LinearLayout.HORIZONTAL
-                    gravity = Gravity.CENTER_VERTICAL
-                    if (hasDetail) {
-                        background = kit.ripple(Palette.SURFACE_ALT, 9, if (isExpanded) Palette.BORDER_BRIGHT else Palette.BORDER, 1)
-                        setPadding(kit.dp(10), kit.dp(8), kit.dp(10), kit.dp(8))
-                        isClickable = true
-                        isFocusable = true
-                        setOnClickListener {
-                            if (idx in expandedStepIndices) expandedStepIndices.remove(idx)
-                            else expandedStepIndices.add(idx)
-                            refreshUi(force = true)
-                        }
-                    } else {
-                        setPadding(kit.dp(2), kit.dp(2), kit.dp(2), kit.dp(2))
-                    }
-                }
-
-                val titleCol = LinearLayout(this).apply {
-                    orientation = LinearLayout.VERTICAL
-                }
-                val stepMeta = buildString {
-                    if (stepItem.step > 0) append("第 ${stepItem.step} 步")
-                    if (stepItem.toolName.isNotBlank()) {
-                        if (isNotEmpty()) append(" · ")
-                        append(stepItem.toolName)
-                    }
-                    if (stepItem.durationMs > 0L) {
-                        if (isNotEmpty()) append(" · ")
-                        append("${stepItem.durationMs}ms")
-                    }
-                    if (stepItem.timestampMs > 0L) {
-                        if (isNotEmpty()) append(" · ")
-                        append(timeFmt.format(Date(stepItem.timestampMs)))
-                    }
-                }
-                if (stepMeta.isNotEmpty()) {
-                    titleCol.addView(kit.text(stepMeta, 11f, Palette.TEXT_MUTED, mono = true, maxLines = 1))
-                }
-                val summaryColor = when {
-                    stepItem.kind == "done" -> Palette.EMERALD
-                    stepItem.kind == "error" || !stepItem.ok -> Palette.CRIMSON
-                    stepItem.kind == "tool" -> Palette.TEXT_PRIMARY
-                    else -> Palette.TEXT_SECONDARY
-                }
-                titleCol.addView(
-                    kit.text(
-                        stepItem.summary,
-                        13f,
-                        summaryColor,
-                        bold = stepItem.kind == "done" || stepItem.kind == "error" || stepItem.kind == "tool",
-                        maxLines = if (isExpanded) 0 else 2
-                    ),
-                    kit.lpMatchWrap(2)
-                )
-                headRow.addView(titleCol, LinearLayout.LayoutParams(0, -2, 1f))
-                if (hasDetail) {
-                    headRow.addView(
-                        kit.text(if (isExpanded) "收起 ▴" else "详情 ▾", 11.5f, Palette.EMERALD, bold = true),
-                        LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(8) }
-                    )
-                }
-                contentCol.addView(headRow, LinearLayout.LayoutParams(-1, -2))
-
-                if (isExpanded) {
-                    val detailBox = LinearLayout(this).apply {
-                        orientation = LinearLayout.VERTICAL
-                        background = kit.shape(Palette.TERMINAL_BG, 10, Palette.BORDER, 1)
-                        setPadding(kit.dp(11), kit.dp(9), kit.dp(11), kit.dp(9))
-                    }
-                    val detailTop = LinearLayout(this).apply {
-                        orientation = LinearLayout.HORIZONTAL
-                        gravity = Gravity.CENTER_VERTICAL
-                        addView(
-                            kit.text("步骤详情", 11f, Palette.TEXT_MUTED, bold = true),
-                            LinearLayout.LayoutParams(0, -2, 1f)
-                        )
-                        addView(kit.compactChipButton("复制", null, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY, Palette.BORDER) {
-                            copyText("第 ${stepItem.step} 步详情", stepItem.detail)
-                        })
-                    }
-                    detailBox.addView(detailTop)
-                    detailBox.addView(
-                        kit.text(stepItem.detail, 11.8f, Palette.TERMINAL_INK, mono = true).apply {
-                            setTextIsSelectable(true)
-                        },
-                        kit.lpMatchWrap(6)
-                    )
-                    contentCol.addView(detailBox, kit.lpMatchWrap(6))
-                }
-
-                stepContainer.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(4) })
-                stepContainer.addView(contentCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) })
-                traceCard.addView(stepContainer, LinearLayout.LayoutParams(-1, -2))
-            }
+        val traceHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            addView(traceTitleTv, LinearLayout.LayoutParams(0, -2, 1f))
+            addView(traceActions)
         }
+        traceCard.addView(traceHeader)
+
+        val emptyHint = kit.text(
+            if (isThisRunning) "正在等待第一步执行记录…" else "无详细步骤记录。",
+            12.5f, Palette.TEXT_MUTED
+        ).apply { visibility = if (rec.steps.isEmpty()) View.VISIBLE else View.GONE }
+        detailEmptyHint = emptyHint
+        traceCard.addView(emptyHint, kit.lpMatchWrap(10))
+
+        val stepsHost = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        detailStepsHost = stepsHost
+        rec.steps.forEachIndexed { idx, stepItem ->
+            val row = buildStepRowView(idx, stepItem, isLast = idx == rec.steps.lastIndex)
+            stepsHost.addView(row, if (stepItem.kind == "user") kit.lpMatchWrap(10) else LinearLayout.LayoutParams(-1, -2))
+        }
+        traceCard.addView(stepsHost, LinearLayout.LayoutParams(-1, -2))
+        syncDetailExpandToggleLabel()
         taskDetailColumn.addView(traceCard, kit.lpMatchWrap(12))
 
         // Bottom Bar: Live controls if THIS task is running, otherwise Continue-Instruction input bar
@@ -1361,7 +1450,6 @@ class Dashboard : Activity() {
             taskDetailRunningRow.visibility = View.GONE
             taskDetailFollowUpRow.visibility = View.VISIBLE
             taskDetailFollowUpBtnSlot.removeAllViews()
-            val canContinue = !aiRunning && perms.accessibility && llm.isConfigured
             val sendBtn = kit.button(
                 if (aiRunning) "运行中" else "继续执行",
                 if (canContinue) Palette.EMERALD else Palette.SURFACE_ALT,
@@ -1845,7 +1933,7 @@ class Dashboard : Activity() {
                 iconName = "ic_terminal",
                 iconTint = Palette.AI_BLUE,
                 iconBg = Palette.AI_BLUE_BG,
-                title = "内置 12 个 MCP 工具能力",
+                title = "Agent 与 MCP 工具",
                 subtitle = if (showToolsList) "点击收起工具能力明细" else "点击查看各工具当前权限就绪状态",
                 badgeText = "$readyGroups/${tools.size} 组",
                 badgeBg = if (readyGroups == tools.size) Palette.EMERALD_BG else Palette.AMBER_BG,

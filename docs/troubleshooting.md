@@ -11,7 +11,7 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
 
 1. 确认已开启 **前台通知** 权限，使 `ServerService` 以 `ForegroundService` 持续保活。
 2. 在 **设置** → **权限与运行** 中将 **电池优化** 设为 **无限制**。
-3. 小米 / 澎湃 OS 建议在应用详情中同步开启 **自启动** 与 **后台弹出界面**，确保后台调用 `app(action="open")` 可顺利拉起目标应用。
+3. 小米 / 澎湃 OS 建议在应用详情中同步开启 **自启动** 与 **后台弹出界面**，确保后台调用 `act` 的 `open` 步骤 可顺利拉起目标应用。
 
 ## 3. 电脑端 Agent 连不上 `http://<手机IP>:18080/mcp`
 
@@ -21,7 +21,7 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
    ```bash
    curl http://<手机IP>:18080/health
    ```
-   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.9.0","accessibility_ready":true,...}`。
+   正常应返回 `{"ok":true,"server":"manoe-standalone","version":"0.9.1","accessibility_ready":true,...}`。
 
 ## 4. 如何在不同网络 / 跨公网下安全远程接入？（Tailscale 指南）
 
@@ -39,9 +39,9 @@ Android 对侧载 APK 默认限制开启无障碍服务，只需解除一次受�
    ```
 4. 可先运行 `curl http://100.88.12.34:18080/health` 验证连通性；全程走 WireGuard 加密，无需路由器端口映射或暴露公网 IP。
 
-## 5. `input_text` 在某些 WebView、游戏或金融 App 输入框无效
+## 5. `type` 在某些 WebView、游戏或金融 App 输入框无效
 
-Manoe 的 `input_text` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现，不依赖第三方输入法或 ADB：
+Manoe 的 `type` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现，不依赖第三方输入法或 ADB：
 - 在大多数原生 `EditText` 输入框中稳定可用（调用前请确保已点击输入框获得焦点）。
 - 在部分**复杂 WebView 编辑器、纯画布游戏输入框或银行/支付自定义安全键盘**下，目标控件可能拒绝或忽略 `ACTION_SET_TEXT`（密码框也会被安全策略主动拦截返回 `sensitive_field`）。
 - 遇到此类受限输入框时，请由用户手动完成输入，或通过界面点击候选词/快捷按钮绕过。
@@ -51,9 +51,9 @@ Manoe 的 `input_text` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现�
 这是手机端安全策略的正常拦截：
 - 若为 `screen_locked`，请先解锁手机屏幕；
 - `balanced` 默认允许读取桌面和通知栏。大面积遮挡可能触发 `window_overlap`，内置 AI 可请求本机审查普通窗口。外部 MCP 用户需手动处理遮挡后重试。
-- 注意 **Manoe 自身界面始终受保护**：`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `key(key="home")` 或 `app(action="open", ...)` 离开 Manoe 页面。
+- 注意 **Manoe 自身界面始终受保护**：`balanced` 禁止对 Manoe 界面任何读取或操作；`full-access` 仅放行主界面截屏，仍禁止点击或读取 Manoe 的设置与密钥弹窗。任务开始时请先调用 `act({"steps":[{"key":"home"}]})` 或 `act({"steps":[{"open":"目标应用名"}]})` 离开 Manoe 页面。
 
 ## 7. 内置 AI 任务提示接口错误或无法看图
 
 1. 检查首页 **任务** → **模型配置** 中的 Base URL 是否以 `http://` 或 `https://` 开头（例如 `https://api.openai.com/v1`，程序会自动补全 `/chat/completions`，并自动兼容支持或不支持 SSE 流式的服务）。
-2. 若使用纯文本大模型（不支持 `image_url` 多模态消息），请取消勾选 **启用多模态视觉**，内置执行器将仅使用 `ui_tree(compact=true)` 与 `find` 完成操作。
+2. 若使用纯文本大模型（不支持 `image_url` 多模态消息），请取消勾选 **启用多模态视觉**，内置执行器将仅使用 `act` 的控件树与文字定位 完成操作。

@@ -17,14 +17,11 @@ internal fun checkWindowGuards() {
     check(!proof.fresh(key.copy(generation = 6), 120))
     check(proof.reusable("info", key, 110L))
     check(proof.reusable("target", key, 8100) && !proof.reusable("target", key, 8101))
-    check(proof.reusable("tree", key, 1600) && !proof.reusable("tree", key, 1601))
-    check(!proof.reusable("info", key, 701L))
+    check(proof.reusable("tree", key, 4100) && !proof.reusable("tree", key, 4101))
+    check(proof.reusable("tap", key, 4100) && !proof.reusable("tap", key, 4101))
     for (other in listOf(key.copy(id = 9), key.copy(generation = 6L), key.copy(bounds = key.bounds.copy(left = 1)),
         key.copy(ime = Frame(0, 1800, 1080, 2400)), key.copy(screen = screen.copy(rotation = 2)),
         key.copy(screen = screen.copy(pkg = "other.app")))) check(!proof.reusable("info", other, 110))
-    proof.onDispatch()
-    check(proof.reusable("target", key, 110))
-    for (op in listOf("info", "tree", "tap", "swipe", "input", "key")) check(!proof.reusable(op, key, 110))
     for (sdk in 30..36) {
         val mode = DeviceProfile("test", sdk).captureMode
         check(mode.waitMs(1000, 1100, 2000, false) == if (sdk >= 34) 0L else 100L)
@@ -60,7 +57,7 @@ internal fun checkWindowGuards() {
         }
     }
     check(!visible { _, _ -> black })
-    check(!visible { _, _ -> -1 })
+    check(visible { _, _ -> -1 }) // Pure-white loading screen is valid, not FLAG_SECURE
     check(!visible { x, _ -> if (x < 500) 0x00ffffff else black })
     check(!visible { x, y -> if (y < 120 || y > 2240 || x < 40) -1 else black })
     check(!visible { _, y -> if (y > 1300) null else black })
@@ -86,10 +83,9 @@ internal fun checkWindowGuards() {
     }
     check(SecurityPolicy.fromWire(null) == SecurityPolicy.BALANCED)
     check(SecurityPolicy.fromWire("unknown") == SecurityPolicy.BALANCED)
-    check(SecurityPolicy.fromWire("strict") == SecurityPolicy.BALANCED)
     check(SecurityPolicy.fromWire("balanced") == SecurityPolicy.BALANCED)
     check(SecurityPolicy.fromWire("full-access") == SecurityPolicy.FULL_ACCESS)
-    check(SecurityPolicy.fromWire("lab") == SecurityPolicy.FULL_ACCESS)
+    check(SecurityPolicy.fromWire("lab") == SecurityPolicy.BALANCED)
     check(SecurityPolicy.FULL_ACCESS.wire == "full-access")
 
     // Package & window acceptance per policy
@@ -188,14 +184,14 @@ internal fun checkWindowGuards() {
     val missingBoth = PermissionStatus(accessibility = false, notifications = false, batteryUnrestricted = false)
     check(!missingBoth.coreReady && missingBoth.missingCore == listOf("无障碍服务", "前台通知"))
     val toolsMissing = evaluateTools(missingBoth, SecurityPolicy.BALANCED, sessionCapabilities(31))
-    check(toolsMissing.size == 7 && toolsMissing.none { it.available })
-    check(toolsMissing.all { "无障碍服务" in it.requirement && "前台通知" in it.requirement })
+    check(toolsMissing.map { it.name } == listOf("act", "ask_user"))
+    check(!toolsMissing[0].available && toolsMissing[1].available)
+    check("无障碍服务" in toolsMissing[0].requirement && "前台通知" in toolsMissing[0].requirement)
 
     val readyPerms = PermissionStatus(accessibility = true, notifications = true, batteryUnrestricted = true)
     check(readyPerms.coreReady && readyPerms.missingCore.isEmpty())
     val toolsReady = evaluateTools(readyPerms, SecurityPolicy.BALANCED, sessionCapabilities(31))
-    check(toolsReady.size == 7 && toolsReady.all { it.available && it.requirement == "已就绪" })
-    check(toolsReady.any { it.name == "key" && "home/back" in it.summary })
+    check(toolsReady.size == 2 && toolsReady.all { it.available && it.requirement == "已就绪" })
 
     // Embedded launcher widget node package & virtual window checks (e.g. MIUI desktop widgets)
     check(acceptsNodePackage("com.miui.home", "com.miui.home", SecurityPolicy.BALANCED))
@@ -210,17 +206,6 @@ internal fun checkWindowGuards() {
     check(acceptsNodeWindow(10, 10))
     check(acceptsNodeWindow(-1, 10))
     check(!acceptsNodeWindow(11, 10))
-
-    // Unattended session defaults & reconnect backoff schedule
-    val defaults = SessionSettings()
-    check(defaults.autoReconnect && defaults.autoStart && defaults.keepOnLock)
-    check(reconnectDelayMs(0) == 2_000L)
-    check(reconnectDelayMs(1) == 4_000L)
-    check(reconnectDelayMs(2) == 8_000L)
-    check(reconnectDelayMs(3) == 15_000L)
-    check(reconnectDelayMs(4) == 30_000L)
-    check(reconnectDelayMs(99) == 30_000L)
-    check(reconnectDelayMs(0, serverDisabled = true) == 30_000L)
 
     // Empty editor selection (-1, -1) inserts cleanly without requiring clear=true,
     // while non-empty text with unknown selection (-1, -1) still rejects safely.

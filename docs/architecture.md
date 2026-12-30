@@ -16,13 +16,13 @@
   │             │                       ForegroundService 保活       │
   │             └───────────────┬───────────────────┘               │
   │                             ▼                                   │
-  │                   McpEngine（12 工具 MCP 内核）                  │
+  │                   McpEngine（MCP 执行内核）                  │
   │                   单通道串行执行 · 动作防重放 · 观察重试           │
   │                ┌────────────┼────────────┐                      │
   │                ▼            ▼            ▼                      │
   │            UiEngine      Vision      OverlayHud                 │
-  │        (XML/Selector/ (Bitmap T/V/R  (无障碍浮层：思考摘要/      │
-  │         XPath/脱敏)    +0-1000 Grid   点击涟漪/滑动轨迹/停止)     │
+  │        (UiNode/Selector/ (Bitmap T/V/R  (无障碍浮层：思考摘要/  │
+  │         脱敏/签名)       +点击反馈)     点击涟漪/滑动轨迹/停止) │
   │                └────────────┬────────────┘                      │
   │                             ▼                                   │
   │          DeviceBackend → AndroidDeviceBackend                   │
@@ -40,11 +40,14 @@
 - **Android 调用**由 `AndroidDeviceBackend.kt` 绑定当前无障碍服务、截止时间和取消检查。`AndroidDevice.geometry` 每次读取默认显示屏的实际尺寸和旋转方向。旋转或折叠后需要重新观察，旧坐标在派发前由 `Bridge` 复核。当前仅支持默认显示屏。
 - **窗口安全**由 `Bridge.kt` 和 `Policy.kt` 统一执行。截屏调度和画面校验使用同一个 `CaptureMode`。只有内部探测可以接受与窗口边界精确匹配的局部画面，输出图片仍需匹配整屏尺寸。厂商提示不改变权限、脱敏或窗口复核规则。
 
-适配时在 `app/test/DeviceTests.kt` 添加设备样本，在 `WindowTests.kt` 覆盖截屏边界和重试条件。运行 `bash app/build.sh` 与 `python3 tests/test_mcp_interop.py` 后，再在目标手机上核对旋转前后的 `device_info`、截屏尺寸、键盘遮挡和旧坐标拦截。性能验证应分别记录截屏、图像处理和手势完成耗时，JVM 合成图像测试只能衡量算法本身。
+适配时在 `app/test/DeviceTests.kt` 添加设备样本，在 `WindowTests.kt` 覆盖截屏边界和重试条件。运行 `bash app/build.sh` 与 `python3 tests/test_mcp_interop.py` 后，再在目标手机上核对旋转前后的屏幕几何、截屏尺寸、键盘遮挡和旧坐标拦截。性能验证应分别记录截屏、图像处理和手势完成耗时，JVM 合成图像测试只能衡量算法本身。
 
 ## 为什么把 MCP 作为内核？
 
-1. **一套能力，双重形态**：内置 `MiniHarness` 直接消费 `McpEngine` 暴露的 12 个标准工具 Schema（自动转换为 OpenAI `tools` 定义），与外部 Agent 享有完全一致的精准定位、批处理、实时屏幕可视化与安全护栏。
+1. **内置与外部调用**。外部 MCP 客户端与内置 MiniHarness 共用 `act` 和人工接管工具 `ask_user`。HarnessAct 将每步操作交给 McpEngine，沿用窗口审查、快照校验和停止检查。
+   - 例如 `{"steps":[{"open":"QQ"},{"tap":"PigBot"}]}`。每个步骤只含一个操作，支持 open、tap、hold、type、swipe、key、find、wait。每批最多 20 步，失败立即中止。`completed` 为已完成步骤数，`failed_step` 从 1 开始。观察失败时检查 `observation_error`，勿重放已执行动作。
+   - 默认自动返回截图和可用控件，关闭视觉时只返回控件树。用 `{"steps":[]}` 重新观察。可选 `observe.mode` 为 auto、screen、ui、none，视觉模式支持 quality、annotate。用空步骤和 `observe.region` 裁剪上一次截图。截图坐标、T/V 编号只在最近的观察上有效，批内改变页面后应按文字定位或重新观察。
+   - 默认视觉观察先等 200 ms，约每 200 ms 探测一次，预算为 1200 ms。连续两次未稳定时提示模型，第三次后自动等待改为 300 ms，每第十次自动观察重新探测。画面稳定或切换应用后重置。`stable=false` 不代表操作失败。`observe.wait` 可指定 `"stable"` 或 0 到 5000 毫秒，0 表示立即观察。纯控件树观察默认等待 200 ms。
 2. **零中间转发，延迟更低**：截屏、密码遮黑、边缘轮廓检测、控件标注、JPEG 压缩全部在手机内存内直接基于 `Bitmap` 完成，省去 PNG 编码与跨网络来回传输开销。
 3. **本机、局域网与 Tailscale 无缝切换**：手机上运行 `dsh` / Termux 时直连 `127.0.0.1:18080/mcp`，局域网电脑连 `http://<手机IP>:18080/mcp`，跨公网时搭配官方 Tailscale App 连 `http://<Tailscale-IP>:18080/mcp`，共用同一套密钥与本地策略，同时保持 APK 极轻无膨胀。
 

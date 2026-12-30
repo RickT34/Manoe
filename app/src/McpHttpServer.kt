@@ -70,11 +70,14 @@ internal class McpHttpServer(
         }
     }
 
+    private val sessions = LinkedHashMap<String, Pair<String, McpEngine.Session>>(16, 0.75f, true)
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         runCatching { socket?.close() }
         socket = null
         pool?.shutdownNow()
+        synchronized(sessions) { sessions.clear() }
         pool = null
         acceptThread = null
     }
@@ -138,17 +141,12 @@ internal class McpHttpServer(
                         if (!keepAlive) return
                         continue
                     }
-                    "DELETE" -> {
-                        writeResponse(output, 204, "No Content", null, "", keepAlive = keepAlive)
-                        if (!keepAlive) return
-                        continue
-                    }
                     "GET" -> {
                         writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"), keepAlive = keepAlive)
                         if (!keepAlive) return
                         continue
                     }
-                    "POST" -> {}
+                    "POST", "DELETE" -> {}
                     else -> {
                         writeResponse(output, 405, "Method Not Allowed", "application/json", """{"error":"method_not_allowed"}""", mapOf("Allow" to "POST"), keepAlive = keepAlive)
                         if (!keepAlive) return
@@ -170,8 +168,31 @@ internal class McpHttpServer(
                     continue
                 }
 
+                val sid = req.headers["mcp-session-id"]
+                val session = synchronized(sessions) {
+                    if (sid == null) engine.Session() else sessions[sid]?.takeIf { it.first == keyRecord.id }?.second
+                }
+                if (session == null) {
+                    writeResponse(output, 404, "Not Found", "application/json", """{"error":"unknown_session"}""", keepAlive = keepAlive)
+                    if (!keepAlive) return
+                    continue
+                }
+                if (req.method == "DELETE") {
+                    if (sid != null) synchronized(sessions) { sessions.remove(sid) }
+                    writeResponse(output, 204, "No Content", null, "", keepAlive = keepAlive)
+                    if (!keepAlive) return
+                    continue
+                }
                 val started = System.currentTimeMillis()
-                val (responseJson, opName, ok) = engine.handleJsonRpc(req.body)
+                val (responseJson, opName, ok) = engine.handleJsonRpc(req.body, cancelled = { !running.get() }, session = session)
+                val headers = if (opName == "initialize" && ok && responseJson != null) {
+                    val id = java.util.UUID.randomUUID().toString()
+                    synchronized(sessions) {
+                        if (sessions.size >= 64) sessions.remove(sessions.keys.first())
+                        sessions[id] = keyRecord.id to session
+                    }
+                    mapOf("Mcp-Session-Id" to id)
+                } else emptyMap()
                 val elapsed = System.currentTimeMillis() - started
                 if (opName !in setOf("ping", "notifications/initialized")) {
                     runCatching {
@@ -182,7 +203,7 @@ internal class McpHttpServer(
                 if (responseJson == null) {
                     writeResponse(output, 202, "Accepted", null, "", keepAlive = keepAlive)
                 } else {
-                    writeResponse(output, 200, "OK", "application/json; charset=utf-8", responseJson, keepAlive = keepAlive)
+                    writeResponse(output, 200, "OK", "application/json; charset=utf-8", responseJson, headers, keepAlive = keepAlive)
                 }
                 if (!keepAlive) return
             }

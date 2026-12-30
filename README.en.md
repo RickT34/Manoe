@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.0-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.1-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/Android-11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.4 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
 
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Plug in any OpenAI-compatible model API and submit natural-language tasks right on your phone's home tab; live thinking summaries and on-screen actions are displayed in real time as it executes.
-- **🔌 Lean Yet Powerful MCP Core**: Powered by 12 cohesive standard MCP tools and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
+- **🔌 Lean Yet Powerful MCP Core**: Powered by `act` and `ask_user` and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
 - **🎯 On-Device Hybrid Visual Targeting**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 dense-screen partitioning (`R`), and more (see [Precision Page Targeting](#-precision-page-targeting)).
 - **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, and two device-local security policies (`balanced` / `full-access`).
 
@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | **Footprint & Deployment** | Requires a PC + ADB / cloud relay, or bundles heavy runtimes (tens to ~200 MB) | **~2.4 MB zero-dependency pure-Kotlin single APK** — no PC, no ADB, no Root |
 | **Usage Model** | Either MCP-server-only (no built-in AI) or a closed app (no open MCP interface) | **Two-in-one**: built-in streaming AI with live screen HUD, plus a native open MCP core |
-| **Complex UI Targeting** | Pure UI trees go blind on canvas/games, or rely on specialized vision models guessing raw pixels | On-device hybrid **UI tree `T` + visual contours `V` + 3×3 tiles `R` + 0–1000 grid + `batch`** |
+| **Complex UI Targeting** | Pure UI trees go blind on canvas/games, or rely on specialized vision models guessing raw pixels | On-device hybrid **UI tree `T` + visual contours `V` + 3×3 tiles `R` + image pixels + `act`** |
 | **Daily-Driver Safety** | Built mostly for spare/test devices, or exposes broad system privileges via ADB | **Daily-driver friendly**: password masking, Keystore encryption, 3 device-local tamper-proof policies, no Shell |
 
 ---
@@ -69,7 +69,7 @@
 
 #### Step 1: Install the Manoe APK (Android 11–15)
 
-- Download `manoe-v0.9.0.apk` from [Releases](../../releases) and install it on your phone;
+- Download `manoe-v0.9.1.apk` from [Releases](../../releases) and install it on your phone;
 - Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -119,35 +119,15 @@ Control and safety boundaries stay **100% on your device**:
   - **`balanced` (default)**: Allows standard apps, launcher, notification shade reads, and `home`/`back` recovery while blocking lock screens and sensitive prompts. For eligible overlapping windows, you can allow one tool call, allow access for this run, or deny access. External MCP clients never inherit these decisions.
   - **`full-access`**: Requires explicit on-device confirmation; skips package, keyword, and overlay blocks and allows screenshots on the Manoe main screen while **preserving lock-screen checks, password masking, and blocking MCP taps/inputs/UI-tree reads on Manoe's own UI and dialogs**.
 - **Explicit Non-Goals**: No shell access, file I/O, APK install/uninstall, force-stop, or clipboard reads. Both the floating HUD and persistent notification provide one-tap **Stop** at any time.
-- **Known Text Input Boundaries**: `input_text` uses Android Accessibility's `ACTION_SET_TEXT`, which works reliably across standard native text fields. Some **complex WebViews, custom Canvas/game inputs, or banking/custom security keyboards** may ignore `ACTION_SET_TEXT` (and password fields are intentionally blocked by security policy). In those cases, let the user type manually or interact via UI clicks.
+- **Known Text Input Boundaries**: `type` uses Android Accessibility's `ACTION_SET_TEXT`, which works reliably across standard native text fields. Some **complex WebViews, custom Canvas/game inputs, or banking/custom security keyboards** may ignore `ACTION_SET_TEXT` (and password fields are intentionally blocked by security policy). In those cases, let the user type manually or interact via UI clicks.
 
 ---
 
 ## 🎯 Precision Page Targeting
 
-By default, `screenshot()` returns an image and a compact UI tree. An agent can tap a `target_id` from `ui.targets` or use native center coordinates in `batch`. Manoe tries visual annotation when the region has no actionable controls or only one or two small navigation buttons or unlabeled icons.
+The built-in agent and external MCP clients share two tools, `act` and `ask_user`. To observe, call `act` with `{"steps":[]}`. To tap a control shown in that observation, use `{"steps":[{"tap":"T06"}]}` with its actual ID. Each batch observes automatically. Keep the session ID returned at initialization.
 
-<div align="center">
-  <img src="docs/assets/page-targeting-en.png" alt="Stopwatch screen, optional labels identifying Start as T06, and the running stopwatch" width="100%">
-  <br>
-  <sub>Redroid 15 stopwatch. The middle image redraws the app labels and omits system bar labels. Start is T06 in both views of this snapshot. IDs may change on a new capture.</sub>
-</div>
-
-- **Optional labels**. Pass an existing `snapshot_id` and `annotate=true` to draw controls (T) and visual candidates (V) on the saved frame. The two sets use independent IDs. Manoe checks T control identity and tolerates animations on V targets by default. Use `strict_snapshot=true` for extra pixel checks or `annotate=false` to suppress labels.
-- **Explicit zoom**. Cropping requires a `region`. Specify a target ID, image coordinates or a tile such as `R05` for the center of the 3×3 grid.
-- **Normalized Coordinate Grid (`grid=true` + `coord_space="norm1000"`)**: Millisecond-fast 0–1000 ruler without needing a UI tree, ideal for pure canvas games and single-round-trip `batch` sequences.
-- **Drift Protection & Stability Wait (`wait_stable=true`)**: Verifies foreground and rotation before snapshot taps, waits for animations to settle, and uses adaptive lightweight JPEG compression by default (pass `quality="low"|"standard"|"high"|"original"` whenever higher detail is needed).
-
-```text
-# Tap Start using its ID from ui.targets in this snapshot
-screen = screenshot()
-click(snapshot_id=screen.snapshot_id, target_id="T06")
-
-# Pure Canvas / Game: overlay 0-1000 ruler + batch combo
-screenshot(grid=true)      →  batch(steps=[{action:"tap", x:500, y:620, coord_space:"norm1000"}, ...], observe="screenshot", wait_stable=true)
-```
-
----
+Use pixels from the latest screenshot. Request drawn labels with `{"steps":[],"observe":{"annotate":true}}`. For manual intervention, show the message from `ask_user` and wait for the user before resuming.
 
 ## 🔧 Developer Docs
 
@@ -165,7 +145,7 @@ Manoe/
 │   └── toolchain.lock       # SHA-256 pinned Kotlin 2.1.21 and Android Build Tools
 ├── tests/
 │   └── test_mcp_interop.py  # Official MCP Python SDK Streamable HTTP interop test
-├── docs/                    # Architecture, 12 MCP tools reference, troubleshooting
+├── docs/                    # Architecture, MCP tools reference, troubleshooting
 └── AGENTS.md                # AI agent onboarding guide
 ```
 
@@ -182,7 +162,7 @@ python3 tests/test_mcp_interop.py
 ### Technical Guides
 
 - [Android App Module Guide](app/README.md)
-- [MCP Core & 12 Tools Reference](docs/mcp-tools.md)
+- [MCP Core & Tool Reference](docs/mcp-tools.md)
 - [On-Device Architecture & Security](docs/architecture.md)
 - [Troubleshooting (incl. Tailscale Remote & Input Boundaries)](docs/troubleshooting.md)
 

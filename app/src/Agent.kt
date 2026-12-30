@@ -61,8 +61,11 @@ class Agent : Application() {
     internal val device = AndroidDevice()
     internal val reviewPending get() = dismissReview != null
     private val handler = Handler(Looper.getMainLooper())
-    private val historyWriter = Executors.newSingleThreadExecutor()
+    private val ioWriter = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "manoe-io-writer").apply { isDaemon = true }
+    }
     private val pendingHistory = java.util.concurrent.atomic.AtomicReference<List<TaskRecord>?>()
+    private val pendingKeys = java.util.concurrent.atomic.AtomicReference<List<ApiKeyRecord>?>()
     private val harnessExecutor = Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(this) }
     private val nm by lazy { getSystemService(NotificationManager::class.java) }
@@ -73,6 +76,8 @@ class Agent : Application() {
     @Volatile internal var config: ServerConfig = ServerConfig()
         private set
     @Volatile internal var llmProfiles: LlmProfileStore = LlmProfileStore()
+        private set
+    @Volatile internal var llmProfilesVersion: Long = 0L
         private set
     internal val llmConfig: LlmConfig get() = llmProfiles.activeConfig
     @Volatile internal var desiredActive: Boolean = false
@@ -154,12 +159,27 @@ class Agent : Application() {
         onboardingDone = runCatching { vault.loadOnboardingDone() }.getOrDefault(false)
         overlayEnabled = runCatching { vault.loadOverlayEnabled() }.getOrDefault(true)
 
-        val storedKeys = runCatching { vault.loadApiKeys() }.getOrDefault(emptyList())
+        val hasStoredKeys = vault.hasStoredApiKeys()
+        val loadedKeys = runCatching { vault.loadApiKeys() }
+        val storedKeys = loadedKeys.getOrDefault(emptyList())
         keyManager = ApiKeyManager(
             initial = storedKeys,
-            onChanged = { list -> runCatching { vault.saveApiKeys(list) } }
+            onChanged = { list ->
+                if (pendingKeys.getAndSet(list) == null) {
+                    ioWriter.execute {
+                        val snapshot = pendingKeys.getAndSet(null) ?: return@execute
+                        runCatching { vault.saveApiKeys(snapshot) }
+                    }
+                }
+            }
         )
-        keyManager.ensureDefault()
+        if (!hasStoredKeys) {
+            keyManager.ensureDefault()
+        } else if (loadedKeys.isFailure) {
+            message = "无法解密已保存的 API 密钥，已保留原数据；请重启应用或重新创建密钥。"
+        } else if (storedKeys.isEmpty()) {
+            keyManager.ensureDefault()
+        }
 
         debugTraces = DebugTraceStore(File(filesDir, "debug_traces"))
 
@@ -169,7 +189,7 @@ class Agent : Application() {
             onChanged = { list ->
                 taskHistoryVersion++
                 if (pendingHistory.getAndSet(list) == null) {
-                    historyWriter.execute {
+                    ioWriter.execute {
                         val snapshot = pendingHistory.getAndSet(null) ?: return@execute
                         runCatching { vault.saveTaskHistory(snapshot) }.onFailure {
                             handler.post {
@@ -350,12 +370,6 @@ class Agent : Application() {
         changed?.invoke()
     }
 
-    internal fun updateLlmConfig(next: LlmConfig): Boolean {
-        val active = llmProfiles.activeProfile
-        val nextName = if (active.name == "默认模型" && next.model.isNotBlank()) next.model.trim().take(28) else active.name
-        return saveLlmProfile(active.copy(name = nextName, config = next), activate = true)
-    }
-
     internal fun saveLlmProfile(profile: LlmProfile, activate: Boolean = true): Boolean {
         if (harnessRunning) return false
         val updated = llmProfiles.upsert(profile, activate = activate)
@@ -365,6 +379,7 @@ class Agent : Application() {
             return false
         }
         llmProfiles = updated
+        llmProfilesVersion++
         message = "模型预设「${profile.name}」已加密保存。"
         changed?.invoke()
         return true
@@ -376,6 +391,7 @@ class Agent : Application() {
         if (updated == llmProfiles) return false
         if (runCatching { vault.saveLlmProfiles(updated) }.isFailure) return false
         llmProfiles = updated
+        llmProfilesVersion++
         message = "已删除模型预设。"
         changed?.invoke()
         return true
@@ -467,7 +483,7 @@ class Agent : Application() {
     internal fun buildAgentConfigPrompt(key: ApiKeyRecord): String {
         val url = if (config.bindAll) primaryLanUrl() else loopbackUrl()
         val extra = if (config.bindAll) "\n如果是运行在这台手机本机的 Agent（如 dsh / Termux），请将 url 改为：${loopbackUrl()}" else ""
-        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中，并用 device_list 验收连通性：$extra
+        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中。确认工具列表为 act 和 ask_user，再调用 act({"steps":[],"observe":{"mode":"none"}}) 验收连通性。$extra
 
 ```json
 {
@@ -612,7 +628,6 @@ class Agent : Application() {
         val deleted = taskHistory.delete(taskId)
         if (deleted) {
             debugTraces.delete(taskId)
-            taskHistoryVersion++
             changed?.invoke()
         }
         return deleted

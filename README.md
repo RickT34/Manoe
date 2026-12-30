@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.0-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.1-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放MCP 内核** 全部打包进了一个 **~2.4 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
 
 - **🤖 独立 AI 执行 + 实时屏幕可视化**：填入任意 OpenAI 兼容模型 API，直接在手机首页下达自然语言任务；执行时实时展示思考摘要与操作。
-- **🔌 精简而强大的MCP 内核**：底层由 12 个高内聚标准 MCP 工具驱动，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
+- **🔌 精简而强大的MCP 内核**：内置与外部共用 `act`、`ask_user` 两个工具，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
 - **🎯 端侧融合视觉补全技术**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、密集画面 3×3 分区（`R`）等（详见 [精准页面定位](#-精准页面定位)）。
 - **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置 两档安全策略（`balanced` / `full-access`）。
 
@@ -46,7 +46,7 @@
 | --- | --- | --- |
 | **体积与部署** | 依赖电脑 + ADB/云端，或内嵌重型运行时（动辄数十至 ~200 MB） | **~2.4 MB 零依赖纯 Kotlin 单 APK**，免电脑、免 ADB、免 Root |
 | **使用形态** | 要么只做 MCP 服务端（无内置 AI），要么是封闭 App（不开放 MCP） | **二合一**：内置流式 AI 与屏幕实时可视化，同时原生开放标准 MCP 内核 |
-| **复杂界面定位** | 纯控件树遇画布/游戏易失明，或依赖专用视觉模型盲猜像素 | 端侧融合 **控件树 `T` + 视觉轮廓 `V` + 3×3 分区 `R` + 0–1000 网格 + `batch`** |
+| **复杂界面定位** | 纯控件树遇画布/游戏易失明，或依赖专用视觉模型盲猜像素 | 端侧融合 **控件树 `T` + 视觉轮廓 `V` + 3×3 分区 `R` + 截图像素 + `act`** |
 | **主力机安全** | 多面向闲置机/测试机，或由 ADB 暴露过高系统权限 | **主力机友好**：密码区自动遮黑、Keystore 加密、两档本地不可篡改策略、无 Shell |
 
 ---
@@ -69,7 +69,7 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–15）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.0.apk` 安装到手机；
+- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.1.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -119,35 +119,15 @@
   - **`balanced`（平衡模式 · 默认）**：放行常规应用、桌面、通知栏读取与 `home`/`back` 脱困，仍拦截锁屏与敏感授权页。内置 AI 遇到可审查的窗口遮挡时，可在手机上选择仅允许一次、允许该会话或拒绝。决定只限当前任务轮次，外部 MCP 不共享授权。
   - **`full-access`（完全控制）**：需弹窗二次确认开启，跳过包名黑名单、敏感词与浮层拦截，并允许在 Manoe 主界面截屏；**仍保留锁屏校验、密码自动遮黑，以及禁止 MCP 点击或读取 Manoe 自身设置与密钥弹窗**。
 - **明确不开放高危能力**：不开放 Shell 命令、文件读写、APK 安装/卸载、强制停止应用与剪贴板读取；屏幕浮窗与通知栏均提供 **「停止」** 按钮随时一键终止。
-- **文本输入能力边界说明**：`input_text` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现，在绝大多数标准原生输入框中稳定可用；但在部分**复杂 WebView、纯画布游戏输入框或金融/自定义安全键盘**下，系统或宿主控件可能忽略 `ACTION_SET_TEXT`（密码框亦会被安全策略主动拦截），此类场景建议交由用户手动输入或改用点击界面元素完成。
+- **文本输入能力边界说明**：`type` 基于 Android 原生无障碍 `ACTION_SET_TEXT` 实现，在绝大多数标准原生输入框中稳定可用；但在部分**复杂 WebView、纯画布游戏输入框或金融/自定义安全键盘**下，系统或宿主控件可能忽略 `ACTION_SET_TEXT`（密码框亦会被安全策略主动拦截），此类场景建议交由用户手动输入或改用点击界面元素完成。
 
 ---
 
 ## 🎯 精准页面定位
 
-`screenshot()` 默认返回截图和精简控件树。Agent 可直接点击 `ui.targets` 里的 `target_id`，也可用控件中心的原生坐标执行 `batch`。当区域内没有可操作控件，或只有一两个小型导航按钮、无文字图标时，Manoe 会自动尝试视觉标注。
+内置 Agent 和外部 MCP 共用 `act` 和 `ask_user`。调用 `act` 并传入 `{"steps":[]}` 观察页面。如果当前控件编号是 T06，可传入 `{"steps":[{"tap":"T06"}]}` 点击并自动观察。外部客户端需保留初始化返回的会话 ID。
 
-<div align="center">
-  <img src="docs/assets/page-targeting.png" alt="系统秒表原图、可选标注的 T06 启动键和秒表计时结果" width="100%">
-  <br>
-  <sub>Redroid 15 系统秒表。中图按识别结果重绘应用内标签，省略系统栏标签。原图和补标图的启动键都是 T06，新截图的编号可能变化。</sub>
-</div>
-
-- **按需标注**。传入已有 `snapshot_id` 和 `annotate=true` 即可在原快照上标出控件（T）和视觉候选（V），两类独立编号。点击 T 时会校验控件身份。V 默认允许动画变化，传入 `strict_snapshot=true` 可额外校验像素。`annotate=false` 关闭标注。
-- **按需放大**。仅传入 `region` 时裁剪。可指定目标编号、图像坐标框或九宫格区域（如中间的 `R05`）。
-- **纯画布坐标网格（`grid=true` + `coord_space="norm1000"`）**：不依赖 UI 树、毫秒级叠加 0–1000 归一化坐标标尺，跨分辨率通用，配合 `batch` 一次下发多步点击/滑动/等待，流畅操控小游戏与复杂画布。
-- **防漂移校验 + 画面稳定等待（`wait_stable=true`）**：快照点击前校验前台与旋转未变化；自动等待动画稳定后再回图，默认提供自适应轻量化截屏（需要更高清晰度时随时可显式传入 `quality="low"|"standard"|"high"|"original"`）。
-
-```text
-# 直接点击本次快照中 ui.targets 返回的启动键
-screen = screenshot()
-click(snapshot_id=screen.snapshot_id, target_id="T06")
-
-# 纯画布 / 游戏页面：打开 0-1000 坐标尺 + 单回合批处理
-screenshot(grid=true)      →  batch(steps=[{action:"tap", x:500, y:620, coord_space:"norm1000"}, ...], observe="screenshot", wait_stable=true)
-```
-
----
+坐标以最近截图为准。需要标注时传入 `{"steps":[],"observe":{"annotate":true}}`。外部端调用 `ask_user` 后应展示消息，等待用户完成操作再继续。详见[工具参考](docs/mcp-tools.md)。
 
 ## 🔧 开发者文档
 
@@ -165,7 +145,7 @@ Manoe/
 │   └── toolchain.lock       # SHA-256 锁定的 Kotlin 2.1.21 与 Android Build Tools
 ├── tests/
 │   └── test_mcp_interop.py  # 官方 Python MCP SDK Streamable HTTP 互操作测试
-├── docs/                    # 架构设计、12 个 MCP 工具参考与排错指南
+├── docs/                    # 架构设计、MCP 工具参考与排错指南
 └── AGENTS.md                # AI Agent 自动接入指南
 ```
 
@@ -182,7 +162,7 @@ python3 tests/test_mcp_interop.py
 ### 技术文档
 
 - [Android App 模块说明](app/README.md)
-- [MCP 内核与 12 个工具参考](docs/mcp-tools.md)
+- [MCP 内核与 工具参考](docs/mcp-tools.md)
 - [端侧架构与安全设计](docs/architecture.md)
 - [常见问题与排错（含 Tailscale 远程与输入边界）](docs/troubleshooting.md)
 

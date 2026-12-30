@@ -507,13 +507,6 @@ internal object DebugTraceExporter {
         return fmt.format(Date(ms))
     }
 
-    fun suggestedFileName(record: TaskRecord, nowMs: Long = System.currentTimeMillis()): String {
-        val fmt = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US)
-        val ts = fmt.format(Date(if (record.sortTimeMs > 0L) record.sortTimeMs else nowMs))
-        val safeId = record.id.filter { it.isLetterOrDigit() || it == '_' || it == '-' }.take(24).ifEmpty { "trace" }
-        return "manoe-trace-$ts-$safeId.json"
-    }
-
     fun sanitizeText(raw: String): String {
         if (raw.isEmpty()) return ""
         var text = raw
@@ -737,10 +730,4 @@ internal object DebugTraceExporter {
             "recent_mcp_calls" to mcpCallRows
         )
     }
-
-    fun exportPrettyJson(
-        record: TaskRecord,
-        env: DebugTraceEnv = DebugTraceEnv(),
-        exportedAtMs: Long = System.currentTimeMillis()
-    ): String = JsonCodec.prettyStringify(buildTrace(record, env, exportedAtMs))
 }

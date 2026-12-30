@@ -53,17 +53,22 @@ internal data class TouchStroke(
     }
 }
 
-internal data class CapturedFrame(val image: PixelImage, val info: DeviceInfoSnapshot, val xml: String? = null)
+internal data class CapturedFrame(
+    val image: PixelImage,
+    val info: DeviceInfoSnapshot,
+    val tree: ParsedHierarchy? = null,
+    val masked: Boolean = false,
+    val masks: Set<Box> = emptySet()
+)
 
 internal interface DeviceBackend {
-    val maxGestureStrokes: Int get() = 1
     fun isAccessibilityReady(): Boolean
     fun deviceMetadata(): DeviceMeta
     fun info(deadlineMs: Long): DeviceInfoSnapshot
     // Internal geometry for planning only. The backend must check safety again at dispatch.
     fun actionTarget(deadlineMs: Long): DeviceInfoSnapshot = info(deadlineMs)
     fun dashboardFocused(): Boolean = false
-    fun tree(deadlineMs: Long): Pair<String, DeviceInfoSnapshot>
+    fun tree(deadlineMs: Long): Pair<ParsedHierarchy, DeviceInfoSnapshot>
     fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot>
     fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
         val (image, info) = capturePixelImage(deadlineMs)
@@ -71,17 +76,8 @@ internal interface DeviceBackend {
     }
     fun apps(deadlineMs: Long): List<Pair<String, String>>
     fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long)
-    fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long) =
-        gesture(listOf(stroke), expected, deadlineMs) {}
-    fun gesture(strokes: List<TouchStroke>, expected: TargetScreen, deadlineMs: Long, checkActive: () -> Unit) {
-        throw McpToolError("unsupported_agent_capability")
-    }
-    fun input(text: String, clear: Boolean, expected: TargetScreen, deadlineMs: Long)
-    fun inputWithAction(text: String, clear: Boolean, editorAction: String, expected: TargetScreen, deadlineMs: Long): Boolean {
-        input(text, clear, expected, deadlineMs)
-        return editorAction != "none"
-    }
+    fun swipe(stroke: TouchStroke, expected: TargetScreen, deadlineMs: Long)
+    fun input(text: String, expected: TargetScreen, deadlineMs: Long)
     fun key(keyName: String, deadlineMs: Long)
     fun openApp(pkg: String, deadlineMs: Long)
 }
-

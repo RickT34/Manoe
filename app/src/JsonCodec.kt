@@ -109,6 +109,10 @@ internal object JsonCodec {
         return sb.toString()
     }
 
+    fun writeTo(out: Appendable, value: Any?) {
+        write(out, value)
+    }
+
     fun prettyStringify(value: Any?, indent: Int = 2): String {
         val sb = StringBuilder(512)
         writePretty(sb, value, indent.coerceIn(1, 8), 0)
@@ -166,19 +170,19 @@ internal object JsonCodec {
         }
     }
 
-    private fun write(sb: StringBuilder, value: Any?) {
+    private fun write(sb: Appendable, value: Any?) {
         when (value) {
             null -> sb.append("null")
             is Boolean -> sb.append(if (value) "true" else "false")
-            is Int -> sb.append(value)
-            is Long -> sb.append(value)
+            is Int -> sb.append(value.toString())
+            is Long -> sb.append(value.toString())
             is Double -> {
                 if (value.isNaN() || value.isInfinite()) sb.append("null")
-                else sb.append(value)
+                else sb.append(value.toString())
             }
             is Float -> {
                 if (value.isNaN() || value.isInfinite()) sb.append("null")
-                else sb.append(value)
+                else sb.append(value.toString())
             }
             is String -> writeString(sb, value)
             is JObj -> {
@@ -225,7 +229,7 @@ internal object JsonCodec {
         }
     }
 
-    private fun writeString(sb: StringBuilder, s: String) {
+    private fun writeString(sb: Appendable, s: String) {
         sb.append('"')
         for (i in s.indices) {
             when (val ch = s[i]) {

@@ -1,10 +1,13 @@
 package io.manoe.agent
 
 import android.accessibilityservice.AccessibilityService
+import android.animation.ObjectAnimator
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
@@ -32,7 +35,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
@@ -116,15 +118,35 @@ internal class OverlayHud(
         if (!aiActive) hideImmediate()
     }
 
-    private val dotPulseRunnable = object : Runnable {
-        override fun run() {
-            if (!visible || finishedMode) return
-            val t = (SystemClock.uptimeMillis() % 1400L) / 1400f
-            val alpha = 0.45f + 0.55f * (0.5f + 0.5f * sin(t * 2.0 * PI).toFloat())
-            dotView?.alpha = alpha
-            miniBallDot?.alpha = alpha
-            main.postDelayed(this, 60L)
+    private var dotPulse: ObjectAnimator? = null
+    private var miniDotPulse: ObjectAnimator? = null
+
+    private fun startDotPulse() {
+        dotView?.let { v ->
+            if (dotPulse == null) {
+                dotPulse = ObjectAnimator.ofFloat(v, View.ALPHA, 1f, 0.45f, 1f).apply {
+                    duration = 1400L
+                    repeatCount = ValueAnimator.INFINITE
+                }
+            }
+            if (dotPulse?.isStarted != true) dotPulse?.start()
         }
+        miniBallDot?.let { v ->
+            if (miniDotPulse == null) {
+                miniDotPulse = ObjectAnimator.ofFloat(v, View.ALPHA, 1f, 0.45f, 1f).apply {
+                    duration = 1400L
+                    repeatCount = ValueAnimator.INFINITE
+                }
+            }
+            if (miniDotPulse?.isStarted != true) miniDotPulse?.start()
+        }
+    }
+
+    private fun stopDotPulse() {
+        dotPulse?.cancel()
+        miniDotPulse?.cancel()
+        dotView?.alpha = 1f
+        miniBallDot?.alpha = 1f
     }
 
     private fun dp(v: Float): Float = v * density
@@ -278,11 +300,7 @@ internal class OverlayHud(
             val prefix = if (aiActive && step > 0) "AI 第 $step 步" else "MCP"
             when (event) {
                 is VisualEvent.Tap -> {
-                    val verb = when (event.gesture) {
-                        "long" -> "长按"
-                        "double" -> "双击"
-                        else -> "点击"
-                    }
+                    val verb = if (event.gesture == "long") "长按" else "点击"
                     val targetDesc = if (event.label.isNotEmpty()) "「${event.label.take(18)}」" else "(${event.x}, ${event.y})"
                     currentTitle = "$prefix · $verb $targetDesc"
                     ensureAttachedAndVisible()
@@ -628,7 +646,7 @@ internal class OverlayHud(
     internal fun detach() {
         main.post {
             main.removeCallbacks(autoHideRunnable)
-            main.removeCallbacks(dotPulseRunnable)
+            stopDotPulse()
             aiActive = false
             visible = false
             removeViewsLocked()
@@ -637,7 +655,7 @@ internal class OverlayHud(
 
     private fun hideImmediate() {
         main.removeCallbacks(autoHideRunnable)
-        main.removeCallbacks(dotPulseRunnable)
+        stopDotPulse()
         visible = false
         finishedMode = false
         finishedTaskId = null
@@ -665,6 +683,10 @@ internal class OverlayHud(
         miniBall = null
         miniBallDot = null
         cardLayoutParams = null
+        dotPulse?.cancel()
+        dotPulse = null
+        miniDotPulse?.cancel()
+        miniDotPulse = null
         dotView = null
         titleView = null
         minimizeBtn = null
@@ -690,8 +712,7 @@ internal class OverlayHud(
         }
         if (!attached) return
         visible = true
-        if (finishedMode) main.removeCallbacks(dotPulseRunnable)
-        else if (!main.hasCallbacks(dotPulseRunnable)) main.post(dotPulseRunnable)
+        if (finishedMode) stopDotPulse() else startDotPulse()
         canvasView?.setBorderActive(!finishedMode && mode == HudMode.RUNNING)
     }
 
@@ -1365,6 +1386,15 @@ internal class OverlayHud(
         }
         private val arrowPath = Path()
         private val tmpRect = RectF()
+        private val swipeMatrix = Matrix()
+        private val swipeGlowShader = LinearGradient(
+            0f, 0f, 1f, 0f,
+            0x60059669, Palette.EMERALD, Shader.TileMode.CLAMP
+        )
+        private val swipeCoreShader = LinearGradient(
+            0f, 0f, 1f, 0f,
+            0x7834D399, 0xFFFFFFFF.toInt(), Shader.TileMode.CLAMP
+        )
 
         fun setBorderActive(active: Boolean) {
             if (borderActive == active) return
@@ -1501,30 +1531,35 @@ internal class OverlayHud(
                 val cx = fx.x1 + (fx.x2 - fx.x1) * ease
                 val cy = fx.y1 + (fx.y2 - fx.y1) * ease
 
-                // High-contrast dark casing + emerald glow + bright core trail
+                // High-contrast dark casing + emerald glow + bright core trail (zero per-frame Shader allocs)
                 linePaint.shader = null
+                linePaint.alpha = (fade * 140).toInt()
                 linePaint.color = withAlpha(0xFF062019.toInt(), (fade * 140).toInt())
                 linePaint.strokeWidth = dp(10.5f)
                 canvas.drawLine(fx.x1, fx.y1, cx, cy, linePaint)
 
-                linePaint.shader = LinearGradient(
-                    fx.x1, fx.y1, cx, cy,
-                    withAlpha(0xFF059669.toInt(), (fade * 95).toInt()),
-                    withAlpha(Palette.EMERALD, (fade * 250).toInt()),
-                    Shader.TileMode.CLAMP
-                )
+                val dx = cx - fx.x1
+                val dy = cy - fx.y1
+                val len = kotlin.math.hypot(dx.toDouble(), dy.toDouble()).toFloat().coerceAtLeast(1f)
+                val deg = Math.toDegrees(atan2(dy.toDouble(), dx.toDouble())).toFloat()
+                swipeMatrix.reset()
+                swipeMatrix.postScale(len, 1f)
+                swipeMatrix.postRotate(deg)
+                swipeMatrix.postTranslate(fx.x1, fx.y1)
+
+                swipeGlowShader.setLocalMatrix(swipeMatrix)
+                linePaint.shader = swipeGlowShader
+                linePaint.alpha = (fade * 250).toInt()
                 linePaint.strokeWidth = dp(6.2f)
                 canvas.drawLine(fx.x1, fx.y1, cx, cy, linePaint)
 
-                linePaint.shader = LinearGradient(
-                    fx.x1, fx.y1, cx, cy,
-                    withAlpha(Palette.EMERALD, (fade * 120).toInt()),
-                    withAlpha(0xFFFFFFFF.toInt(), (fade * 245).toInt()),
-                    Shader.TileMode.CLAMP
-                )
+                swipeCoreShader.setLocalMatrix(swipeMatrix)
+                linePaint.shader = swipeCoreShader
+                linePaint.alpha = (fade * 245).toInt()
                 linePaint.strokeWidth = dp(2.4f)
                 canvas.drawLine(fx.x1, fx.y1, cx, cy, linePaint)
                 linePaint.shader = null
+                linePaint.alpha = 255
 
                 // Origin ring
                 ringPaint.strokeWidth = dp(2f)

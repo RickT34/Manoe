@@ -1,13 +1,6 @@
 package io.manoe.agent
 
 import android.view.accessibility.AccessibilityEvent
-import java.net.URI
-import java.net.URL
-import java.net.URLDecoder
-import java.security.MessageDigest
-
-internal val secretPattern = Regex("[A-Za-z0-9_-]{43}")
-internal val idPattern = Regex("[a-f0-9]{32}")
 
 internal class Rejected(val code: String, val detail: String? = null) : Exception()
 internal fun requireSafe(ok: Boolean, code: String = "protected_screen", detail: String? = null) {
@@ -32,7 +25,7 @@ internal enum class SecurityPolicy(val wire: String) {
 
     companion object {
         fun fromWire(value: String?): SecurityPolicy = when (value) {
-            "full-access", "lab" -> FULL_ACCESS
+            "full-access" -> FULL_ACCESS
             else -> BALANCED
         }
     }
@@ -231,14 +224,11 @@ internal fun activeWindowUnchanged(
 }
 
 internal class ForegroundCheck(val window: WindowKey, val time: Long) {
-    @Volatile private var dispatched = false
-    fun onDispatch() { dispatched = true }
     // Window identity is useful for planning. FLAG_SECURE can change without a window event.
     fun fresh(current: WindowKey, now: Long) = window == current && now - time in 0L..8_000L
     fun reusable(op: String, current: WindowKey, now: Long) = fresh(current, now) && when (op) {
         "target" -> true
-        "tree" -> !dispatched && now - time <= 1500L
-        "info", "tap", "swipe", "input", "key" -> !dispatched && now - time <= 600L
+        "tree", "info", "tap", "swipe", "input", "key" -> now - time <= 4_000L
         else -> false
     }
 }
@@ -310,23 +300,6 @@ internal fun acceptsNodePackage(
 internal fun acceptsNodeWindow(nodeWindowId: Int, rootWindowId: Int) =
     nodeWindowId == rootWindowId || nodeWindowId < 0
 
-internal data class SessionSettings(
-    val autoReconnect: Boolean = true,
-    val autoStart: Boolean = true,
-    val keepOnLock: Boolean = true
-)
-
-internal fun reconnectDelayMs(attempt: Int, serverDisabled: Boolean = false): Long {
-    if (serverDisabled) return 30_000L
-    return when {
-        attempt <= 0 -> 2_000L
-        attempt == 1 -> 4_000L
-        attempt == 2 -> 8_000L
-        attempt == 3 -> 15_000L
-        else -> 30_000L
-    }
-}
-
 // Keep the exact sample grid, including skipped IME rows and window-local coordinates.
 internal inline fun visibleCaptureRows(mode: CaptureMode, pixels: Boolean, key: WindowKey, width: Int, height: Int,
                                        read: (IntArray, Int) -> Unit): Boolean {
@@ -359,32 +332,25 @@ internal inline fun visibleCapture(mode: CaptureMode, pixels: Boolean, key: Wind
     }
 }
 
-// A successful capture can still be blank on either API. Compare relative intensity
-// within the app, trimming isolated pixels so dark themes and sparse text work.
+// A FLAG_SECURE capture produces a transparent or pure-black buffer. Accept low-contrast
+// legitimate screens (such as white loading pages or dark themes) as long as opaque non-black pixels exist.
 internal inline fun visibleInterior(left: Int, top: Int, right: Int, bottom: Int,
                                     pixel: (Int, Int) -> Int?): Boolean {
     val w = right - left
     val h = bottom - top
     if (w < 48 || h < 48) return false
-    val histogram = IntArray(256)
     var samples = 0
+    var lit = 0
     for (row in 0 until 64) {
         val y = top + h * (row + 8) / 80
         for (col in 0 until 64) {
             val p = pixel(left + w * (col + 8) / 80, y) ?: continue
             if (p ushr 24 < 240) continue
-            histogram[maxOf(p shr 16 and 255, p shr 8 and 255, p and 255)]++
             samples++
+            if (maxOf(p shr 16 and 255, p shr 8 and 255, p and 255) >= 4) lit++
         }
     }
-    if (samples < 64) return false
-    var low = 0
-    var high = 255
-    var below = 0
-    var above = 0
-    while (below + histogram[low] < 6) below += histogram[low++]
-    while (above + histogram[high] < 6) above += histogram[high--]
-    return high - low >= 8
+    return samples >= 64 && lit >= 6
 }
 
 internal inline fun <T> runWithSurfaceRetry(
@@ -409,97 +375,6 @@ internal inline fun <T> runWithSurfaceRetry(
 internal fun TargetScreen.permits(request: TargetScreen?, current: TargetScreen) =
     matches(request) && matches(current)
 internal val packagePattern = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*")
-
-internal enum class Mode { LAN_HTTP, HTTPS, PINNED_HTTPS }
-
-private fun localIPv4(host: String): Boolean {
-    val parts = host.split('.')
-    if (parts.size != 4) return false
-    val octets = parts.map {
-        val value = it.toIntOrNull() ?: return false
-        if (value !in 0..255 || it != value.toString()) return false
-        value
-    }
-    return when (octets[0]) {
-        10, 127 -> true
-        172 -> octets[1] in 16..31
-        192 -> octets[1] == 168
-        else -> false
-    }
-}
-
-internal class Target(val origin: String, val pin: String? = null) {
-    val mode: Mode
-    val loopback: Boolean
-
-    init {
-        require(origin.all { it in '!'..'~' } && '%' !in origin)
-        require(pin == null || pin.matches(Regex("[0-9a-f]{64}")))
-        val uri = URI(origin)
-        val host = requireNotNull(uri.host)
-        require(uri.rawUserInfo == null && host != "0.0.0.0")
-        require(uri.port == -1 || uri.port in 1..65535)
-        require(origin == uri.scheme + "://" + host +
-            (if (uri.port == -1) "" else ":" + uri.port))
-        mode = when (uri.scheme) {
-            "http" -> {
-                require(pin == null && localIPv4(host))
-                Mode.LAN_HTTP
-            }
-            "https" -> if (pin == null) Mode.HTTPS else Mode.PINNED_HTTPS
-            else -> throw IllegalArgumentException()
-        }
-        loopback = mode == Mode.LAN_HTTP && host.startsWith("127.")
-    }
-
-    fun matches(der: ByteArray): Boolean {
-        val pin = pin ?: return false
-        val expected = pin.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
-        return MessageDigest.isEqual(expected, MessageDigest.getInstance("SHA-256").digest(der))
-    }
-
-    fun endpoint(route: String): URL {
-        require(route in setOf("pair", "session", "poll", "result", "stop", "revoke"))
-        return URL("$origin/agent/v1/$route")
-    }
-
-    fun canPair(trustedLan: Boolean) = mode != Mode.LAN_HTTP || trustedLan
-}
-
-internal class Invite(val target: Target, val code: String) {
-    companion object {
-        fun parse(raw: String): Invite {
-            require(raw.length in 1..2048 && raw.startsWith("manoe://pair?"))
-            require(raw.all { it in '!'..'~' } && '#' !in raw && raw.count { it == '?' } == 1)
-            val parts = raw.substringAfter('?').split('&')
-            require(parts.size in 2..3 && parts.all { '=' in it })
-            val fields = parts.associate { it.substringBefore('=') to it.substringAfter('=', "") }
-            require(fields.size == parts.size)
-            require(fields.keys == setOf("url", "code") || fields.keys == setOf("url", "pin", "code"))
-            val code = fields.getValue("code")
-            require(secretPattern.matches(code))
-            val url = URLDecoder.decode(fields.getValue("url"), "UTF-8")
-            return Invite(Target(url, fields["pin"]), code)
-        }
-    }
-}
-
-internal class Ledger {
-    private val seen = HashSet<String>()
-    fun begin(id: String, timeoutMs: Any?, waitMs: Any?, sent: Long, received: Long): Long {
-        check(idPattern.matches(id) && timeoutMs is Int && timeoutMs in 1..45000)
-        check(waitMs is Int && waitMs in 0..19000 && received >= sent && sent >= 0)
-        // Timestamps in ns. Round the round trip up and accept only the server's
-        // floored idle interval. Charge both network directions against the budget.
-        val rtt = (received - sent + 999999) / 1000000
-        check(waitMs <= rtt && rtt <= 19000)
-        val remaining = timeoutMs - (rtt - waitMs)
-        check(remaining > 0)
-        // End the session at capacity. Eviction would permit re-execution.
-        check(seen.size < 16384 && seen.add(id))
-        return received / 1000000 + remaining
-    }
-}
 
 internal const val MAX_GESTURE_MS = 10_000
 internal const val MAX_SWIPE_HOLD_MS = 500
@@ -718,9 +593,7 @@ internal data class ServerConfig(
 internal data class PermissionStatus(
     val accessibility: Boolean,
     val notifications: Boolean,
-    val batteryUnrestricted: Boolean,
-    val camera: Boolean = false,
-    val hasCamera: Boolean = false
+    val batteryUnrestricted: Boolean
 ) {
     val coreReady get() = accessibility && notifications
     val missingCore: List<String> get() = buildList {
@@ -748,19 +621,8 @@ internal fun evaluateTools(
         !perms.notifications -> "需开启前台通知"
         else -> "已就绪"
     }
-    val keySummary = when (policy) {
-        SecurityPolicy.BALANCED -> "系统按键（home/back/recent/通知栏；支持 home/back 脱困）"
-        SecurityPolicy.FULL_ACCESS -> "系统按键（home/back/recent/通知栏；full-access 全面放行）"
-    }
-    val appHint = if (perms.batteryUnrestricted) "应用列表、前台查询与打开应用"
-    else "应用列表、前台查询与打开应用（建议关闭电池优化并允许后台弹出界面）"
     return listOf(
-        ToolAvailability("device_list / device_info", "设备状态、分辨率、安全策略与能力清单", ready && "info" in caps, requirement),
-        ToolAvailability("screenshot", "脱敏截屏、T/V/R 精准标注、0-1000 网格与多档压图", ready && "screenshot" in caps, requirement),
-        ToolAvailability("ui_tree / find / wait_for", "紧凑控件树、选择器/XPath 查找与条件等待", ready && "tree" in caps, requirement),
-        ToolAvailability("click / swipe / batch", "点击、长按、双击、滑动、norm1000 与多步批处理", ready && "tap" in caps && "swipe" in caps, requirement),
-        ToolAvailability("input_text", "焦点输入框文字输入（密码框受保护）", ready && "input" in caps, requirement),
-        ToolAvailability("key", keySummary, ready && "key" in caps, requirement),
-        ToolAvailability("app (list/current/info/open)", appHint, ready && "apps" in caps && "open" in caps, requirement),
+        ToolAvailability("act", "批量操作与自动观察，当前策略 ${policy.wire}", ready && "tree" in caps, requirement),
+        ToolAvailability("ask_user", "请求用户接管，等待人工确认", true, "已就绪")
     )
 }
