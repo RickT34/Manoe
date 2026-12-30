@@ -87,23 +87,8 @@ internal class PixelImage(
     }
 }
 
-internal data class QualityProfile(val limit: Int?, val jpegQuality: Int?)
-
 internal data class Proposal(val kind: String, val nativeBox: Box, val id: String)
 internal data class AnnotatedLabel(val label: String, val nativeBox: Box, val imageBox: Box)
-
-internal fun List<AnnotatedLabel>.scaledLabels(fromW: Int, fromH: Int, toW: Int, toH: Int): List<AnnotatedLabel> {
-    if (isEmpty() || (fromW == toW && fromH == toH)) return this
-    fun x(value: Int) = (value * toW.toDouble() / fromW).roundToInt()
-    fun y(value: Int) = (value * toH.toDouble() / fromH).roundToInt()
-    return map { label ->
-        val box = label.imageBox
-        val left = x(box.left).coerceIn(0, toW - 1)
-        val top = y(box.top).coerceIn(0, toH - 1)
-        label.copy(imageBox = Box(left, top, x(box.right).coerceIn(left + 1, toW),
-            y(box.bottom).coerceIn(top + 1, toH)))
-    }
-}
 
 internal data class RenderedFrame(val width: Int, val height: Int, val bytes: ByteArray,
                                   val labels: List<AnnotatedLabel>)
@@ -115,8 +100,7 @@ internal interface ImageRenderer {
         width: Int,
         height: Int,
         proposals: List<Proposal>?,
-        jpegQuality: Int?,
-        maxBytes: Int?,
+        jpegQuality: Int,
         tap: Pair<Int, Int>? = null,
         ruler: Box? = null
     ): RenderedFrame
@@ -127,19 +111,9 @@ internal interface ImageRenderer {
 
 internal object Vision {
     const val LIMIT = 24
-    const val DEFAULT_QUALITY = "low"
-    const val DEFAULT_TINY_MAX_BYTES = 9500
-    val PROFILES: Map<String, QualityProfile> = mapOf(
-        "tiny" to QualityProfile(512, 50),
-        "low" to QualityProfile(768, 70),
-        "standard" to QualityProfile(1280, 80),
-        "high" to QualityProfile(1920, 90),
-        "original" to QualityProfile(null, null)
-    )
-    internal val BUDGET_QUALITIES = intArrayOf(42, 34, 26, 20)
-    internal val BUDGET_SCALES = doubleArrayOf(0.8, 0.65, 0.5)
-    internal val BUDGET_SCALED_QUALITIES = intArrayOf(32, 24, 18)
-
+    const val STANDARD_LONG_EDGE = 1280
+    const val STANDARD_JPEG_QUALITY = 80
+    const val AUTO_LABEL_MAX_CONTROLS = 2
     // Project the native pixel center, including when a small region is enlarged.
     internal fun project(pixel: Int, start: Int, span: Int, size: Int): Int =
         ((pixel - start) * 2 + 1) * size / (2 * span)
@@ -501,35 +475,6 @@ internal object Vision {
         return result
     }
 
-    fun encodeJpegBudget(
-        image: PixelImage,
-        level: Int,
-        maxBytes: Int?,
-        resize: (PixelImage, Int, Int) -> PixelImage,
-        encode: (PixelImage, Int) -> ByteArray
-    ): Pair<PixelImage, ByteArray> {
-        var data = encode(image, level)
-        if (maxBytes == null || data.size <= maxBytes) return image to data
-        for (q in BUDGET_QUALITIES) {
-            if (q >= level) continue
-            data = encode(image, q)
-            if (data.size <= maxBytes) return image to data
-        }
-        var current = image
-        for (scale in BUDGET_SCALES) {
-            val resized = resize(
-                image,
-                max(64, (image.width * scale).roundToInt()),
-                max(64, (image.height * scale).roundToInt())
-            )
-            for (q in BUDGET_SCALED_QUALITIES) {
-                data = encode(resized, q)
-                if (data.size <= maxBytes) return resized to data
-            }
-            current = resized
-        }
-        return current to data
-    }
 }
 
 internal data class DisplayState(val rotation: Int, val pkg: String)
@@ -648,14 +593,12 @@ internal interface SnapshotSource {
 internal class SnapshotStore(
     private val renderer: ImageRenderer,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val sleeper: (Long) -> Unit = { Thread.sleep(it) }
 ) {
     companion object {
         const val TTL_MS = 120_000L
         const val TAP_TTL_MS = 8_000L
         const val CAPACITY = 4
         const val MAX_TOTAL_PIXELS = 12_000_000L
-        const val STABLE_MAX_MS = 3_000L
     }
 
     private val rng = SecureRandom()
@@ -678,7 +621,7 @@ internal class SnapshotStore(
         if (batchView?.first == id) batchView = null
     }
 
-    fun batchFrame(id: String?): SnapshotView? {
+    private fun batchFrame(id: String?): SnapshotView? {
         if (id == null) return null
         val view = batchView?.takeIf { it.first == id }?.second ?: views[id]
         return view?.takeIf { it.expiresMs > clockMs() }
@@ -728,27 +671,14 @@ internal class SnapshotStore(
 
     fun screenshot(
         source: SnapshotSource,
-        quality: String? = null,
         annotateView: Boolean? = null,
         showRuler: Boolean? = null,
         regionLabel: String? = null,
         regionBox: Box? = null,
         snapshotId: String? = null,
-        waitMs: Int? = null,
         includeUi: Boolean? = null,
-        waitStable: Boolean = false,
-        harnessProbe: (() -> Unit)? = null
     ): FramePayload {
-        if (quality != null && quality !in Vision.PROFILES) throw IllegalArgumentException("unknown quality $quality")
-        var stable: Boolean? = null
-        var waitedMs: Int? = null
         var captureNs = 0L
-        fun captureTimed(withTree: Boolean): CapturedFrame {
-            val start = System.nanoTime()
-            val captured = capture(source, withTree)
-            captureNs += System.nanoTime() - start
-            return captured
-        }
         val parent: SnapshotView
         val frame: PixelImage
         val state: DisplayState
@@ -760,39 +690,9 @@ internal class SnapshotStore(
             state = parent.state
             expiresMs = parent.expiresMs
         } else {
-            val captured: CapturedFrame
-            if (waitStable) {
-                val budgetMs = min(STABLE_MAX_MS, (waitMs ?: 1500).toLong())
-                val start = clockMs()
-                val deadline = start + budgetMs
-                val initial = min(budgetMs, if (harnessProbe != null) 200L else 250L)
-                if (initial > 0) sleeper(initial)
-                harnessProbe?.invoke()
-                var cur = captureTimed(withTree = false)
-                var curState = DisplayState(cur.info.rotation, cur.info.effectivePkg)
-                stable = false
-                for (probe in 0 until (if (harnessProbe != null) 5 else 3)) {
-                    val remaining = deadline - clockMs()
-                    if (remaining <= 150L) break
-                    sleeper(min(if (harnessProbe != null) 200L else 280L, remaining - 100L))
-                    harnessProbe?.invoke()
-                    if (clockMs() >= deadline) break
-                    val next = captureTimed(withTree = false)
-                    val nextState = DisplayState(next.info.rotation, next.info.effectivePkg)
-                    val same = nextState == curState && !Vision.changed(cur.image, next.image, region = regionBox)
-                    cur = next
-                    curState = nextState
-                    if (same) {
-                        stable = true
-                        break
-                    }
-                }
-                waitedMs = (clockMs() - start).toInt()
-                captured = cur
-            } else {
-                if (waitMs != null && waitMs > 0) sleeper(waitMs.toLong())
-                captured = captureTimed(withTree = true)
-            }
+            val start = System.nanoTime()
+            val captured = capture(source, withTree = true)
+            captureNs = System.nanoTime() - start
             frame = captured.image
             state = DisplayState(captured.info.rotation, captured.info.effectivePkg)
             expiresMs = clockMs() + TTL_MS
@@ -841,33 +741,28 @@ internal class SnapshotStore(
         val controls = candidates.take(count)
         val fullBox = Box(0, 0, frame.width, frame.height)
         val visual = Vision.visualSurface(fullBox, ui)
-        val drawLabels = annotateView ?: visual
-        val effectiveQuality = quality ?: if (visual) "standard" else Vision.DEFAULT_QUALITY
-        val profile = Vision.PROFILES.getValue(effectiveQuality)
+        val drawLabels = annotateView ?: (controls.size <= Vision.AUTO_LABEL_MAX_CONTROLS)
         val tap = if (snapshotId == null) lastTap else null
         val feedback = tap?.feedback(frame, masks)
         val missed = feedback?.first?.get("no_visual_change") == true
         val showTap = annotateView == true || (missed && box == fullBox)
         val zoom = (regionLabel != null || regionBox != null) && box != fullBox
-        val scale = profile.limit?.let {
-            min(if (zoom) 4.0 else 1.0, it.toDouble() / max(box.width, box.height))
-        } ?: 1.0
+        val scale = min(if (zoom) 4.0 else 1.0, Vision.STANDARD_LONG_EDGE.toDouble() / max(box.width, box.height))
+        val width = max(1, (box.width * scale).roundToInt())
+        val height = max(1, (box.height * scale).roundToInt())
         val proposals = if (drawLabels) Vision.propose(frame, box, controls, renderer) else null
-        val ruler = if (showRuler ?: (zoom || visual)) regionBox ?: parent.imageBox(box) else null
-        val output = renderer.render(frame, box, max(1, (box.width * scale).roundToInt()),
-            max(1, (box.height * scale).roundToInt()), proposals, profile.jpegQuality,
-            if (effectiveQuality == "tiny") Vision.DEFAULT_TINY_MAX_BYTES else null,
+        val inheritSize = snapshotId != null || zoom
+        val imageRegion = if (inheritSize) regionBox ?: checkNotNull(parent.imageBox(box)) else Box(0, 0, width, height)
+        val output = renderer.render(frame, box, width, height, proposals, Vision.STANDARD_JPEG_QUALITY,
             tap = if (showTap) tap?.let { it.x to it.y } else null,
-            ruler = if (snapshotId != null || zoom || ruler == null) ruler else Box(0, 0,
-                max(1, (box.width * scale).roundToInt()), max(1, (box.height * scale).roundToInt())))
+            ruler = imageRegion.takeUnless { showRuler == false })
         val labels = output.labels
         val rawBytes = output.bytes
-        val mime = if (profile.jpegQuality == null) "image/png" else "image/jpeg"
+        val mime = "image/jpeg"
         if (expiresMs <= clockMs()) {
             throw VisionError("snapshot_expired", "snapshot expired")
         }
         val sid = newId()
-        val inheritSize = snapshotId != null || zoom
         val view = SnapshotView(frame, state, expiresMs, box,
             if (inheritSize) parent.sizeW else output.width, if (inheritSize) parent.sizeH else output.height,
             labels, ui, masks, controls)
@@ -885,7 +780,7 @@ internal class SnapshotStore(
         if (inheritSize) {
             meta.put("screen_size", jArr(view.sizeW, view.sizeH))
             meta.put("screen_source", fullBox.toJsonArray())
-            meta.put("region", (ruler ?: Box(0, 0, view.sizeW, view.sizeH)).toJsonArray())
+            meta.put("region", imageRegion.toJsonArray())
         }
         meta.put("frame_signature", Vision.signature(frame))
         if (feedback != null) {
@@ -913,10 +808,6 @@ internal class SnapshotStore(
                 labelObj.put(l.label, bounds.toJsonArray())
             }
             meta.put("labels", labelObj)
-        }
-        if (stable != null) {
-            meta.put("stable", stable)
-            meta.put("waited_ms", waitedMs)
         }
         val b64 = Base64.getEncoder().encodeToString(rawBytes)
         return FramePayload(meta, mime, b64)

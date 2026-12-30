@@ -30,7 +30,7 @@ async def verify_mcp(port: int, token: str) -> None:
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             assert init.serverInfo.name == "Manoe", init.serverInfo
-            assert init.serverInfo.version == "0.9.2", init.serverInfo
+            assert init.serverInfo.version == "0.9.3", init.serverInfo
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
@@ -43,7 +43,7 @@ async def verify_mcp(port: int, token: str) -> None:
             assert launch.structuredContent["opened"] == "com.example.sdk"
             assert launch.content[0].type == "image"
             found = await session.call_tool("act", {"steps": [
-                {"wait": {"visible": {"resource_id": "com.example.sdk:id/calc"}}},
+                {"wait": 50},
                 {"find": "Calculate"}], "observe": {"mode": "none"}})
             assert not found.isError and found.structuredContent["completed"] == 2
             act = next(t for t in tools.tools if t.name == "act")
@@ -56,16 +56,23 @@ async def verify_mcp(port: int, token: str) -> None:
                 assert shape["minItems"] == shape["maxItems"] == count
                 assert shape["items"]["type"] == "integer"
             assert "wait" not in act.inputSchema["properties"]["observe"]["properties"]
+            assert ops["wait"]["type"] == "integer"
+            assert ops["wait"]["minimum"] == 0 and ops["wait"]["maximum"] == 60000
+            assert (await session.call_tool("act", {"steps": [{"wait": "stable"}]})).isError
+            obsolete = await session.call_tool("act", {"steps": [{"wait": {"stable": True}}]})
+            assert obsolete.isError
             immediate = await session.call_tool("act", {"steps": [{"wait": 0}]})
             assert not immediate.isError and "stable" not in immediate.structuredContent
             assert "frame_signature" not in immediate.structuredContent
             clean = await session.call_tool("act", {"steps": []})
             assert not clean.isError and clean.content[0].type == "image"
             original = clean.structuredContent
-            assert original["size"] == [432, 768] and original["stable"]
+            assert original["size"] == [720, 1280] and "stable" not in original
+            assert "T01" in original["labels"]
+            assert "quality" not in act.inputSchema["properties"]["observe"]["properties"]
             assert "snapshot_id" not in original
             target = original["ui"]["targets"][0]
-            assert target["target_id"] == "T01" and target["center"] == [120, 104]
+            assert target["target_id"] == "T01" and target["center"] == [200, 173]
             tap = {"steps": [{"tap": "T01"}]}
             async with streamablehttp_client(url, headers=headers) as (r2, w2, _):
                 async with ClientSession(r2, w2) as second:
@@ -78,10 +85,10 @@ async def verify_mcp(port: int, token: str) -> None:
                 result = await session.call_tool("act", {"steps": [{"tap": value}]})
                 assert not result.isError and result.structuredContent["completed"] == 1
             crop = await session.call_tool("act", {
-                "steps": [], "observe": {"region": [100, 90, 150, 120], "quality": "original"}
+                "steps": [], "observe": {"region": [100, 90, 150, 120]}
             })
-            assert not crop.isError and crop.structuredContent["size"] == [125, 75]
-            assert crop.structuredContent["screen_size"] == [432, 768]
+            assert not crop.isError and crop.structuredContent["size"] == [300, 180]
+            assert crop.structuredContent["screen_size"] == [720, 1280]
             assert crop.structuredContent["region"] == [100, 90, 150, 120]
             gestures = await session.call_tool("act", {
                 "steps": [{"tap": [200, 400]}, {"tap": [100, 90]}, {"swipe": [111, 444, 111, 150]}]
@@ -137,7 +144,7 @@ fun main(args: Array<String>) {
     val renderer = object : ImageRenderer {
         override fun render(
             image: PixelImage, region: Box, width: Int, height: Int,
-            proposals: List<Proposal>?, jpegQuality: Int?, maxBytes: Int?, tap: Pair<Int, Int>?, ruler: Box?
+            proposals: List<Proposal>?, jpegQuality: Int, tap: Pair<Int, Int>?, ruler: Box?
         ): RenderedFrame {
             val full = region == Box(0, 0, image.width, image.height)
             var out = if (full) image else image.crop(region)
@@ -145,8 +152,8 @@ fun main(args: Array<String>) {
             val labels = proposals?.let {
                 Vision.computeLabels(out.width, out.height, region, it, full) { s -> (s.length * 7) to 12 }.map { p -> p.first }
             }.orEmpty()
-            val bytes = if (jpegQuality == null) byteArrayOf(0x89.toByte(), 0x50, 0x4e, 0x47)
-                else byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xd9.toByte())
+            check(jpegQuality == 80)
+            val bytes = byteArrayOf(0xff.toByte(), 0xd8.toByte(), 0xff.toByte(), 0xd9.toByte())
             return RenderedFrame(out.width, out.height, bytes, labels)
         }
     }

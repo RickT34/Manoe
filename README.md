@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.3-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放 MCP 内核** 全部打包进了一个 **~2.8 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
 
 - **🤖 独立 AI 执行 + 实时屏幕可视化**：支持多模型预设与一键测活拉模型，填入任意 OpenAI 兼容 API 即可在首页下达自然语言任务；执行时实时展示思考摘要与手势轨迹，内置自动上下文压缩、任务历史续跑与调试包导出。
-- **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与条件等待，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
+- **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与毫秒延时，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
 - **🎯 端侧融合视觉定位与标尺**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、3×3 分区放大（`R`）、全图坐标标尺与点空落点反馈（详见 [精准页面定位](#-精准页面定位)）。
 - **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置两档本地安全策略（`balanced` / `full-access`）与单次窗口审查机制。
 
@@ -69,7 +69,7 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–17）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.2.apk` 安装到手机；
+- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.3.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -85,6 +85,12 @@
 #### 第 3 步：直接下达任务，或接入外部 Agent
 
 - **在手机里直接跑 AI 任务**：在默认首页 **任务** → 点 **配置模型 API** 填入 OpenAI 兼容接口地址/Key/模型名 → 输入任务点 **执行任务**，手机自动切回后台执行并在屏幕上方实时展示思考与操作轨迹。
+
+**配置模型 API → 协议** 可手动切换。切换提供商时会选择对应的默认协议。升级时保留已保存的协议，旧配置缺少协议时先看地址末尾的 `/responses` 或 `/chat/completions`，再按提供商推断。
+
+- **OpenAI、通义千问（中国内地和国际）** 默认使用 Responses API，通过 `previous_response_id` 续接。自定义地址手动选择 Responses 时也会尝试续接。请求设置 `store: true`，服务商可能保存对话和截图。若上一响应失效，本次任务会改用本地历史。
+- **DeepSeek、Kimi、OpenRouter、Ollama（0.13.3 起）** 默认使用无状态 Responses API，设置 `store: false`，每轮发送本地上下文。
+- **Gemini、硅基流动、自定义地址** 默认使用 Chat Completions。若模型或网关不支持 Responses，可手动切换到该协议。模型列表测试只检查 `/models`，不能确认协议或续接能力。
 - **通过 MCP 内核接入外部 Agent**：切到底部 **连接** 标签页 → 点 **启动 MCP 服务**（默认监听 `0.0.0.0:18080`）→ 点击密钥选择 **复制 Agent 配置 Prompt** 发给你的 AI 助手（或点 **复制 Token** 手动配置）。
 
 ---
@@ -133,8 +139,8 @@
   <sub>Redroid 15 系统秒表示例：左为原图，中为 Manoe 端侧 <code>T</code>（无障碍控件）/ <code>V</code>（视觉轮廓）标注与全图像素标尺，右为点击 <code>T06</code> 启动后的运行状态。实际编号随页面动态生成。</sub>
 </div>
 
-- **批量手势与条件等待**：单次 `act` 支持按序执行最多 20 步（`tap` / `hold` / `double` / `drag` / `parallel` / `swipe` / `type` / `key` / `find` / `wait`），支持选择器与 `visible` / `gone` / `focused` / `foreground` / `changed` / `stable` 条件等待。
-- **全图坐标系与区域放大**：放大裁剪（`observe.region` 支持 `T`/`V` 编号、九宫格 `R01`–`R09` 或像素框）后仍统一使用最近全屏截图坐标，边缘标尺直接给出全图像素位置；纯视觉页面默认绘制标注与标尺，可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。
+- **批量手势与等待**：单次 `act` 支持按序执行最多 20 步（`tap` / `hold` / `double` / `drag` / `parallel` / `swipe` / `type` / `key` / `find` / `wait`），支持选择器。仅在批次结束后按最后一步的类型延时观察。末尾可用 `{"wait":0}` 立即观察，或指定 0 至 60000 毫秒的延时。
+- **全图坐标系与区域放大**：放大裁剪（`observe.region` 支持 `T`/`V` 编号、九宫格 `R01`–`R09` 或像素框）后仍统一使用最近全屏截图坐标，边缘标尺直接给出全图像素位置；所有截图统一使用 `standard`，默认显示标尺。区域内可操作控件不超过 2 个时自动标注，也可用 `observe.annotate:true` 开启标注。可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。
 - **点击反馈与人工接管**：点击未引起界面变化时会在截图上标记落点并支持连续点空自动局部放大；调用 `ask_user` 时外部端应展示提示并等待用户完成操作后再继续。详见 [工具参考](docs/mcp-tools.md)。
 
 ## 🔧 开发者文档

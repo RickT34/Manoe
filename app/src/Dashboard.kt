@@ -2348,6 +2348,25 @@ class Dashboard : Activity() {
         }
         val probeStatus = kit.text("", 12f, Palette.TEXT_SECONDARY).apply { visibility = View.GONE }
         val providerSlot = FrameLayout(this)
+        var protocol = provider.defaultProtocol
+        val protocolSlot = FrameLayout(this)
+        fun renderProtocol() {
+            protocolSlot.removeAllViews()
+            val note = if (protocol == LlmProtocol.RESPONSES && provider.useContinuation)
+                "服务商可能保存对话和截图以续接上下文" else "每轮发送本地上下文"
+            protocolSlot.addView(kit.actionRow("ic_cpu", Palette.AI_BLUE, Palette.AI_BLUE_BG,
+                "协议 · ${protocol.label}", note) {
+                val choices = LlmProtocol.entries
+                AlertDialog.Builder(this).setTitle("选择接口协议")
+                    .setSingleChoiceItems(choices.map { it.label }.toTypedArray(), protocol.ordinal) { picker, which ->
+                        picker.dismiss()
+                        protocol = choices[which]
+                        renderProtocol()
+                    }
+                    .setNegativeButton("取消", null)
+                    .create().apply { window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show() }
+            })
+        }
         val promptSlot = FrameLayout(this)
         val presetsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         val presetsScroll = android.widget.HorizontalScrollView(this).apply {
@@ -2377,6 +2396,8 @@ class Dashboard : Activity() {
                         if (selected == provider) return@setSingleChoiceItems
                         fun switchProvider() {
                             provider = selected
+                            protocol = selected.defaultProtocol
+                            renderProtocol()
                             invalidateProbe()
                             keyField.text.clear()
                             modelField.text.clear()
@@ -2389,7 +2410,7 @@ class Dashboard : Activity() {
                         } else {
                             AlertDialog.Builder(this)
                                 .setTitle("切换到 ${selected.label}？")
-                                .setMessage("将重置当前表单的地址、密钥、模型名称和上下文窗口。保存后生效。")
+                                .setMessage("将重置当前表单的地址、协议、密钥、模型名称和上下文窗口。保存后生效。")
                                 .setNegativeButton("取消", null)
                                 .setPositiveButton("切换") { _, _ -> switchProvider() }
                                 .create().apply { window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE); show() }
@@ -2423,7 +2444,7 @@ class Dashboard : Activity() {
             val cfg = LlmConfig(
                 baseUrl = urlField.text.toString(), apiKey = keyField.text.toString(),
                 model = modelField.text.toString(), vision = visionCheck.isChecked,
-                provider = provider, systemPrompt = systemPrompt
+                provider = provider, systemPrompt = systemPrompt, protocol = protocol
             )
             drafts[if (creatingNew) null else editingId] = Draft(
                 nameField.text.toString(), cfg, stepsField.text.toString(), contextField.text.toString()
@@ -2434,6 +2455,8 @@ class Dashboard : Activity() {
             val draft = drafts[profile?.id]
             val cfg = draft?.config ?: profile?.config ?: LlmConfig()
             provider = cfg.provider
+            protocol = cfg.protocol
+            renderProtocol()
             systemPrompt = cfg.systemPrompt
             nameField.setText(draft?.name ?: profile?.name.orEmpty())
             urlField.setText(cfg.baseUrl)
@@ -2576,6 +2599,7 @@ class Dashboard : Activity() {
             addView(presetsScroll, kit.lpMatchWrap(2))
             addView(nameField, kit.lpMatchWrap(10))
             addView(providerSlot, kit.lpMatchWrap(8))
+            addView(protocolSlot, kit.lpMatchWrap(4))
             addView(urlField, kit.lpMatchWrap(8))
             addView(keyField, kit.lpMatchWrap(8))
             addView(modelField, kit.lpMatchWrap(8))
@@ -2626,6 +2650,7 @@ class Dashboard : Activity() {
                     maxSteps = steps,
                     contextWindow = ctxWindow,
                     provider = provider,
+                    protocol = protocol,
                     systemPrompt = systemPrompt
                 )
                 if (agent.saveLlmProfile(LlmProfile(profileId, profileName, cfg), activate = true)) {

@@ -1,43 +1,5 @@
 package io.manoe.agent
 
-/** Per task, and reset on a foreground app change. Null delay means probe for stability. */
-internal class ObservationWait {
-    private var pkg: String? = null
-    private val probes = ArrayDeque<Boolean>()
-    private var visual = false
-    private var shortWaits = 0
-
-    fun foreground(app: String?, visualOnly: Boolean = false) {
-        if (!app.isNullOrBlank() && app != pkg) {
-            pkg = app
-            probes.clear()
-            shortWaits = 0
-        }
-        visual = visualOnly
-    }
-
-    fun delay(swipe: Boolean): Int? {
-        if (swipe) return 400
-        if (visual) return 300
-        if (shortWaits >= 9) return null
-        return if (probes.count { it } >= 2) 300 else null
-    }
-
-    fun record(stable: Boolean?, elapsed: Int, fromSwipe: Boolean = false): String? {
-        if (stable == null) {
-            if (!fromSwipe && !visual && probes.count { it } >= 2) shortWaits++
-            return null
-        }
-        val wasSlow = probes.count { it } >= 2
-        if (shortWaits >= 9 && stable && elapsed < 1200) probes.clear()
-        shortWaits = 0
-        if (probes.size == 4) probes.removeFirst()
-        probes.addLast(!stable || elapsed >= 1200)
-        return if (!wasSlow && probes.count { it } >= 2)
-            "Screen settling is slow. Automatic waits will shorten. Check progress before retrying." else null
-    }
-}
-
 /** One bounded history per task/session. Store neither text inputs nor screenshots. */
 internal class LoopDetector {
     data class Warning(val kind: String, val message: String)
@@ -145,9 +107,13 @@ internal class HarnessAct(
     private val vision: Boolean,
     private val cancelled: () -> Boolean,
     private val sleep: (Long) -> Unit,
-    private val invoke: (name: String, args: JObj, settle: Boolean) -> JObj
+    private val invoke: (name: String, args: JObj) -> JObj
 ) {
-    private val waits = ObservationWait()
+    private companion object {
+        const val APP_OPEN_MS = 600
+        const val MAX_WAIT_MS = 60_000
+    }
+
     private val loops = LoopDetector()
     var diagnostics = JObj()
         private set
@@ -196,12 +162,8 @@ internal class HarnessAct(
             "items" to jObj("type" to "integer", "minimum" to 0, "maximum" to 65535))
         fun gesture(description: String, count: Int, text: JObj = lookup) =
             jObj("description" to description, "anyOf" to jArr(pixels(count), text))
-        val delay = jObj("description" to "Milliseconds, 'stable', or one condition plus optional timeout_ms. A final wait replaces auto waiting.",
-            "anyOf" to jArr(jObj("type" to "integer", "minimum" to 0, "maximum" to 5000), jObj("enum" to jArr("stable")),
-                jObj("type" to "object", "additionalProperties" to false, "minProperties" to 1, "maxProperties" to 2,
-                    "properties" to jObj("visible" to lookup, "gone" to lookup, "focused" to lookup,
-                        "foreground" to label, "leave" to label, "changed" to jObj("enum" to jArr(true)),
-                        "stable" to jObj("enum" to jArr(true)), "timeout_ms" to jObj("type" to "integer","minimum" to 1,"maximum" to 15000)))))
+        val delay = jObj("type" to "integer", "minimum" to 0, "maximum" to MAX_WAIT_MS,
+            "description" to "Delay in milliseconds. A final wait replaces the action-specific delay before observation. Use 0 to observe immediately.")
         val steps = jObj(
             "tap" to gesture("Tap a unique label, selector, T/V ID, or full-screen [x,y] array, e.g. {\"tap\":[120,300]}", 2),
             "hold" to gesture("Long-press a unique label, selector, T/V ID, or full-screen [x,y] array", 2),
@@ -222,9 +184,8 @@ internal class HarnessAct(
         val options = jObj(
             "mode" to jObj("enum" to modes, "description" to "auto (default), screen, ui (controls only), or none")
         )
-        options.put("quality", jObj("enum" to jArrFromList(Vision.PROFILES.keys.toList())))
-        options.put("annotate", jObj("type" to "boolean", "description" to "Draw T/V labels (enabled by default on visual surfaces)"))
-        options.put("ruler", jObj("type" to "boolean", "description" to "Draw full-screen pixel ruler (enabled by default on visual surfaces and crops)"))
+        options.put("annotate", jObj("type" to "boolean", "description" to "Force T/V labels on or off. By default, label areas with at most ${Vision.AUTO_LABEL_MAX_CONTROLS} accessible controls."))
+        options.put("ruler", jObj("type" to "boolean", "description" to "Full-screen pixel ruler, on by default for all screenshots and crops."))
         options.put("region", jObj("description" to "Zoom a region of the last full screen with [left,top,right,bottom], a T/V ID, or R01..R09 (requires steps=[]). Coordinates remain in full-screen pixels."))
         val params = jObj("type" to "object", "required" to jArr("steps"), "additionalProperties" to false,
             "properties" to jObj(
@@ -232,11 +193,21 @@ internal class HarnessAct(
                     "minProperties" to 1, "maxProperties" to 1, "additionalProperties" to false, "properties" to steps)),
                 "observe" to jObj("type" to "object", "properties" to options, "additionalProperties" to false)))
         return jObj("type" to "function", "function" to jObj("name" to "act",
-            "description" to "Run ordered single-key steps (including multi-gesture batches), then automatically observe once; pass steps=[] to observe only. All pixel coordinates use the last full screenshot, including after zoom. Stops on the first error and reports completed count.",
+            "description" to "Run ordered single-key steps (including multi-gesture batches), then automatically observe once. The final step sets the default observation delay; pass steps=[] or end with {\"wait\":0} to observe immediately. All pixel coordinates use the last full screenshot, including after zoom. Stops on the first error and reports completed count.",
             "parameters" to params))
     }
 
-    private data class Step(val op: String, val value: Any)
+    private data class Step(val op: String, val value: Any) {
+        fun observationDelayMs(): Int = when (op) {
+            "type" -> 100
+            "hold" -> 150
+            "tap", "double", "drag" -> 200
+            "parallel" -> 250
+            "swipe" -> 300
+            "key" -> if (value == "back") 250 else 300
+            else -> 0 // find is read-only and wait has already run.
+        }
+    }
     private val target = Regex("[TV][0-9]{2,}")
 
     private fun decodeCoords(raw: Any, count: Int): Any {
@@ -274,26 +245,6 @@ internal class HarnessAct(
         return value
     }
 
-    private fun validateWait(value: Any?) {
-        if (value is JObj) {
-            val condition = (value.keys() - "timeout_ms").singleOrNull() ?: errorArgs("Specify one wait condition")
-            val target = value[condition]
-            require((value.intOrNull("timeout_ms") ?: 3000) in 1..15000) { "wait.timeout_ms must be 1..15000" }
-            when (condition) {
-                "visible","gone","focused" -> selector(target)
-                "foreground","leave" -> require(target is String && packagePattern.matches(target)) {
-                    "wait.$condition requires an Android package name, e.g. com.example.app"
-                }
-                "changed","stable" -> require(target == true) { "wait.$condition must be true" }
-                else -> errorArgs("Invalid wait condition")
-            }
-            return
-        }
-        require(value == "stable" || ((value is Int || value is Long) && (value as Number).toLong() in 0..5000L)) {
-            "wait must be 'stable', a condition object or 0..5000 milliseconds"
-        }
-    }
-
     private fun selector(value: Any?): JObj {
         val obj = when (value) {
             is String -> jObj("label_contains" to value)
@@ -311,10 +262,9 @@ internal class HarnessAct(
         val mode = options.strOrNull("mode") ?: "auto"
         require(mode in setOf("auto","ui","none","screen") && (vision || mode != "screen")) { "Invalid observation mode" }
         val image = vision && mode in setOf("auto","screen")
-        require(options.keys().all { it == "mode" || image && it in setOf("quality","region","annotate","ruler") }) {
+        require(options.keys().all { it == "mode" || image && it in setOf("region","annotate","ruler") }) {
             "Invalid observe options for this mode"
         }
-        options.strOrNull("quality")?.let { require(it in Vision.PROFILES) { "Invalid quality" } }
         options.boolOrNull("annotate")
         options.boolOrNull("ruler")
         if (options.has("region")) {
@@ -325,7 +275,6 @@ internal class HarnessAct(
                 options.put("region", region)
             }
         }
-        var budget = 0
         return raw.items.map { item ->
             require(item is JObj && item.size() == 1) { "Each step must have exactly one operation" }
             val op = item.keys().single()
@@ -349,9 +298,9 @@ internal class HarnessAct(
                     false
                 }
                 "wait" -> {
-                    validateWait(value)
-                    budget += if (value is JObj) value.intOrNull("timeout_ms") ?: 3000 else (value as? Number)?.toInt() ?: 1200
-                    require(budget <= 15000) { "Too much waiting in one act" }
+                    require((value is Int || value is Long) && (value as Number).toLong() in 0L..MAX_WAIT_MS.toLong()) {
+                        "wait must be an integer from 0 to $MAX_WAIT_MS milliseconds"
+                    }
                     false
                 }
                 "find" -> { selector(value); false }
@@ -385,9 +334,9 @@ internal class HarnessAct(
         active()
     }
 
-    private fun call(name: String, args: JObj, settle: Boolean = false): JObj {
+    private fun call(name: String, args: JObj): JObj {
         active()
-        val result = try { invoke(name, args, settle) } catch (e: Rejected) {
+        val result = try { invoke(name, args) } catch (e: Rejected) {
             throw Failure(e.code, e.code)
         }
         if (result.boolOrNull("isError") == true) {
@@ -440,23 +389,7 @@ internal class HarnessAct(
                 else jObj("direction" to value))
             "type" -> call("input_text", jObj("text" to value))
             "key" -> call("key", jObj("key" to value))
-            "wait" -> if (value is Number) pause(value.toInt()) else if (value is JObj) {
-                val condition = (value.keys() - "timeout_ms").single()
-                val args = jObj("condition" to condition, "timeout" to (value.intOrNull("timeout_ms") ?: 3000) / 1000.0)
-                when (condition) {
-                    "foreground","leave" -> args.put("package", value[condition])
-                    "visible","gone","focused" -> args.put("selector", selector(value[condition]))
-                }
-                call("wait_for", args)
-            } else {
-                try {
-                    call("wait_for", jObj("condition" to "stable", "timeout" to 1.2))
-                    result.put("stable", true)
-                } catch (e: Failure) {
-                    if (e.code != "wait_timeout") throw e
-                    result.put("stable", false)
-                }
-            }
+            "wait" -> pause((value as Number).toInt())
             "find" -> {
                 val found = call("find", jObj("selector" to selector(value)))
                     .objOrNull("structuredContent")!!.arrOrNull("result")!!
@@ -481,15 +414,10 @@ internal class HarnessAct(
             if (name != "app" || args["action"] != "open") return raw
             val launch = raw.objOrNull("structuredContent")!!
             val pkg = launch.str("package")
-            launch.strOrNull("hint")?.let { result.put("hint", it) }
             invalidate()
-            waits.foreground(pkg)
             result.put("requested", pkg).put("retry", false)
-            try {
-                call("wait_for", jObj("condition" to "foreground", "package" to pkg, "timeout" to 3))
-            } catch (e: Failure) {
-                if (e.code != "wait_timeout") throw e
-            }
+            autoWait(APP_OPEN_MS)
+            if (launch.has("launch_hint") && engine.dashboardFocused()) result.put("hint", launch["launch_hint"])
             observe(JObj(), result, emptyList())
         } catch (e: Failure) {
             response(result.put("error", e.message).put("code", e.code), null)
@@ -512,23 +440,14 @@ internal class HarnessAct(
     }
 
     private fun executeSteps(steps: List<Step>, options: JObj, result: JObj, id: String?): JObj {
-        val mode = options.strOrNull("mode") ?: "auto"
-        val uiOnly = !vision || mode == "ui"
-        val foldFinalStable = mode != "none" && !uiOnly && !options.has("region") &&
-            steps.lastOrNull()?.let { it.op == "wait" && it.value == "stable" } == true
         var completed = 0
-        for ((index, operation) in steps.withIndex()) {
+        for (operation in steps) {
             try {
                 active()
-                if (foldFinalStable && index == steps.lastIndex) {
-                    result.put("completed", ++completed)
-                    break
-                }
                 if (operation.op == "wait") {
                     val start = System.nanoTime()
                     try { step(operation, result, id) } finally { time("explicit_wait_ms", start) }
                 } else {
-                    result.remove("stable")
                     step(operation, result, id)
                 }
                 result.put("completed", ++completed)
@@ -536,7 +455,7 @@ internal class HarnessAct(
                 result.put("failed_step", completed + 1).put("error", e.message).put("code", e.code)
                 if (e.code !in setOf(
                         "ambiguous_or_missing_target", "not_found", "target_disabled",
-                        "wait_timeout", "unknown_or_expired_snapshot", "pixel_outside_image",
+                        "unknown_or_expired_snapshot", "pixel_outside_image",
                         "unknown_or_ambiguous_target", "expired_snapshot_or_display_changed",
                         "control_changed", "display_changed"
                     )) {
@@ -546,7 +465,7 @@ internal class HarnessAct(
             }
         }
         return try {
-            observe(options, result, steps.take(completed), foldFinalStable && completed == steps.size)
+            observe(options, result, steps.take(completed))
         } catch (e: Failure) {
             response(result.put("observation_error", e.message).put("retry", false), null)
         }
@@ -556,7 +475,13 @@ internal class HarnessAct(
         diagnostics.put(key, (diagnostics[key] as? Long ?: 0L) + (System.nanoTime() - start) / 1_000_000L)
     }
 
-    private fun observe(options: JObj, result: JObj, completed: List<Step>, explicitStable: Boolean = false): JObj {
+    private fun autoWait(ms: Int) {
+        if (ms == 0) return
+        val start = System.nanoTime()
+        try { pause(ms) } finally { time("auto_wait_ms", start) }
+    }
+
+    private fun observe(options: JObj, result: JObj, completed: List<Step>): JObj {
         val mode = options.strOrNull("mode") ?: "auto"
         if (mode == "none") {
             if (completed.isNotEmpty()) loops.reset()
@@ -564,37 +489,23 @@ internal class HarnessAct(
         }
         val uiOnly = !vision || mode == "ui"
         val crop = options.has("region")
-        val auto = completed.lastOrNull()?.op != "wait" && !crop
         val operations = completed.filter { it.op != "wait" }
-        val action = operations.lastOrNull { it.op != "find" }
-        val isSwipe = action?.op in setOf("swipe","drag","parallel")
-        val delay = when {
-            explicitStable -> null
-            !auto -> 0
-            uiOnly -> 200
-            else -> waits.delay(isSwipe)
-        }
-        val strategy = when {
+        val last = completed.lastOrNull()
+        val delay = if (crop || result.has("error")) 0 else last?.observationDelayMs() ?: 0
+        diagnostics.put("strategy", when {
             crop -> "crop"
-            !auto -> "explicit"
-            uiOnly -> "ui"
-            delay == null -> "probe"
-            isSwipe -> "swipe"
-            else -> "short"
-        }
-        diagnostics.put("strategy", strategy)
-        if (delay != null && delay > 0) {
-            val start = System.nanoTime()
-            try { pause(delay) } finally { time("auto_wait_ms", start) }
-        }
+            result.has("requested") -> "open"
+            result.has("error") -> "immediate"
+            last?.op == "wait" -> "explicit"
+            delay > 0 -> "default"
+            else -> "immediate"
+        })
+        autoWait(delay)
         val shot = options.copy()
         shot.remove("mode")
         if (crop) shot.put("snapshot_id", snapshot)
-        val raw = readObservation(uiOnly, shot, delay == null, crop)
+        val raw = readObservation(uiOnly, shot, crop)
         val data = raw.objOrNull("structuredContent")!!
-        if (explicitStable) {
-            data["waited_ms"]?.let { diagnostics.put("explicit_wait_ms", (it as Number).toLong()) }
-        }
         val ui = if (uiOnly) data else data.objOrNull("ui")
         if (!uiOnly) snapshot = data.strOrNull("snapshot_id")
         val pkg = ui?.strOrNull("package")
@@ -608,20 +519,16 @@ internal class HarnessAct(
             }
         }
         val visual = data["visual_only"] == true
-        if (!crop) waits.foreground(pkg, visual)
         if (visual) {
             result.put("visual_only", true)
             if (!pkg.isNullOrBlank()) result.put("package", pkg)
         } else if (ui != null) result.put("ui", imageUi(ui, data))
-        for (key in listOf("size","screen_size","region","stable","waited_ms","labels","screen_changed","touch_area_changed",
+        for (key in listOf("size","screen_size","region","labels","screen_changed","touch_area_changed",
                 "regional_change","changed_regions","no_visual_change")) {
             if (data.has(key)) result.put(key, data[key])
         }
         val hints = mutableListOf<String>()
         result.strOrNull("hint")?.let { hints.add(it) }
-        if (auto && !uiOnly) {
-            waits.record(data.boolOrNull("stable"), data.intOrNull("waited_ms") ?: 0, fromSwipe = isSwipe)?.let { hints.add(it) }
-        }
         var loopWarning: LoopDetector.Warning? = null
         if (!crop && !result.has("error")) {
             loopWarning = when {
@@ -638,7 +545,7 @@ internal class HarnessAct(
         if (data["tap_marked"] == true && loopWarning?.kind != "miss") {
             hints.add("Last tap marked. Verify the target before retrying.")
         }
-        if (visual && loopWarning?.kind == "miss" && mode == "auto" && !options.has("quality")) {
+        if (visual && loopWarning?.kind == "miss" && mode == "auto") {
             val size = data.arrOrNull("size")!!
             val source = data.arrOrNull("source")!!
             val point = data.arrOrNull("tapped_native")!!
@@ -658,16 +565,15 @@ internal class HarnessAct(
         return response(result, raw)
     }
 
-    private fun readObservation(uiOnly: Boolean, shot: JObj, probe: Boolean, crop: Boolean): JObj {
+    private fun readObservation(uiOnly: Boolean, shot: JObj, crop: Boolean): JObj {
         var retries = 0
         while (true) {
             try {
                 val start = System.nanoTime()
                 try {
                     val raw = if (uiOnly) call("ui_tree", jObj("compact" to true))
-                        else call("screenshot", shot, probe && retries == 0)
+                        else call("screenshot", shot)
                     val data = raw.objOrNull("structuredContent")!!
-                    data["waited_ms"]?.let { diagnostics.put("probe_ms", it) }
                     data["capture_ms"]?.let { diagnostics.put("capture_ms", it) }
                     return raw
                 } finally {
@@ -677,7 +583,7 @@ internal class HarnessAct(
                 val transientNotReady = e.code == "not_ready" && e.message in setOf(
                     "not_ready (window_changed)", "not_ready (no_active_root)",
                     "not_ready (no_root_package)", "not_ready (node_recycled)",
-                    "not_ready (screenshot_interval)"
+                    "not_ready (screenshot_interval)", "not_ready (overlay_busy)"
                 )
                 val transient = transientNotReady || e.code in setOf(
                     "display_changed", "foreground_changed_during_inspection", "no_focused_app_window"

@@ -1,5 +1,7 @@
 package io.manoe.agent
 
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -60,6 +62,38 @@ internal data class CapturedFrame(
     val masked: Boolean = false,
     val masks: Set<Box> = emptySet()
 )
+
+// Listeners belong to one capture. Only the worker waits, cleanup runs on the UI thread.
+internal class HudCaptureWait {
+    private val ready = CountDownLatch(1)
+    private val cleanup = mutableListOf<() -> Unit>()
+
+    fun onFinish(remove: () -> Unit) { cleanup.add(remove) }
+    fun await(timeoutMs: Long) = ready.await(timeoutMs, TimeUnit.MILLISECONDS)
+    fun finish() {
+        cleanup.forEach { it() }
+        cleanup.clear()
+        ready.countDown()
+    }
+}
+
+// Always restore the HUD, including after a failed hide or capture.
+internal class CaptureSequence(private val hide: () -> Unit, private val restore: () -> Unit) {
+    private var active = false
+
+    @Synchronized
+    fun <T> run(block: () -> T): T {
+        if (active) return block()
+        try {
+            hide()
+            active = true
+            return block()
+        } finally {
+            active = false
+            restore()
+        }
+    }
+}
 
 internal interface DeviceBackend {
     fun isAccessibilityReady(): Boolean

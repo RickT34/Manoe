@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.3-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/Android-11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -36,7 +36,7 @@
 **Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.8 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
 
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Manage multiple OpenAI-compatible model presets with one-tap connectivity & model discovery, and run natural-language tasks directly from the home tab with real-time thinking overlays, automatic context compaction, searchable task continuation, and ZIP debug bundle export.
-- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, and `ask_user` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and conditional waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
+- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, and `ask_user` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and timed waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
 - **🎯 On-Device Hybrid Visual Targeting & Rulers**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 region zooming (`R`), full-screen pixel rulers, and tap-miss crosshair feedback (see [Precision Page Targeting](#-precision-page-targeting)).
 - **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, two device-local security policies (`balanced` / `full-access`), and per-run window overlap review.
 
@@ -69,7 +69,7 @@
 
 #### Step 1: Install the Manoe APK (Android 11–17)
 
-- Download `manoe-v0.9.2.apk` from [Releases](../../releases) and install it on your phone;
+- Download `manoe-v0.9.3.apk` from [Releases](../../releases) and install it on your phone;
 - Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
@@ -85,6 +85,12 @@
 #### Step 3: Run Tasks Directly or Connect External Agents
 
 - **Run directly on the phone**: On the default **Tasks** tab → tap **Configure Model API** to enter your OpenAI-compatible endpoint/key/model → type your goal and tap **Run Task**. Manoe switches to the background and displays live thinking and action overlays on screen.
+
+Use **Configure Model API → Protocol** to override the default. Switching providers selects the new provider's default. Upgrades preserve saved protocols. For older profiles without a protocol, Manoe checks for a trailing `/responses` or `/chat/completions` before applying the provider default.
+
+- **OpenAI and Qwen (mainland China and international)** default to the Responses API with `previous_response_id`. Selecting Responses for a custom endpoint also enables continuation. Requests set `store: true`, so providers may retain conversations and screenshots. If a previous response expires, Manoe uses local history for the rest of the task.
+- **DeepSeek, Kimi, OpenRouter and Ollama (0.13.3 or later)** default to stateless Responses with `store: false` and send the local context on each turn.
+- **Gemini, SiliconFlow and custom endpoints** default to Chat Completions. Select this protocol if your model or gateway lacks Responses support. Model discovery checks only `/models` and cannot verify protocol or continuation support.
 - **Connect via the open MCP core**: Open the **Connect** tab → tap **Start MCP Server** (listens on `0.0.0.0:18080` by default) → tap a key → **Copy Agent Config Prompt** and send it to your AI agent (or tap **Copy Token** to configure manually).
 
 ---
@@ -133,8 +139,8 @@ The built-in agent and external MCP clients share four tools: `device`, `app`, `
   <sub>Clock stopwatch on Redroid 15: raw screen (left), Manoe on-device <code>T</code> (accessibility) / <code>V</code> (visual contour) labels with full-screen edge pixel ruler (center), and running stopwatch after tapping <code>T06</code> (right). IDs are assigned per observation.</sub>
 </div>
 
-- **Batched Gestures & Conditional Waits**: Execute up to 20 ordered steps per `act` call (`tap`, `hold`, `double`, `drag`, `parallel`, `swipe`, `type`, `key`, `find`, `wait`), with rich selectors and `visible` / `gone` / `focused` / `foreground` / `changed` / `stable` waits.
-- **Full-Screen Coordinates & Zoom**: Pixel coordinates always reference the latest full screenshot, even after zooming with `observe.region` (`T`/`V` ID, `R01`–`R09` tile, or pixel box), and edge rulers display full-screen pixel positions directly. Visual surfaces include labels and rulers by default; disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`.
+- **Batched Gestures & Waits**: Execute up to 20 ordered steps per `act` call (`tap`, `hold`, `double`, `drag`, `parallel`, `swipe`, `type`, `key`, `find`, `wait`), with rich selectors. The final step determines the delay before observation. End with `{"wait":0}` to observe immediately or specify a delay of 0 to 60000 ms.
+- **Full-Screen Coordinates & Zoom**: Pixel coordinates always reference the latest full screenshot, even after zooming with `observe.region` (`T`/`V` ID, `R01`–`R09` tile, or pixel box), and edge rulers display full-screen pixel positions directly. All screenshots use `standard` with rulers enabled by default. Areas with at most two accessible controls get automatic T/V labels. Use `observe.annotate=true` to request labels anywhere, or disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`.
 - **Tap Feedback & Manual Handoff**: Taps that produce no visible change mark the landing spot on the screenshot and can auto-zoom on repeated misses. When `ask_user` is returned, display the message and wait for the user before resuming. See the [Tool Reference](docs/mcp-tools.md).
 
 ## 🔧 Developer Docs

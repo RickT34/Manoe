@@ -405,7 +405,7 @@ class Bridge : AccessibilityService() {
             val hardware = try {
                 captureOnce(s, deadline, live, attempt > 0, op)
             } catch (e: Rejected) {
-                if (e.code == "not_ready" && attempt < 2) continue
+                if (e.code == "not_ready" && e.detail == "screenshot_interval" && attempt < 2) continue
                 throw e
             }
             val bmp = try {
@@ -465,8 +465,9 @@ class Bridge : AccessibilityService() {
                 }
             }
         }
-        lastCapture = SystemClock.elapsedRealtime()
         val take = {
+            live()
+            lastCapture = SystemClock.elapsedRealtime()
             if (profile.captureMode == CaptureMode.WINDOW) {
                 takeScreenshotOfWindow(s.root.windowId, mainExecutor, callback)
             } else {
@@ -501,8 +502,6 @@ class Bridge : AccessibilityService() {
         try {
             live()
             requireSafe(current.screen.fits(bitmap.width, bitmap.height), "display_changed", "image_size_mismatch")
-            // Intermediate wait_stable probes pass withTree=false and skip tree walks;
-            // SnapshotStore obtains the final tree once stability finishes and masks any password boxes.
             val inspected = if (wantTree) inspect(current, buildTree = true) else null
             val area = current.bounds
             val canvas = Canvas(bitmap)

@@ -162,8 +162,7 @@ internal class AndroidRenderer : ImageRenderer {
         width: Int,
         height: Int,
         proposals: List<Proposal>?,
-        jpegQuality: Int?,
-        maxBytes: Int?,
+        jpegQuality: Int,
         tap: Pair<Int, Int>?,
         ruler: Box?
     ): RenderedFrame {
@@ -184,31 +183,8 @@ internal class AndroidRenderer : ImageRenderer {
             val labels = proposals?.let { paintLabels(bmp, region, it, full) }.orEmpty()
             if (tap != null) paintTap(bmp, region, tap.first, tap.second)
             val out = ByteArrayOutputStream(16_384)
-            fun encode(source: Bitmap, quality: Int): RenderedFrame {
-                out.reset()
-                val format = if (jpegQuality == null) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG
-                check(source.compress(format, quality, out))
-                return RenderedFrame(source.width, source.height, out.toByteArray(),
-                    labels.scaledLabels(width, height, source.width, source.height))
-            }
-            var result = encode(bmp, jpegQuality ?: 100)
-            if (jpegQuality == null || maxBytes == null || result.bytes.size <= maxBytes) return result
-            for (q in Vision.BUDGET_QUALITIES) {
-                if (q >= jpegQuality) continue
-                result = encode(bmp, q)
-                if (result.bytes.size <= maxBytes) return result
-            }
-            for (scale in Vision.BUDGET_SCALES) {
-                val scaled = Bitmap.createScaledBitmap(bmp, max(64, (width * scale).toInt()),
-                    max(64, (height * scale).toInt()), true)
-                try {
-                    for (q in Vision.BUDGET_SCALED_QUALITIES) {
-                        result = encode(scaled, q)
-                        if (result.bytes.size <= maxBytes) return result
-                    }
-                } finally { if (scaled !== bmp) scaled.recycle() }
-            }
-            return result
+            check(bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out))
+            return RenderedFrame(width, height, out.toByteArray(), labels)
         } finally { bmp.recycle() }
     }
 }

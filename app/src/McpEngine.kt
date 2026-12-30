@@ -136,7 +136,7 @@ internal class McpEngine(
     private val onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
     companion object {
-        const val VERSION = "0.9.2"
+        const val VERSION = "0.9.3"
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
         private val BLOCKED_PACKAGES = setOf(
             "com.android.permissioncontroller",
@@ -147,7 +147,7 @@ internal class McpEngine(
     }
 
     private val execLock = Any()
-    private val snapshots = SnapshotStore(renderer, clockMs, sleeper)
+    private val snapshots = SnapshotStore(renderer, clockMs)
     private val batchId = ThreadLocal<String>()
 
     // Do not hold execLock across waits or a user window review.
@@ -168,8 +168,8 @@ internal class McpEngine(
 
     internal inner class Session {
         private var stop: () -> Boolean = { false }
-        private val actions = HarnessAct(this@McpEngine, true, { stop() }, sleeper) { name, args, settle ->
-            if (settle) stableScreenshot(args, stop) else executeTool(name, args, stop)
+        private val actions = HarnessAct(this@McpEngine, true, { stop() }, sleeper) { name, args ->
+            executeTool(name, args, stop)
         }
         fun schemas() = actions.mcpTools()
 
@@ -300,13 +300,9 @@ internal class McpEngine(
         return "[Device state: policy=${info.policy}, $fgText$kbPart]" to pkg
     }
 
-    internal fun executeTool(name: String, args: JObj, cancelled: () -> Boolean = { false }): JObj =
-        dispatch(name, args, cancelled, false)
+    internal fun dashboardFocused() = backend.dashboardFocused()
 
-    internal fun stableScreenshot(args: JObj, cancelled: () -> Boolean): JObj =
-        dispatch("screenshot", args, cancelled, true)
-
-    private fun dispatch(name: String, args: JObj, cancelled: () -> Boolean, settle: Boolean): JObj {
+    internal fun executeTool(name: String, args: JObj, cancelled: () -> Boolean = { false }): JObj {
         val allowed = TOOL_ALLOWED_ARGS[name]
             ?: return toolErrorResult("unknown_tool", "Unknown tool: $name")
         val extra = args.keys() - allowed
@@ -318,16 +314,11 @@ internal class McpEngine(
                 throw McpToolError("accessibility_not_ready", "accessibility_not_ready")
             }
             synchronized(execLock) {
-                val worker = Thread.currentThread()
-                val checkActive = {
-                    if (worker.isInterrupted || cancelled()) throw McpToolError("cancelled")
-                }
-                checkActive()
+                if (Thread.currentThread().isInterrupted || cancelled()) throw McpToolError("cancelled")
                 when (name) {
                     "ui_tree" -> runUiTree()
-                    "screenshot" -> runScreenshot(args, if (settle) checkActive else null)
+                    "screenshot" -> runScreenshot(args)
                     "find" -> wrapDataResult(runFind(args))
-                    "wait_for" -> wrapDataResult(runWaitFor(args, checkActive))
                     "app" -> runApp(args)
                     "device" -> {
                         val info = backend.info(clockMs() + 5000L)
@@ -401,7 +392,7 @@ internal class McpEngine(
             for ((k, v) in frame.meta.entries) merged.put(k, v)
             content.add(jObj("type" to "image", "mimeType" to frame.mime, "data" to frame.dataBase64))
             val includeText = merged.has("ui") || merged.has("labels") ||
-                merged.has("stable") || merged.has("method") || merged.has("tapped_native")
+                merged.has("method") || merged.has("tapped_native")
             if (includeText) {
                 content.add(jObj("type" to "text", "text" to JsonCodec.stringify(merged)))
             }
@@ -420,12 +411,6 @@ internal class McpEngine(
         val (parsed, info) = backend.tree(deadline)
         val summary = UiEngine.summary(info.effectivePkg, info.effectiveActivity, info.keyboard, parsed.root, null, null, parsed.truncated)
         return wrapDataResult(summary)
-    }
-
-    private fun parseQuality(args: JObj): String? {
-        val q = args.strOrNull("quality") ?: return null
-        if (q !in Vision.PROFILES) throw IllegalArgumentException("invalid quality '$q'")
-        return q
     }
 
     private fun makeSource(deadlineMs: Long, initial: DeviceInfoSnapshot? = null): SnapshotSource = object : SnapshotSource {
@@ -476,8 +461,7 @@ internal class McpEngine(
         return McpToolError(reason, text)
     }
 
-    private fun runScreenshot(args: JObj, settle: (() -> Unit)?): JObj {
-        val quality = parseQuality(args)
+    private fun runScreenshot(args: JObj): JObj {
         val annotate = args.boolOrNull("annotate")
         val includeUi = args.boolOrNull("include_ui")
         val snapshotId = args.strOrNull("snapshot_id")
@@ -504,15 +488,11 @@ internal class McpEngine(
         val deadline = clockMs() + 18_000L
         val frame = snapshots.screenshot(
             source = makeSource(deadline),
-            quality = quality,
             annotateView = annotate,
             showRuler = args.boolOrNull("ruler"),
             regionLabel = regionLabel,
             regionBox = regionBox,
             snapshotId = snapshotId,
-            waitStable = settle != null,
-            waitMs = if (settle != null) 1200 else null,
-            harnessProbe = settle,
             includeUi = includeUi
         )
         return wrapFrameResult(JObj(), frame)
@@ -523,105 +503,6 @@ internal class McpEngine(
         val (parsed, _) = backend.tree(clockMs() + 15_000L)
         val matches = UiEngine.match(parsed, selector)
         return jArrFromList(matches.take(100).map(UiEngine::compact))
-    }
-
-    private fun pauseFor(ms: Long, checkActive: () -> Unit) {
-        var left = ms
-        while (left > 0) {
-            checkActive()
-            val slice = min(left, 100L)
-            sleeper(slice)
-            left -= slice
-        }
-        checkActive()
-    }
-
-    private fun waitVisual(condition: String, deadline: Long, checkActive: () -> Unit): JObj {
-        val source = makeSource(deadline)
-        checkActive()
-        val first = source.captureFrame(withTree = false)
-        val firstState = DisplayState(first.info.rotation, first.info.effectivePkg)
-        var previous = first.image
-        if (condition == "changed") {
-            val before = snapshots.batchFrame(batchId.get())
-            if (before != null) {
-                if (before.state != firstState || before.frame.width != first.image.width ||
-                    before.frame.height != first.image.height) throw McpToolError("display_changed")
-                previous = before.frame
-                if (Vision.changed(previous, first.image) && clockMs() <= deadline) {
-                    return jObj("ok" to true, "condition" to condition)
-                }
-            }
-        }
-        while (clockMs() < deadline) {
-            pauseFor(min(250L, deadline - clockMs()), checkActive)
-            if (clockMs() >= deadline) break
-            val next = source.captureFrame(withTree = false)
-            val state = DisplayState(next.info.rotation, next.info.effectivePkg)
-            if (state != firstState || next.image.width != previous.width || next.image.height != previous.height) {
-                throw McpToolError("display_changed")
-            }
-            if (Vision.changed(previous, next.image) == (condition == "changed") && clockMs() <= deadline) {
-                return jObj("ok" to true, "condition" to condition)
-            }
-            if (condition == "stable") previous = next.image
-        }
-        throw McpToolError("wait_timeout")
-    }
-
-    private fun runWaitFor(args: JObj, checkActive: () -> Unit): JObj {
-        val condition = args.str("condition")
-        val timeoutSec = args.doubleOrNull("timeout") ?: 5.0
-        if (timeoutSec < 0.0 || timeoutSec > 30.0) {
-            throw IllegalArgumentException("timeout must be 0..30")
-        }
-        if (condition in setOf("changed","stable")) {
-            require(timeoutSec > 0)
-            return waitVisual(condition, clockMs() + (timeoutSec * 1000).toLong(), checkActive)
-        }
-        if (condition !in setOf("visible","focused","gone","foreground","leave")) {
-            throw IllegalArgumentException("invalid condition '$condition'")
-        }
-        val pkg = args.strOrNull("package")
-        val selector = if (condition == "foreground" || condition == "leave") {
-            if (pkg.isNullOrEmpty() || !packagePattern.matches(pkg)) throw IllegalArgumentException("expected package")
-            null
-        } else {
-            SelectorSpec.fromJson(args.objOrNull("selector") ?: throw IllegalArgumentException("expected selector"))
-        }
-        val timeoutMs = (timeoutSec * 1000.0).toLong()
-        val deadline = clockMs() + timeoutMs
-        while (true) {
-            if (timeoutMs > 0 && clockMs() >= deadline) {
-                throw McpToolError("wait_timeout", "wait_timeout")
-            }
-            val ok = try {
-                if (selector == null) {
-                    val active = backend.info(max(clockMs() + 4000L, deadline)).effectivePkg
-                    active.isNotEmpty() && (active == pkg) == (condition == "foreground")
-                } else {
-                    val (parsed, info) = backend.tree(max(clockMs() + 5000L, deadline))
-                    if (info.foregroundProtected) throw protectedError(info)
-                    val matches = UiEngine.match(parsed, selector)
-                    when (condition) {
-                        "gone" -> matches.isEmpty() && !parsed.truncated
-                        "focused" -> matches.any { it.attr("focused") == "true" }
-                        else -> matches.isNotEmpty()
-                    }
-                }
-            } catch (e: Rejected) {
-                val transient = e.code in setOf("not_ready", "no_focused_app_window", "display_changed")
-                if (transient && deadline - clockMs() > 0L) false else throw e
-            }
-            val remaining = deadline - clockMs()
-            if (ok && (timeoutMs == 0L || remaining > 0L)) {
-                return jObj("ok" to true, "condition" to condition)
-            }
-            if (remaining <= 0L) {
-                throw McpToolError("wait_timeout", "wait_timeout")
-            }
-            pauseFor(min(250L, remaining), checkActive)
-        }
     }
 
     private fun searchApps(catalog: List<Pair<String, String>>, query: String): List<Pair<String, String>> {
@@ -681,13 +562,7 @@ internal class McpEngine(
         onVisualEvent(VisualEvent.Action("打开应用", name ?: targetPkg.substringAfterLast('.')))
         backend.openApp(targetPkg, deadline)
         val baseRes = jObj("ok" to true, "package" to targetPkg)
-        if (fromDashboard) {
-            sleeper(350L)
-            if (backend.dashboardFocused()) {
-                baseRes.put("launch_unverified", true)
-                baseRes.put("hint", meta.launchHint)
-            }
-        }
+        if (fromDashboard) baseRes.put("launch_hint", meta.launchHint)
         return wrapDataResult(baseRes)
     }
 
@@ -867,9 +742,8 @@ internal class McpEngine(
 
     private val TOOL_ALLOWED_ARGS: Map<String, Set<String>> = mapOf(
         "ui_tree" to setOf("compact"),
-        "screenshot" to setOf("quality", "annotate", "region", "snapshot_id", "include_ui", "ruler"),
+        "screenshot" to setOf("annotate", "region", "snapshot_id", "include_ui", "ruler"),
         "find" to setOf("selector"),
-        "wait_for" to setOf("condition", "selector", "package", "timeout"),
         "device" to emptySet(),
         "app" to setOf("action", "name", "package", "query"),
         "click" to setOf("x", "y", "target_id", "snapshot_id", "selector", "gesture"),

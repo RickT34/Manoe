@@ -11,7 +11,7 @@ import android.widget.ScrollView
 
 internal val reviewTools = mapOf(
     "ui_tree" to "读取页面控件", "find" to "查找控件",
-    "wait_for" to "等待页面变化", "screenshot" to "截取屏幕", "click" to "点击屏幕",
+    "screenshot" to "截取屏幕", "click" to "点击屏幕",
     "swipe" to "滑动屏幕", "input_text" to "输入文字", "key" to "执行系统按键",
     "app" to "访问应用", "gesture" to "执行多指手势"
 )

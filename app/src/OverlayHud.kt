@@ -21,10 +21,12 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
+import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -339,46 +341,66 @@ internal class OverlayHud(
         }
     }
 
+    private var hiddenForCapture = false
+    private var pendingCapture: HudCaptureWait? = null
+    private val captures = CaptureSequence(::hideForCapture, ::restoreAfterCapture)
+
     internal fun <T> withHiddenForCapture(block: () -> T): T {
-        if (!visible || !attached) return block()
-        if (Build.VERSION.SDK_INT >= 34) {
-            // Android 14+ takeScreenshotOfWindow(root.windowId) captures only the target app window,
-            // excluding TYPE_ACCESSIBILITY_OVERLAY windows natively with zero flicker.
-            return block()
-        }
-        val setHidden = { hide: Boolean ->
-            val a = if (hide) 0f else 1f
-            canvasView?.alpha = a
-            cardRoot?.alpha = a
-        }
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            setHidden(true)
-            try {
-                return block()
-            } finally {
-                setHidden(false)
-            }
-        }
-        val latch = CountDownLatch(1)
+        if (Build.VERSION.SDK_INT >= 34) return block()
+        if (Looper.myLooper() == Looper.getMainLooper()) throw Rejected("not_ready", "overlay_busy")
+        return captures.run(block)
+    }
+
+    private fun hideForCapture() {
+        val wait = HudCaptureWait()
         main.post {
-            val canvas = canvasView
-            val card = cardRoot
-            val pending = listOfNotNull(canvas, card).filter { it.isAttachedToWindow && it.isHardwareAccelerated }
-            var remaining = pending.size
-            for (view in pending) {
-                view.viewTreeObserver.registerFrameCommitCallback {
-                    if (--remaining == 0) latch.countDown()
-                }
+            hiddenForCapture = true
+            pendingCapture = wait
+            val pending = listOfNotNull(canvasView, cardRoot).filter {
+                it.isAttachedToWindow && it.isShown && it.width > 0 && it.height > 0
             }
-            setHidden(true)
-            // Software-rendered windows have no frame commit callback.
-            main.postDelayed({ latch.countDown() }, if (remaining == 2) 64L else 32L)
+            if (pending.isEmpty()) {
+                wait.finish()
+                return@post
+            }
+            var remaining = pending.size
+            fun committed() {
+                if (--remaining != 0) return
+                // A buffer submitted to the renderer may still be waiting for composition.
+                val frames = Choreographer.getInstance()
+                frames.postFrameCallback { frames.postFrameCallback { wait.finish() } }
+            }
+            for (view in pending) {
+                val observer = view.viewTreeObserver
+                if (view.isHardwareAccelerated) {
+                    val callback = Runnable { committed() }
+                    observer.registerFrameCommitCallback(callback)
+                    wait.onFinish { if (observer.isAlive) observer.unregisterFrameCommitCallback(callback) }
+                } else {
+                    // Software surfaces post their buffer after draw returns.
+                    var posted = false
+                    val listener = ViewTreeObserver.OnDrawListener {
+                        if (!posted) {
+                            posted = true
+                            main.post { committed() }
+                        }
+                    }
+                    observer.addOnDrawListener(listener)
+                    wait.onFinish { if (observer.isAlive) observer.removeOnDrawListener(listener) }
+                }
+                view.invalidate()
+            }
         }
-        try {
-            if (!latch.await(200L, TimeUnit.MILLISECONDS)) throw Rejected("not_ready", "overlay_busy")
-            return block()
-        } finally {
-            main.post { setHidden(false) }
+        if (!wait.await(350L)) throw Rejected("not_ready", "overlay_busy")
+    }
+
+    private fun restoreAfterCapture() {
+        main.post {
+            pendingCapture?.finish()
+            pendingCapture = null
+            hiddenForCapture = false
+            canvasView?.invalidate()
+            cardRoot?.invalidate()
         }
     }
 
@@ -685,6 +707,8 @@ internal class OverlayHud(
         markSelfWindowMutation()
         canvasView?.let { runCatching { wm.removeViewImmediate(it) } }
         cardRoot?.let { runCatching { wm.removeViewImmediate(it) } }
+        pendingCapture?.finish()
+        pendingCapture = null
         canvasView = null
         cardRoot = null
         cardBox = null
@@ -865,6 +889,11 @@ internal class OverlayHud(
     }
 
     private inner class DraggableCardLayout(ctx: Context) : LinearLayout(ctx) {
+        override fun dispatchDraw(canvas: Canvas) {
+            if (hiddenForCapture) return
+            super.dispatchDraw(canvas)
+        }
+
         private val touchSlop = max(dpx(6), ViewConfiguration.get(ctx).scaledTouchSlop)
         private var downRawX = 0f
         private var downRawY = 0f
@@ -1440,6 +1469,7 @@ internal class OverlayHud(
         }
 
         override fun onDraw(canvas: Canvas) {
+            if (hiddenForCapture) return
             super.onDraw(canvas)
             val now = SystemClock.uptimeMillis()
             val w = width.toFloat()
