@@ -5,7 +5,7 @@
 <br/>
 
 [![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
-[![Android](https://img.shields.io/badge/系统要求-Android_11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
+[![Android](https://img.shields.io/badge/系统要求-Android_11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
 
@@ -67,7 +67,7 @@
 
 ### 只需 3 步，让手机开始自主干活
 
-#### 第 1 步：安装 Manoe APK（Android 11–15）
+#### 第 1 步：安装 Manoe APK（Android 11–17）
 
 - 从 [Releases](../../releases) 下载最新 `manoe-v0.9.2.apk` 安装到手机；
 - 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：

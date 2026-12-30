@@ -5,7 +5,7 @@
 <br/>
 
 [![Version](https://img.shields.io/badge/Android_App-v0.9.2-0EA5A4?style=flat-square)](app/README.md)
-[![Android](https://img.shields.io/badge/Android-11_--_15-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
+[![Android](https://img.shields.io/badge/Android-11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
 
@@ -67,7 +67,7 @@
 
 ### Up and Running in 3 Steps
 
-#### Step 1: Install the Manoe APK (Android 11–15)
+#### Step 1: Install the Manoe APK (Android 11–17)
 
 - Download `manoe-v0.9.2.apk` from [Releases](../../releases) and install it on your phone;
 - Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
