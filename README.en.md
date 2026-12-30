@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>A complete agent phone-control engine and standard MCP server inside a single ~2.4 MB zero-dependency APK — no PC, no ADB, no Root, ready out of the box</strong><br/>
+  <strong>A complete agent phone-control engine and standard MCP server inside a single ~2.8 MB zero-dependency APK — no PC, no ADB, no Root, ready out of the box</strong><br/>
 </p>
 
 <p align="center">
@@ -33,21 +33,21 @@
 
 ## 🌟 Why Manoe?
 
-**Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.4 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
+**Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.8 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
 
-- **🤖 Standalone AI Runner + Live Screen Visualization**: Plug in any OpenAI-compatible model API and submit natural-language tasks right on your phone's home tab; live thinking summaries and on-screen actions are displayed in real time as it executes.
-- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act` and `ask_user` and exposed over **Streamable HTTP MCP** by default — zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
-- **🎯 On-Device Hybrid Visual Targeting**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 dense-screen partitioning (`R`), and more (see [Precision Page Targeting](#-precision-page-targeting)).
-- **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, and two device-local security policies (`balanced` / `full-access`).
+- **🤖 Standalone AI Runner + Live Screen Visualization**: Manage multiple OpenAI-compatible model presets with one-tap connectivity & model discovery, and run natural-language tasks directly from the home tab with real-time thinking overlays, automatic context compaction, searchable task continuation, and ZIP debug bundle export.
+- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, and `ask_user` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and conditional waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
+- **🎯 On-Device Hybrid Visual Targeting & Rulers**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 region zooming (`R`), full-screen pixel rulers, and tap-miss crosshair feedback (see [Precision Page Targeting](#-precision-page-targeting)).
+- **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, two device-local security policies (`balanced` / `full-access`), and per-run window overlap review.
 
 ### Advantages Over Similar Projects
 
 | Dimension | Typical Alternatives (e.g. mobile-mcp / DroidPod / Open-AutoGLM) | **Manoe's Advantages** |
 | --- | --- | --- |
-| **Footprint & Deployment** | Requires a PC + ADB / cloud relay, or bundles heavy runtimes (tens to ~200 MB) | **~2.4 MB zero-dependency pure-Kotlin single APK** — no PC, no ADB, no Root |
+| **Footprint & Deployment** | Requires a PC + ADB / cloud relay, or bundles heavy runtimes (tens to ~200 MB) | **~2.8 MB zero-dependency pure-Kotlin single APK** — no PC, no ADB, no Root |
 | **Usage Model** | Either MCP-server-only (no built-in AI) or a closed app (no open MCP interface) | **Two-in-one**: built-in streaming AI with live screen HUD, plus a native open MCP core |
-| **Complex UI Targeting** | Pure UI trees go blind on canvas/games, or rely on specialized vision models guessing raw pixels | On-device hybrid **UI tree `T` + visual contours `V` + 3×3 tiles `R` + image pixels + `act`** |
-| **Daily-Driver Safety** | Built mostly for spare/test devices, or exposes broad system privileges via ADB | **Daily-driver friendly**: password masking, Keystore encryption, 3 device-local tamper-proof policies, no Shell |
+| **Complex UI Targeting** | Pure UI trees go blind on canvas/games, or rely on specialized vision models guessing raw pixels | On-device hybrid **UI tree `T` + visual contours `V` + 3×3 tiles `R` + pixel rulers + batched `act`** |
+| **Daily-Driver Safety** | Built mostly for spare/test devices, or exposes broad system privileges via ADB | **Daily-driver friendly**: password masking, Keystore encryption, 2 device-local tamper-proof policies, no Shell |
 
 ---
 
@@ -58,7 +58,7 @@
 </div>
 
 <p align="center">
-  <sub>Manoe v0.8.0 on Redroid 15. From left to right, <strong>Tasks</strong>, <strong>Connect</strong> and <strong>Settings</strong>. The key prefix is masked.</sub>
+  <sub>Manoe v0.9.2 on Redroid 15. From left to right, <strong>Tasks</strong>, <strong>Connect</strong> and <strong>Settings</strong>. The key prefix is masked.</sub>
 </p>
 
 ---
@@ -115,7 +115,7 @@ Control and safety boundaries stay **100% on your device**:
 
 - **No Cloud Relay**: The MCP server runs purely on loopback or your private network. The built-in AI runner talks directly only to the model API you configure.
 - **Mandatory Bearer Auth + Keystore Encryption**: Every `/mcp` request requires a valid Bearer token (`mn_...`) with per-client key creation and revocation. API keys and LLM credentials are encrypted via Android Keystore AES-256-GCM; the app UI enables `FLAG_SECURE` by default, and sensitive dialogs always keep `FLAG_SECURE` enabled.
-- **two-tier Device-Local Policies (Never Modifiable via MCP)**:
+- **Two-Tier Device-Local Policies (Never Modifiable via MCP)**:
   - **`balanced` (default)**: Allows standard apps, launcher, notification shade reads, and `home`/`back` recovery while blocking lock screens and sensitive prompts. For eligible overlapping windows, you can allow one tool call, allow access for this run, or deny access. External MCP clients never inherit these decisions.
   - **`full-access`**: Requires explicit on-device confirmation; skips package, keyword, and overlay blocks and allows screenshots on the Manoe main screen while **preserving lock-screen checks, password masking, and blocking MCP taps/inputs/UI-tree reads on Manoe's own UI and dialogs**.
 - **Explicit Non-Goals**: No shell access, file I/O, APK install/uninstall, force-stop, or clipboard reads. Both the floating HUD and persistent notification provide one-tap **Stop** at any time.
@@ -125,9 +125,17 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-The built-in agent and external MCP clients share four tools, `device`, `app`, `act` and `ask_user`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect status. To observe, call `act` with `{"steps":[]}`. To tap a control shown in that observation, use `{"steps":[{"tap":"T06"}]}` with its actual ID. Each batch observes automatically. Keep the session ID returned at initialization.
+The built-in agent and external MCP clients share four tools: `device`, `app`, `act`, and `ask_user`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect device status. Call `act({"steps":[]})` to observe the current screen, then tap a returned control (such as `T06` below) with `act({"steps":[{"tap":"T06"}]})` to act and observe automatically. Keep the `Mcp-Session-Id` returned at initialization.
 
-Batch gestures in order. Use pixels from the latest full screenshot, even after zooming. Visual surfaces include labels and rulers by default. Disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`. For manual intervention, show the message from `ask_user` and wait for the user before resuming.
+<div align="center">
+  <img src="docs/assets/page-targeting-en.png" alt="Clock app stopwatch, T/V full-screen labels with edge pixel ruler, and stopwatch running after tapping T06" width="100%">
+  <br>
+  <sub>Clock stopwatch on Redroid 15: raw screen (left), Manoe on-device <code>T</code> (accessibility) / <code>V</code> (visual contour) labels with full-screen edge pixel ruler (center), and running stopwatch after tapping <code>T06</code> (right). IDs are assigned per observation.</sub>
+</div>
+
+- **Batched Gestures & Conditional Waits**: Execute up to 20 ordered steps per `act` call (`tap`, `hold`, `double`, `drag`, `parallel`, `swipe`, `type`, `key`, `find`, `wait`), with rich selectors and `visible` / `gone` / `focused` / `foreground` / `changed` / `stable` waits.
+- **Full-Screen Coordinates & Zoom**: Pixel coordinates always reference the latest full screenshot, even after zooming with `observe.region` (`T`/`V` ID, `R01`–`R09` tile, or pixel box), and edge rulers display full-screen pixel positions directly. Visual surfaces include labels and rulers by default; disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`.
+- **Tap Feedback & Manual Handoff**: Taps that produce no visible change mark the landing spot on the screenshot and can auto-zoom on repeated misses. When `ask_user` is returned, display the message and wait for the user before resuming. See the [Tool Reference](docs/mcp-tools.md).
 
 ## 🔧 Developer Docs
 
@@ -138,8 +146,8 @@ Batch gestures in order. Use pixels from the latest full screenshot, even after 
 
 ```text
 Manoe/
-├── app/                     # Pure-Kotlin standalone Android app (~2.4 MB APK, zero runtime deps)
-│   ├── src/                 # MiniHarness, OverlayHud, McpHttpServer, McpEngine, UiEngine, Vision, AndroidRenderer, Bridge, Policy, Vault, UiKit, Dashboard
+├── app/                     # Pure-Kotlin standalone Android app (~2.8 MB APK, zero runtime deps)
+│   ├── src/                 # MiniHarness, HarnessAct, McpEngine, McpHttpServer, UiEngine, Vision, AndroidRenderer, Bridge, Policy, WindowReview, DeviceProfile, OverlayHud, TaskHistory, DebugTrace, Vault, Dashboard
 │   ├── test/                # Kotlin JVM + loopback HTTP + SSE MiniHarness integration tests
 │   ├── build.sh             # Single-command test, compile, dex, and v3 sign (app/build/manoe.apk)
 │   └── toolchain.lock       # SHA-256 pinned Kotlin 2.1.21 and Android Build Tools

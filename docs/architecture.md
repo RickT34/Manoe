@@ -1,6 +1,6 @@
 # 端侧架构与安全设计
 
-**Manoe**（`manoe`，包名 `io.manoe.agent`）的核心定位是**运行在 Android 手机本地的 Agent 自主操控应用**（`minSdk 30` / Android 11+，`targetSdk 35`，~2.4 MB 单 APK），以 **MCP 作为统一操控内核**，向上同时服务内置流式 AI 执行器与外部 MCP 客户端，运行时零第三方库依赖。
+**Manoe**（`manoe`，包名 `io.manoe.agent`）的核心定位是**运行在 Android 手机本地的 Agent 自主操控应用**（`minSdk 30` / Android 11+，`targetSdk 35`，~2.8 MB 单 APK），以 **MCP 作为统一操控内核**，向上同时服务内置流式 AI 执行器与外部 MCP 客户端，运行时零第三方库依赖。
 
 ## 整体架构
 
@@ -16,19 +16,19 @@
   │             │                       ForegroundService 保活       │
   │             └───────────────┬───────────────────┘               │
   │                             ▼                                   │
-  │                   McpEngine（MCP 执行内核）                  │
-  │                   单通道串行执行 · 动作防重放 · 观察重试           │
+  │           HarnessAct + McpEngine（MCP 执行内核）                 │
+  │       device / app / act / ask_user · 串行执行 · 观察重试         │
   │                ┌────────────┼────────────┐                      │
   │                ▼            ▼            ▼                      │
   │            UiEngine      Vision      OverlayHud                 │
   │        (UiNode/Selector/ (Bitmap T/V/R  (无障碍浮层：思考摘要/  │
-  │         脱敏/签名)       +点击反馈)     点击涟漪/滑动轨迹/停止) │
+  │         脱敏/签名)       +标尺/点空反馈) 点击涟漪/手势轨迹/停止) │
   │                └────────────┬────────────┘                      │
   │                             ▼                                   │
   │          DeviceBackend → AndroidDeviceBackend                   │
   │                 Bridge (AccessibilityService)                   │
   │                             +                                   │
-  │            Policy (    balanced     / full-access)             │
+  │         Policy (balanced / full-access) + WindowReview          │
   └─────────────────────────────────────────────────────────────────┘
 ```
 

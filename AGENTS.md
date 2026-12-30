@@ -1,6 +1,6 @@
 # AGENTS.md — AI Agent 接入 Manoe 指南
 
-**Manoe**（`manoe`，包名 `io.manoe.agent`）是一款**运行在 Android 手机上的 Agent 自主操控 App**，以标准 **Streamable HTTP MCP** 作为操控内核并对外开放（~2.4 MB 零第三方依赖单 APK，无需电脑后端、无需 ADB/Root）。当用户将本仓库交给 AI Agent 并希望**连接或操控其安卓手机**时，请按以下 3 步完成引导与验收。
+**Manoe**（`manoe`，包名 `io.manoe.agent`）是一款**运行在 Android 手机上的 Agent 自主操控 App**，以标准 **Streamable HTTP MCP** 作为操控内核并对外开放（~2.8 MB 零第三方依赖单 APK，无需电脑后端、无需 ADB/Root）。当用户将本仓库交给 AI Agent 并希望**连接或操控其安卓手机**时，请按以下 3 步完成引导与验收。
 
 ---
 

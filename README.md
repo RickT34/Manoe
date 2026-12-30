@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <strong>把完整的 Agent 手机操控引擎与标准 MCP 服务端装进 ~2.4 MB 零依赖单 APK——免电脑、免 ADB、免 Root，开箱即用</strong><br/>
+  <strong>把完整的 Agent 手机操控引擎与标准 MCP 服务端装进 ~2.8 MB 零依赖单 APK——免电脑、免 ADB、免 Root，开箱即用</strong><br/>
 </p>
 
 <p align="center">
@@ -33,20 +33,20 @@
 
 ## 🌟 为什么选择 Manoe？
 
-**Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放MCP 内核** 全部打包进了一个 **~2.4 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
+**Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放 MCP 内核** 全部打包进了一个 **~2.8 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
 
-- **🤖 独立 AI 执行 + 实时屏幕可视化**：填入任意 OpenAI 兼容模型 API，直接在手机首页下达自然语言任务；执行时实时展示思考摘要与操作。
-- **🔌 精简而强大的MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
-- **🎯 端侧融合视觉补全技术**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、密集画面 3×3 分区（`R`）等（详见 [精准页面定位](#-精准页面定位)）。
-- **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置 两档安全策略（`balanced` / `full-access`）。
+- **🤖 独立 AI 执行 + 实时屏幕可视化**：支持多模型预设与一键测活拉模型，填入任意 OpenAI 兼容 API 即可在首页下达自然语言任务；执行时实时展示思考摘要与手势轨迹，内置自动上下文压缩、任务历史续跑与调试包导出。
+- **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与条件等待，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
+- **🎯 端侧融合视觉定位与标尺**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、3×3 分区放大（`R`）、全图坐标标尺与点空落点反馈（详见 [精准页面定位](#-精准页面定位)）。
+- **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置两档本地安全策略（`balanced` / `full-access`）与单次窗口审查机制。
 
 ### 相比同类项目的优势
 
 | 对比维度 | 同类常见方案（如 mobile-mcp / DroidPod / Open-AutoGLM） | **Manoe 的优势** |
 | --- | --- | --- |
-| **体积与部署** | 依赖电脑 + ADB/云端，或内嵌重型运行时（动辄数十至 ~200 MB） | **~2.4 MB 零依赖纯 Kotlin 单 APK**，免电脑、免 ADB、免 Root |
+| **体积与部署** | 依赖电脑 + ADB/云端，或内嵌重型运行时（动辄数十至 ~200 MB） | **~2.8 MB 零依赖纯 Kotlin 单 APK**，免电脑、免 ADB、免 Root |
 | **使用形态** | 要么只做 MCP 服务端（无内置 AI），要么是封闭 App（不开放 MCP） | **二合一**：内置流式 AI 与屏幕实时可视化，同时原生开放标准 MCP 内核 |
-| **复杂界面定位** | 纯控件树遇画布/游戏易失明，或依赖专用视觉模型盲猜像素 | 端侧融合 **控件树 `T` + 视觉轮廓 `V` + 3×3 分区 `R` + 截图像素 + `act`** |
+| **复杂界面定位** | 纯控件树遇画布/游戏易失明，或依赖专用视觉模型盲猜像素 | 端侧融合 **控件树 `T` + 视觉轮廓 `V` + 3×3 分区 `R` + 全图标尺 + 批量 `act`** |
 | **主力机安全** | 多面向闲置机/测试机，或由 ADB 暴露过高系统权限 | **主力机友好**：密码区自动遮黑、Keystore 加密、两档本地不可篡改策略、无 Shell |
 
 ---
@@ -58,7 +58,7 @@
 </div>
 
 <p align="center">
-  <sub>在 Redroid 15 上截取的 Manoe v0.8.0 界面，从左到右依次为<strong>任务</strong>、<strong>连接</strong>和<strong>设置</strong>。密钥前缀已遮挡。</sub>
+  <sub>在 Redroid 15 上截取的 Manoe v0.9.2 界面，从左到右依次为<strong>任务</strong>、<strong>连接</strong>和<strong>设置</strong>。密钥前缀已遮挡。</sub>
 </p>
 
 ---
@@ -125,9 +125,17 @@
 
 ## 🎯 精准页面定位
 
-内置 Agent 和外部 MCP 共用 `device`、`app`、`act` 和 `ask_user`。用 `app({"action":"open","name":"微信"})` 打开应用并观察，用 `device({})` 查看设备状态。调用 `act` 并传入 `{"steps":[]}` 观察页面。如果当前控件编号是 T06，可传入 `{"steps":[{"tap":"T06"}]}` 点击并自动观察。外部客户端需保留初始化返回的会话 ID。
+内置 Agent 和外部 MCP 共用 `device`、`app`、`act` 和 `ask_user`。用 `app({"action":"open","name":"微信"})` 打开应用并自动观察，用 `device({})` 查看设备状态；调用 `act({"steps":[]})` 观察当前页面，得到控件编号（例如下图的 `T06`）后即可传入 `act({"steps":[{"tap":"T06"}]})` 点击并自动返回结果。外部客户端需保留初始化响应中的 `Mcp-Session-Id`。
 
-可批量执行多个手势，放大后仍按最近全屏截图的坐标操作。纯视觉页面默认绘制标注和标尺，可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。外部端调用 `ask_user` 后应展示消息，等待用户完成操作再继续。详见[工具参考](docs/mcp-tools.md)。
+<div align="center">
+  <img src="docs/assets/page-targeting.png" alt="系统秒表原图、T/V 全屏标注与像素标尺，以及点击 T06 后秒表运行界面" width="100%">
+  <br>
+  <sub>Redroid 15 系统秒表示例：左为原图，中为 Manoe 端侧 <code>T</code>（无障碍控件）/ <code>V</code>（视觉轮廓）标注与全图像素标尺，右为点击 <code>T06</code> 启动后的运行状态。实际编号随页面动态生成。</sub>
+</div>
+
+- **批量手势与条件等待**：单次 `act` 支持按序执行最多 20 步（`tap` / `hold` / `double` / `drag` / `parallel` / `swipe` / `type` / `key` / `find` / `wait`），支持选择器与 `visible` / `gone` / `focused` / `foreground` / `changed` / `stable` 条件等待。
+- **全图坐标系与区域放大**：放大裁剪（`observe.region` 支持 `T`/`V` 编号、九宫格 `R01`–`R09` 或像素框）后仍统一使用最近全屏截图坐标，边缘标尺直接给出全图像素位置；纯视觉页面默认绘制标注与标尺，可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。
+- **点击反馈与人工接管**：点击未引起界面变化时会在截图上标记落点并支持连续点空自动局部放大；调用 `ask_user` 时外部端应展示提示并等待用户完成操作后再继续。详见 [工具参考](docs/mcp-tools.md)。
 
 ## 🔧 开发者文档
 
@@ -138,8 +146,8 @@
 
 ```text
 Manoe/
-├── app/                     # 纯 Kotlin 独立安卓 App（零第三方运行时依赖，~2.4 MB APK）
-│   ├── src/                 # MiniHarness / OverlayHud / McpHttpServer / McpEngine / UiEngine / Vision / AndroidRenderer / Bridge / Policy / Vault / UiKit / Dashboard
+├── app/                     # 纯 Kotlin 独立安卓 App（零第三方运行时依赖，~2.8 MB APK）
+│   ├── src/                 # MiniHarness / HarnessAct / McpEngine / McpHttpServer / UiEngine / Vision / AndroidRenderer / Bridge / Policy / WindowReview / DeviceProfile / OverlayHud / TaskHistory / DebugTrace / Vault / Dashboard
 │   ├── test/                # Kotlin JVM + 本地 HTTP + SSE MiniHarness 集成测试
 │   ├── build.sh             # 一键测试、编译、dex 与 v3 签名（产物 app/build/manoe.apk）
 │   └── toolchain.lock       # SHA-256 锁定的 Kotlin 2.1.21 与 Android Build Tools
@@ -162,7 +170,7 @@ python3 tests/test_mcp_interop.py
 ### 技术文档
 
 - [Android App 模块说明](app/README.md)
-- [MCP 内核与 工具参考](docs/mcp-tools.md)
+- [MCP 内核与工具参考](docs/mcp-tools.md)
 - [端侧架构与安全设计](docs/architecture.md)
 - [常见问题与排错（含 Tailscale 远程与输入边界）](docs/troubleshooting.md)
 
