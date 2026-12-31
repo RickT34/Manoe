@@ -1,5 +1,17 @@
-package io.manoe.agent
+package io.manoe.agent.core.diagnostics
 
+import io.manoe.agent.core.device.TouchStroke
+import io.manoe.agent.core.device.policy.Frame
+import io.manoe.agent.core.device.policy.ReviewTarget
+import io.manoe.agent.core.device.policy.WindowGeometry
+import io.manoe.agent.core.device.policy.windowTypeName
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.json.JArr
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.JsonCodec
+import io.manoe.agent.core.json.jArr
+import io.manoe.agent.core.json.jObj
+import io.manoe.agent.core.task.TaskRecord
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat

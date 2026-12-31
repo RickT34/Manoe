@@ -1,4 +1,10 @@
-package io.manoe.agent
+package io.manoe.agent.core.llm
+
+import io.manoe.agent.core.json.JArr
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.jArr
+import io.manoe.agent.core.json.jArrFromList
+import io.manoe.agent.core.json.jObj
 
 /** Local history remains complete so it can be replayed after expiry or compaction. */
 internal class ResponsesSession(private var continuationEnabled: Boolean) {

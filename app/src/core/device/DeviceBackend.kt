@@ -1,5 +1,11 @@
-package io.manoe.agent
+package io.manoe.agent.core.device
 
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.device.vision.ParsedHierarchy
+import io.manoe.agent.core.device.vision.PixelImage
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.max

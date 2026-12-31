@@ -11,6 +11,58 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo as Node
 import android.view.accessibility.AccessibilityWindowInfo as Window
 import android.view.inputmethod.EditorInfo
+import io.manoe.agent.access.reviewTools
+import io.manoe.agent.core.device.CaptureMode
+import io.manoe.agent.core.device.CapturedFrame
+import io.manoe.agent.core.device.DeviceInfoSnapshot
+import io.manoe.agent.core.device.TouchStroke
+import io.manoe.agent.core.device.policy.Frame
+import io.manoe.agent.core.device.policy.MAX_GESTURE_MS
+import io.manoe.agent.core.device.policy.MAX_SWIPE_HOLD_MS
+import io.manoe.agent.core.device.policy.PendingGesture
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.ReviewChoice
+import io.manoe.agent.core.device.policy.ReviewTarget
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.policy.WIN_APPLICATION
+import io.manoe.agent.core.device.policy.WIN_SYSTEM
+import io.manoe.agent.core.device.policy.WindowGeometry
+import io.manoe.agent.core.device.policy.WindowInfoData
+import io.manoe.agent.core.device.policy.WindowKey
+import io.manoe.agent.core.device.policy.WindowProofs
+import io.manoe.agent.core.device.policy.WindowReviews
+import io.manoe.agent.core.device.policy.acceptsNodePackage
+import io.manoe.agent.core.device.policy.acceptsNodeWindow
+import io.manoe.agent.core.device.policy.acceptsWindow
+import io.manoe.agent.core.device.policy.activeWindowUnchanged
+import io.manoe.agent.core.device.policy.evaluateOverlaps
+import io.manoe.agent.core.device.policy.explicitSensitiveDialog
+import io.manoe.agent.core.device.policy.gestureBudget
+import io.manoe.agent.core.device.policy.invalidatesWindow
+import io.manoe.agent.core.device.policy.isEscapeKey
+import io.manoe.agent.core.device.policy.isSensitiveInputNode
+import io.manoe.agent.core.device.policy.isSystemUiPackage
+import io.manoe.agent.core.device.policy.packagePattern
+import io.manoe.agent.core.device.policy.permits
+import io.manoe.agent.core.device.policy.protectedPackage
+import io.manoe.agent.core.device.policy.replacement
+import io.manoe.agent.core.device.policy.requireSafe
+import io.manoe.agent.core.device.policy.runWithSurfaceRetry
+import io.manoe.agent.core.device.policy.safeDiagnosticPackage
+import io.manoe.agent.core.device.policy.selectFocusedWindow
+import io.manoe.agent.core.device.policy.sensitive
+import io.manoe.agent.core.device.policy.shouldMaskNodeBounds
+import io.manoe.agent.core.device.policy.visibleCaptureRows
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.device.vision.ParsedHierarchy
+import io.manoe.agent.core.device.vision.PixelImage
+import io.manoe.agent.core.device.vision.UiNode
+import io.manoe.agent.core.diagnostics.GestureDebugEvent
+import io.manoe.agent.core.diagnostics.HudPassThroughDebug
+import io.manoe.agent.core.diagnostics.traceEvent
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.hud.OverlayHud
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 
@@ -167,7 +219,7 @@ class Bridge : AccessibilityService() {
 
     private fun geometry(pkg: String) = agent.device.geometry(this, pkg)
 
-    // Probe outside McpEngine's execution lock and deadlines.
+    // Probe outside ToolRuntime's execution lock and deadlines.
     internal fun withWindowReview(
         name: String, args: JObj, reviews: WindowReviews,
         ask: (ReviewTarget) -> ReviewChoice, trace: (JObj) -> Unit, call: () -> JObj

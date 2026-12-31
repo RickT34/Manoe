@@ -1,4 +1,9 @@
-package io.manoe.agent
+package io.manoe.agent.core.tools
+
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.jArrFromList
+import io.manoe.agent.core.json.jObj
+import io.manoe.agent.core.memory.MemoryStore
 
 internal class MemoryTool(private val store: MemoryStore) {
     fun execute(args: JObj): JObj {

@@ -1,6 +1,5 @@
 package io.manoe.agent
 
-import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
@@ -8,34 +7,37 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Typeface
-import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.PowerManager
-import android.provider.Settings
-import java.io.File
-import android.text.Editable
-import android.text.InputType
-import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import io.manoe.agent.core.MANOE_VERSION
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.presentation.PermissionStatus
+import io.manoe.agent.ui.connect.renderConnectPage
+import io.manoe.agent.ui.kit.Palette
+import io.manoe.agent.ui.kit.UiKit
+import io.manoe.agent.ui.memory.MemoryPage
+import io.manoe.agent.ui.onboarding.renderOnboardingPage
+import io.manoe.agent.ui.settings.renderSettingsPage
+import io.manoe.agent.ui.task.buildTaskDetailView
+import io.manoe.agent.ui.task.buildTaskPage
+import io.manoe.agent.ui.task.renderTaskDetail
+import io.manoe.agent.ui.task.renderTaskHistoryList
+import io.manoe.agent.ui.task.updateTaskPage
+import java.io.File
 import java.text.SimpleDateFormat
 import java.time.LocalDate
-import java.util.Date
 import java.util.Locale
 
 class Dashboard : Activity() {
@@ -389,7 +391,7 @@ class Dashboard : Activity() {
         val titleCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(kit.text("Manoe", 19f, Palette.TEXT_PRIMARY, bold = true, maxLines = 1))
-            addView(kit.text("Agent 手机操控 · v${McpEngine.VERSION}", 11.5f, Palette.TEXT_SECONDARY, maxLines = 1))
+            addView(kit.text("Agent 手机操控 · v${MANOE_VERSION}", 11.5f, Palette.TEXT_SECONDARY, maxLines = 1))
         }
         headerPill = kit.pill("已就绪", Palette.EMERALD_BG, Palette.EMERALD, Palette.EMERALD)
         headerBar.addView(brandIcon)

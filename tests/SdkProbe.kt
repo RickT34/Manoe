@@ -1,4 +1,23 @@
 package io.manoe.agent
+
+import io.manoe.agent.core.device.DeviceBackend
+import io.manoe.agent.core.device.DeviceInfoSnapshot
+import io.manoe.agent.core.device.DeviceMeta
+import io.manoe.agent.core.device.TouchStroke
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.sessionCapabilities
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.device.vision.ImageRenderer
+import io.manoe.agent.core.device.vision.PixelImage
+import io.manoe.agent.core.device.vision.Proposal
+import io.manoe.agent.core.device.vision.RenderedFrame
+import io.manoe.agent.core.device.vision.Vision
+import io.manoe.agent.core.json.jObj
+import io.manoe.agent.core.mcp.ApiKeyManager
+import io.manoe.agent.core.mcp.ApiKeyRecord
+import io.manoe.agent.core.mcp.McpHttpServer
+import io.manoe.agent.core.tools.ToolRuntime
 fun main(args: Array<String>) {
     val port = args[0].toInt()
     val token = args[1]
@@ -35,7 +54,7 @@ fun main(args: Array<String>) {
             return RenderedFrame(out.width, out.height, bytes, labels)
         }
     }
-    val engine = McpEngine(backend, renderer, sleeper = {})
+    val engine = ToolRuntime(backend, renderer, sleeper = {})
     val server = McpHttpServer("127.0.0.1", port, keys, engine, { jObj("ok" to true) })
     server.start()
     println("READY " + server.boundPort)

@@ -1,5 +1,12 @@
-package io.manoe.agent
+package io.manoe.agent.core.device.vision
 
+import io.manoe.agent.core.device.CapturedFrame
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.jArr
+import io.manoe.agent.core.json.jArrFromList
+import io.manoe.agent.core.json.jObj
 import java.security.SecureRandom
 import java.util.Base64
 import kotlin.math.abs

@@ -1,5 +1,50 @@
 package io.manoe.agent
 
+import io.manoe.agent.core.device.DeviceProfile
+import io.manoe.agent.core.device.policy.ForegroundCheck
+import io.manoe.agent.core.device.policy.Frame
+import io.manoe.agent.core.device.policy.PendingGesture
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.ReviewChoice
+import io.manoe.agent.core.device.policy.ReviewTarget
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.policy.WIN_ACCESSIBILITY_OVERLAY
+import io.manoe.agent.core.device.policy.WIN_APPLICATION
+import io.manoe.agent.core.device.policy.WIN_INPUT_METHOD
+import io.manoe.agent.core.device.policy.WIN_SYSTEM
+import io.manoe.agent.core.device.policy.WindowGeometry
+import io.manoe.agent.core.device.policy.WindowInfoData
+import io.manoe.agent.core.device.policy.WindowKey
+import io.manoe.agent.core.device.policy.WindowReviews
+import io.manoe.agent.core.device.policy.acceptsNodePackage
+import io.manoe.agent.core.device.policy.acceptsNodeWindow
+import io.manoe.agent.core.device.policy.acceptsWindow
+import io.manoe.agent.core.device.policy.activeWindowUnchanged
+import io.manoe.agent.core.device.policy.evaluateOverlaps
+import io.manoe.agent.core.device.policy.explicitSensitiveDialog
+import io.manoe.agent.core.device.policy.hasAsciiToken
+import io.manoe.agent.core.device.policy.isEscapeKey
+import io.manoe.agent.core.device.policy.isSensitiveInputNode
+import io.manoe.agent.core.device.policy.protectedPackage
+import io.manoe.agent.core.device.policy.replacement
+import io.manoe.agent.core.device.policy.safeDiagnosticPackage
+import io.manoe.agent.core.device.policy.selectFocusedWindow
+import io.manoe.agent.core.device.policy.sensitive
+import io.manoe.agent.core.device.policy.shouldMaskNodeBounds
+import io.manoe.agent.core.device.policy.visibleCapture
+import io.manoe.agent.core.device.policy.visibleCaptureRows
+import io.manoe.agent.core.device.policy.visibleInterior
+import io.manoe.agent.core.device.sessionCapabilities
+import io.manoe.agent.core.diagnostics.traceEvent
+import io.manoe.agent.core.mcp.isSharedIpv4
+import io.manoe.agent.core.mcp.isTunnelAddress
+import io.manoe.agent.core.presentation.HudMode
+import io.manoe.agent.core.presentation.PermissionStatus
+import io.manoe.agent.core.presentation.evaluateTools
+import io.manoe.agent.core.presentation.findHudDodgePosition
+import io.manoe.agent.core.presentation.hudMode
+
 internal fun checkWindowGuards() {
     val ops = setOf("info", "apps", "screenshot", "tree", "tap", "swipe", "input", "key", "open")
     for (sdk in 30..35) check(sessionCapabilities(sdk).toSet() == ops)

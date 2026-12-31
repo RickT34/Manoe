@@ -1,4 +1,4 @@
-package io.manoe.agent
+package io.manoe.agent.access
 
 import android.graphics.PixelFormat
 import android.view.Gravity
@@ -8,6 +8,12 @@ import android.view.WindowManager.LayoutParams as WindowParams
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import io.manoe.agent.Bridge
+import io.manoe.agent.core.device.policy.ReviewChoice
+import io.manoe.agent.core.device.policy.ReviewTarget
+import io.manoe.agent.core.device.policy.WIN_SYSTEM
+import io.manoe.agent.ui.kit.Palette
+import io.manoe.agent.ui.kit.UiKit
 
 internal val reviewTools = mapOf(
     "ui_tree" to "读取页面控件", "find" to "查找控件",

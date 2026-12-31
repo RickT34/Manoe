@@ -1,4 +1,4 @@
-package io.manoe.agent
+package io.manoe.agent.hud
 
 import android.accessibilityservice.AccessibilityService
 import android.animation.ObjectAnimator
@@ -35,6 +35,18 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import io.manoe.agent.core.device.CaptureSequence
+import io.manoe.agent.core.device.HudCaptureWait
+import io.manoe.agent.core.device.VisualEvent
+import io.manoe.agent.core.device.policy.Frame
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.diagnostics.HudPassThroughDebug
+import io.manoe.agent.core.llm.ThoughtSummarizer
+import io.manoe.agent.core.presentation.HudMode
+import io.manoe.agent.core.presentation.findHudDodgePosition
+import io.manoe.agent.core.presentation.hudMode
+import io.manoe.agent.ui.kit.Palette
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.atan2

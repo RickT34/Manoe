@@ -1,4 +1,8 @@
-package io.manoe.agent
+package io.manoe.agent.core.device
+
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.vision.Box
 
 internal fun sessionCapabilities(sdk: Int): List<String> {
     require(sdk >= 30)

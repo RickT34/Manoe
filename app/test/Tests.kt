@@ -1,5 +1,11 @@
 package io.manoe.agent
 
+import io.manoe.agent.core.device.policy.TargetScreen
+import io.manoe.agent.core.device.policy.permits
+import io.manoe.agent.core.device.policy.protectedPackage
+import io.manoe.agent.core.device.policy.replacement
+import io.manoe.agent.core.device.policy.sensitive
+
 fun main() {
     checkWindowGuards()
     checkStandaloneMcp()

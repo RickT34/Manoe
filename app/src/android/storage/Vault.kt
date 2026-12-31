@@ -1,9 +1,18 @@
-package io.manoe.agent
+package io.manoe.agent.storage
 
 import android.content.Context
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.json.JArr
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.JsonCodec
+import io.manoe.agent.core.llm.LlmProfileStore
+import io.manoe.agent.core.mcp.ApiKeyRecord
+import io.manoe.agent.core.mcp.ServerConfig
+import io.manoe.agent.core.task.TaskHistoryStore
+import io.manoe.agent.core.task.TaskRecord
 import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher

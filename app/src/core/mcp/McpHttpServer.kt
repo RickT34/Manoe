@@ -1,5 +1,8 @@
-package io.manoe.agent
+package io.manoe.agent.core.mcp
 
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.JsonCodec
+import io.manoe.agent.core.tools.ToolRuntime
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -11,16 +14,16 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadFactory
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.ThreadFactory
 import java.util.concurrent.atomic.AtomicBoolean
 
 internal class McpHttpServer(
     private val bindHost: String,
     private val port: Int,
     private val keys: ApiKeyManager,
-    private val engine: McpEngine,
+    private val engine: ToolRuntime,
     private val healthSupplier: () -> JObj,
     private val onCallLog: (McpCallLog) -> Unit = {}
 ) {
@@ -70,7 +73,7 @@ internal class McpHttpServer(
         }
     }
 
-    private val sessions = LinkedHashMap<String, Pair<String, McpEngine.Session>>(16, 0.75f, true)
+    private val sessions = LinkedHashMap<String, Pair<String, McpSession>>(16, 0.75f, true)
 
     fun stop() {
         if (!running.compareAndSet(true, false)) return
@@ -170,7 +173,7 @@ internal class McpHttpServer(
 
                 val sid = req.headers["mcp-session-id"]
                 val session = synchronized(sessions) {
-                    if (sid == null) engine.Session() else sessions[sid]?.takeIf { it.first == keyRecord.id }?.second
+                    if (sid == null) McpSession(engine) else sessions[sid]?.takeIf { it.first == keyRecord.id }?.second
                 }
                 if (session == null) {
                     writeResponse(output, 404, "Not Found", "application/json", """{"error":"unknown_session"}""", keepAlive = keepAlive)
@@ -184,7 +187,7 @@ internal class McpHttpServer(
                     continue
                 }
                 val started = System.currentTimeMillis()
-                val (responseJson, opName, ok) = engine.handleJsonRpc(req.body, cancelled = { !running.get() }, session = session)
+                val (responseJson, opName, ok) = JsonRpcHandler(engine).handleJsonRpc(req.body, cancelled = { !running.get() }, session = session)
                 val headers = if (opName == "initialize" && ok && responseJson != null) {
                     val id = java.util.UUID.randomUUID().toString()
                     synchronized(sessions) {

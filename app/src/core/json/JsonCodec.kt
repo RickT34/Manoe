@@ -1,4 +1,4 @@
-package io.manoe.agent
+package io.manoe.agent.core.json
 
 internal class JsonSyntaxError(message: String) : IllegalArgumentException(message)
 

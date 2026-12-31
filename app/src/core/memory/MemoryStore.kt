@@ -1,5 +1,10 @@
-package io.manoe.agent
+package io.manoe.agent.core.memory
 
+import io.manoe.agent.core.json.JArr
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.JsonCodec
+import io.manoe.agent.core.json.jArrFromList
+import io.manoe.agent.core.json.jObj
 import java.time.LocalDate
 import java.time.format.DateTimeParseException
 import java.util.UUID

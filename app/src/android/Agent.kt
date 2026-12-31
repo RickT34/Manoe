@@ -14,12 +14,49 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import io.manoe.agent.access.AndroidDevice
+import io.manoe.agent.access.AndroidDeviceBackend
+import io.manoe.agent.access.AndroidRenderer
+import io.manoe.agent.access.WindowReview
+import io.manoe.agent.core.MANOE_VERSION
+import io.manoe.agent.core.device.VisualEvent
+import io.manoe.agent.core.device.policy.PendingGesture
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.ReviewChoice
+import io.manoe.agent.core.device.policy.ReviewTarget
+import io.manoe.agent.core.device.policy.SecurityPolicy
+import io.manoe.agent.core.device.policy.WindowReviews
+import io.manoe.agent.core.diagnostics.DebugBundleStats
+import io.manoe.agent.core.diagnostics.DebugTraceEnv
+import io.manoe.agent.core.diagnostics.DebugTraceStore
+import io.manoe.agent.core.diagnostics.traceEvent
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.jObj
+import io.manoe.agent.core.llm.LlmConfig
+import io.manoe.agent.core.llm.LlmProfile
+import io.manoe.agent.core.llm.LlmProfileStore
+import io.manoe.agent.core.mcp.ApiKeyManager
+import io.manoe.agent.core.mcp.ApiKeyRecord
+import io.manoe.agent.core.mcp.McpCallLog
+import io.manoe.agent.core.mcp.McpHttpServer
+import io.manoe.agent.core.mcp.ServerConfig
+import io.manoe.agent.core.mcp.isTunnelAddress
+import io.manoe.agent.core.memory.MemoryStore
+import io.manoe.agent.core.runner.HarnessRunResult
+import io.manoe.agent.core.runner.MiniHarness
+import io.manoe.agent.core.task.HarnessStepEntry
+import io.manoe.agent.core.task.TaskHistoryStore
+import io.manoe.agent.core.task.TaskRecord
+import io.manoe.agent.core.task.TaskTurn
+import io.manoe.agent.core.tools.ToolRuntime
+import io.manoe.agent.runtime.MemoryController
+import io.manoe.agent.storage.Vault
 import java.io.File
 import java.io.OutputStream
 import java.net.Inet4Address
 import java.net.NetworkInterface
-import java.util.concurrent.Executors
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 
 internal const val CHANNEL = "mcp_server"
 internal const val NOTICE = 42
@@ -141,7 +178,7 @@ class Agent : Application() {
         private set
     internal val memoryController by lazy { MemoryController(memory, ioWriter, handler) }
     private val memory by lazy { MemoryStore(vault::loadMemory, vault::saveMemory) }
-    internal lateinit var mcpEngine: McpEngine
+    internal lateinit var toolRuntime: ToolRuntime
         private set
 
     private val callLogsLock = Any()
@@ -222,7 +259,7 @@ class Agent : Application() {
             }
         }
 
-        mcpEngine = McpEngine(
+        toolRuntime = ToolRuntime(
             backend = AndroidDeviceBackend(this),
             renderer = AndroidRenderer(),
             memory = memory.apply {
@@ -580,12 +617,12 @@ class Agent : Application() {
             bindHost = config.bindHost,
             port = config.port,
             keys = keyManager,
-            engine = mcpEngine,
+            engine = toolRuntime,
             healthSupplier = {
                 jObj(
                     "ok" to true,
                     "server" to "manoe-standalone",
-                    "version" to McpEngine.VERSION,
+                    "version" to MANOE_VERSION,
                     "accessibility_ready" to (bridge != null),
                     "policy" to policy.wire
                 )
@@ -601,7 +638,7 @@ class Agent : Application() {
         }
         httpServer = srv
         bridge?.newSession()
-        mcpEngine.clearSnapshots()
+        toolRuntime.device.clearSnapshots()
         if (!fromAuto) setDesiredActive(true)
         runCatching { startForegroundService(Intent(this, ServerService::class.java)) }
             .onFailure { nm.notify(NOTICE, buildNotification()) }
@@ -619,7 +656,7 @@ class Agent : Application() {
         val srv = httpServer
         httpServer = null
         srv?.stop()
-        mcpEngine.clearSnapshots()
+        toolRuntime.device.clearSnapshots()
         stopping = outstanding != null
         if (!stopping) {
             runCatching { stopService(Intent(this, ServerService::class.java)) }
@@ -676,7 +713,7 @@ class Agent : Application() {
     private fun buildDebugTraceEnv(): DebugTraceEnv {
         val appVer = runCatching {
             packageManager.getPackageInfo(packageName, 0).versionName
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: McpEngine.VERSION
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: MANOE_VERSION
         val screen = runCatching { device.geometry(this, packageName) }.getOrNull()
         val cfg = llmConfig
         return DebugTraceEnv(
@@ -804,7 +841,7 @@ class Agent : Application() {
         val reviews = WindowReviews()
         lateinit var harness: MiniHarness
         harness = MiniHarness(
-            engine = mcpEngine,
+            engine = toolRuntime,
             config = llmConfig,
             reviewTool = { name, args, call ->
                 val service = bridge

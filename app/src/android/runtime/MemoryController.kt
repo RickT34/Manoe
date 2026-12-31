@@ -1,6 +1,7 @@
-package io.manoe.agent
+package io.manoe.agent.runtime
 
 import android.os.Handler
+import io.manoe.agent.core.memory.MemoryStore
 import java.util.concurrent.Executor
 
 internal class MemoryController(

@@ -1,4 +1,4 @@
-package io.manoe.agent
+package io.manoe.agent.ui.memory
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -14,6 +14,13 @@ import android.widget.LinearLayout
 import android.widget.LinearLayout.LayoutParams
 import android.widget.ScrollView
 import android.widget.Toast
+import io.manoe.agent.Agent
+import io.manoe.agent.core.memory.MemoryError
+import io.manoe.agent.core.memory.MemoryNote
+import io.manoe.agent.core.memory.MemoryStore
+import io.manoe.agent.runtime.MemoryController
+import io.manoe.agent.ui.kit.Palette
+import io.manoe.agent.ui.kit.UiKit
 import java.time.LocalDate
 
 internal class MemoryPage(private val host: Activity, private val kit: UiKit, private val controller: MemoryController) {

@@ -1,42 +1,23 @@
-package io.manoe.agent
+package io.manoe.agent.ui.models
 
-import android.Manifest
-import android.animation.ObjectAnimator
-import android.animation.ValueAnimator
-import android.app.Activity
-import android.app.AlertDialog
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Intent
-import android.content.pm.PackageManager
-import android.graphics.Typeface
 import android.net.Uri
-import android.os.Build
-import android.os.Bundle
-import android.os.Environment
-import android.os.PowerManager
-import android.provider.Settings
-import java.io.File
-import android.text.Editable
+import android.app.AlertDialog
 import android.text.InputType
-import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
-import android.view.WindowInsets
 import android.view.WindowManager
 import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
-import android.widget.ImageView
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.TextView
 import android.widget.Toast
-import java.text.SimpleDateFormat
-import java.time.LocalDate
-import java.util.Date
-import java.util.Locale
+import io.manoe.agent.Dashboard
+import io.manoe.agent.core.llm.LlmConfig
+import io.manoe.agent.core.llm.LlmProfile
+import io.manoe.agent.core.llm.LlmProtocol
+import io.manoe.agent.core.llm.LlmProvider
+import io.manoe.agent.core.llm.ModelContextResolver
+import io.manoe.agent.ui.kit.Palette
 
 private fun Dashboard.editSystemPrompt(prompt: String, vision: Boolean, applyPrompt: (String) -> Unit) {
     val builtin = LlmConfig(vision = vision).defaultSystemPrompt()

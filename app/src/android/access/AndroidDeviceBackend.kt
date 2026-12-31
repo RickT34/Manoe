@@ -1,4 +1,4 @@
-package io.manoe.agent
+package io.manoe.agent.access
 
 import android.content.Context
 import android.graphics.Point
@@ -6,6 +6,14 @@ import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.SystemClock
 import android.view.Display
+import io.manoe.agent.Agent
+import io.manoe.agent.Bridge
+import io.manoe.agent.core.device.DeviceBackend
+import io.manoe.agent.core.device.DeviceMeta
+import io.manoe.agent.core.device.DeviceProfile
+import io.manoe.agent.core.device.TouchStroke
+import io.manoe.agent.core.device.policy.Rejected
+import io.manoe.agent.core.device.policy.TargetScreen
 
 internal class AndroidDevice {
     val profile = DeviceProfile(Build.MODEL, Build.VERSION.SDK_INT, Build.MANUFACTURER, Build.BRAND)

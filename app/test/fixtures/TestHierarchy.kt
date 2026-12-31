@@ -1,5 +1,10 @@
 package io.manoe.agent
 
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.device.vision.ParsedHierarchy
+import io.manoe.agent.core.device.vision.UiEngineError
+import io.manoe.agent.core.device.vision.UiNode
+
 internal object TestHierarchy {
     private val REDACT_ATTRS = listOf("text", "content-desc", "hint", "hintText", "description", "value")
     fun parseBounds(raw: String?): Box {

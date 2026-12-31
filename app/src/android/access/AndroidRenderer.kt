@@ -1,10 +1,17 @@
-package io.manoe.agent
+package io.manoe.agent.access
 
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.Typeface
+import io.manoe.agent.core.device.vision.AnnotatedLabel
+import io.manoe.agent.core.device.vision.Box
+import io.manoe.agent.core.device.vision.ImageRenderer
+import io.manoe.agent.core.device.vision.PixelImage
+import io.manoe.agent.core.device.vision.Proposal
+import io.manoe.agent.core.device.vision.RenderedFrame
+import io.manoe.agent.core.device.vision.Vision
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.min

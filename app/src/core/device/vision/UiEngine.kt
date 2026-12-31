@@ -1,5 +1,11 @@
-package io.manoe.agent
+package io.manoe.agent.core.device.vision
 
+import io.manoe.agent.core.json.JArr
+import io.manoe.agent.core.json.JObj
+import io.manoe.agent.core.json.JsonCodec
+import io.manoe.agent.core.json.jArr
+import io.manoe.agent.core.json.jArrFromList
+import io.manoe.agent.core.json.jObj
 import java.security.MessageDigest
 
 internal class UiEngineError(val code: String, message: String = code) : Exception(message)
