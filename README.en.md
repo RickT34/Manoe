@@ -153,7 +153,7 @@ The built-in agent and external MCP clients share five tools including `device`,
 ```text
 Manoe/
 ├── app/                     # Pure-Kotlin standalone Android app (~2.8 MB APK, zero runtime deps)
-│   ├── src/                 # MiniHarness, HarnessAct, McpEngine, McpHttpServer, UiEngine, Vision, AndroidRenderer, Bridge, Policy, WindowReview, DeviceProfile, OverlayHud, TaskHistory, DebugTrace, Vault, Dashboard
+│   ├── src/                 # MiniHarness, ToolSession, DeviceExecutor, McpHttpServer, UiEngine, Vision, AndroidRenderer, Bridge, Policy, WindowReview, DeviceProfile, OverlayHud, TaskHistory, DebugTrace, Vault, Dashboard
 │   ├── test/                # Kotlin JVM + loopback HTTP + SSE MiniHarness integration tests
 │   ├── build.sh             # Single-command test, compile, dex, and v3 sign (app/build/manoe.apk)
 │   └── toolchain.lock       # SHA-256 pinned Kotlin 2.1.21 and Android Build Tools

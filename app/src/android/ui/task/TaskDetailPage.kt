@@ -9,6 +9,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import io.manoe.agent.Dashboard
+import io.manoe.agent.access.box
 import io.manoe.agent.core.llm.LlmConfig
 import io.manoe.agent.core.llm.ModelContextResolver
 import io.manoe.agent.core.presentation.PermissionStatus

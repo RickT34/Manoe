@@ -8,10 +8,14 @@ import android.widget.LinearLayout
 import android.widget.Toast
 import io.manoe.agent.Agent
 import io.manoe.agent.Dashboard
+import io.manoe.agent.access.box
 import io.manoe.agent.core.mcp.ApiKeyRecord
 import io.manoe.agent.core.mcp.McpCallLog
 import io.manoe.agent.core.mcp.ServerConfig
 import io.manoe.agent.core.presentation.PermissionStatus
+import io.manoe.agent.runtime.buildAgentConfigPrompt
+import io.manoe.agent.runtime.lanAddresses
+import io.manoe.agent.runtime.loopbackUrl
 import io.manoe.agent.ui.kit.Palette
 import java.util.Date
 

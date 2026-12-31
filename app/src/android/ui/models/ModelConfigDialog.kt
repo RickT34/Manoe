@@ -1,7 +1,7 @@
 package io.manoe.agent.ui.models
 
-import android.net.Uri
 import android.app.AlertDialog
+import android.net.Uri
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -12,6 +12,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Toast
 import io.manoe.agent.Dashboard
+import io.manoe.agent.access.box
 import io.manoe.agent.core.llm.LlmConfig
 import io.manoe.agent.core.llm.LlmProfile
 import io.manoe.agent.core.llm.LlmProtocol

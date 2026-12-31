@@ -16,7 +16,7 @@
   │             │                       ForegroundService 保活       │
   │             └───────────────┬───────────────────┘               │
   │                             ▼                                   │
-  │           HarnessAct + McpEngine（MCP 执行内核）                 │
+  │           ToolSession + DeviceExecutor（MCP 执行内核）                 │
   │       device / app / act / ask_user / memory · 观察重试         │
   │                ┌────────────┼────────────┐                      │
   │                ▼            ▼            ▼                      │
@@ -34,7 +34,7 @@
 
 ## 适配新机型
 
-`McpEngine` 通过 `DeviceBackend.kt` 中的接口访问手机。Android 进程内直接传递 `TargetScreen`、`DeviceInfoSnapshot` 和 `CapturedFrame`。MCP 请求和响应的 JSON 转换留在协议层。
+`DeviceExecutor` 通过 `DeviceBackend.kt` 中的接口访问手机。Android 进程内直接传递 `TargetScreen`、`DeviceInfoSnapshot` 和 `CapturedFrame`。MCP 请求和响应的 JSON 转换留在协议层。
 
 - **设备配置**放在 `DeviceProfile.kt`。系统版本决定截屏模式，Android 11–13 走默认显示屏，Android 14+ 走窗口。厂商和品牌仅用于权限提示，未知品牌使用通用提示。新增差异时先确认 Android 版本和实际能力是否足以区分，再添加有实机依据的机型规则。
 - **Android 调用**由 `AndroidDeviceBackend.kt` 绑定当前无障碍服务、截止时间和取消检查。`AndroidDevice.geometry` 每次读取默认显示屏的实际尺寸和旋转方向。旋转或折叠后需要重新观察，旧坐标在派发前由 `Bridge` 复核。当前仅支持默认显示屏。
@@ -44,7 +44,7 @@
 
 ## 为什么把 MCP 作为内核？
 
-1. **内置与外部调用**。外部 MCP 客户端与内置 MiniHarness 共用 `device`、`app`、`act`、`memory` 和人工接管工具 `ask_user`。HarnessAct 将每步操作交给 McpEngine，沿用窗口审查、快照校验和停止检查。
+1. **内置与外部调用**。外部 MCP 客户端与内置 MiniHarness 共用 `device`、`app`、`act`、`memory` 和人工接管工具 `ask_user`。ToolSession 将每步操作经 ToolRuntime 交给 DeviceExecutor，沿用窗口审查、快照校验和停止检查。
    - 先用 `app({"action":"open","name":"QQ"})` 打开应用，确认前台后调用 `act({"steps":[{"tap":"PigBot"}]})`。步骤支持 tap、hold、double、drag、parallel、type、swipe、key、find、wait。每批最多 20 步，失败立即中止。`completed` 为已完成步骤数，`failed_step` 从 1 开始。观察失败时检查 `observation_error`，勿重放已执行动作。
    - 默认自动返回截图和可用控件，关闭视觉时只返回控件树。用 `{"steps":[]}` 重新观察。可选 `observe.mode` 为 auto、screen、ui、none，视觉模式统一使用 standard（最长边 1280 像素，JPEG 质量 80），默认显示标尺。全屏或裁剪区域内可操作控件不超过 2 个时自动标注。annotate 和 ruler 可单独覆盖默认行为。批次内可连续执行手势，使用批次起始时的全图坐标，每次派发前校验前台及屏幕几何。裁剪返回的刻度、控件中心和标注框使用全图坐标。刻度只绘制在返回的位图上。
    - `act` 只按最后一步确定默认延时，随后读取一次截图或控件树。末尾的整数 `wait`（0 到 60000 毫秒）覆盖默认值。空步骤、查找、裁剪和可恢复错误立即观察。详见[工具参考](mcp-tools.md)。短暂窗口切换时仅重试观察，权限拦截立即返回。

@@ -25,19 +25,23 @@ done < toolchain.lock
 stdlib="$cache/kotlin-stdlib-2.1.21.jar"
 sdk=""
 sources() { find "$@" -name '*.kt' -type f | LC_ALL=C sort; }
-mapfile -t core < <(sources src/core)
+core=()
+while IFS= read -r path; do core+=("$path"); done < <(sources src/core)
+bash check-packages.sh "${core[@]}"
 compile() {
     java -Xmx768m -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
         -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib${sdk:-}" "$@"
 }
 case "${1:-all}" in
     probe)
-        mapfile -t fixtures < <(sources test/fixtures)
+        fixtures=()
+        while IFS= read -r path; do fixtures+=("$path"); done < <(sources test/fixtures)
         compile "${core[@]}" "${fixtures[@]}" ../tests/SdkProbe.kt -d "${2:?probe output path required}"
         cp "$stdlib" "$(dirname "$2")/stdlib.jar"
         exit 0 ;;
     test|all)
-        mapfile -t tests < <(sources test)
+        tests=()
+        while IFS= read -r path; do tests+=("$path"); done < <(sources test)
         compile "${core[@]}" "${tests[@]}" -d "$out/tests.jar"
         java -cp "$out/tests.jar:$stdlib" io.manoe.agent.TestsKt
         if [[ ${1:-all} == test ]]; then exit 0; fi ;;
@@ -53,7 +57,8 @@ if [[ -z ${AAPT2:-} && $(uname -m) == x86_64 ]]; then
     AAPT2="$out/aapt2"
 fi
 aapt="${AAPT2:-/usr/lib/android-sdk/build-tools/debian/aapt2}"
-mapfile -t platform < <(sources src/android)
+platform=()
+while IFS= read -r path; do platform+=("$path"); done < <(sources src/android)
 sdk=":$out/android.jar"
 compile "${core[@]}" "${platform[@]}" -d "$out/app.jar"
 java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 30 \

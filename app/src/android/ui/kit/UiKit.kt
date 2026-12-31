@@ -17,6 +17,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import io.manoe.agent.access.box
 
 /** Precision Dark Workbench design system — pure Android SDK Views, zero external dependencies. */
 internal object Palette {

@@ -1,5 +1,5 @@
 """End-to-end Streamable HTTP interoperability test using the official MCP Python SDK
-against the compiled Kotlin McpHttpServer and McpEngine in app/src/."""
+against the compiled Kotlin McpHttpServer and DeviceExecutor in app/src/."""
 
 import asyncio
 import pathlib

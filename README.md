@@ -153,7 +153,7 @@
 ```text
 Manoe/
 ├── app/                     # 纯 Kotlin 独立安卓 App（零第三方运行时依赖，~2.8 MB APK）
-│   ├── src/                 # MiniHarness / HarnessAct / McpEngine / McpHttpServer / UiEngine / Vision / AndroidRenderer / Bridge / Policy / WindowReview / DeviceProfile / OverlayHud / TaskHistory / DebugTrace / Vault / Dashboard
+│   ├── src/                 # MiniHarness / ToolSession / DeviceExecutor / McpHttpServer / UiEngine / Vision / AndroidRenderer / Bridge / Policy / WindowReview / DeviceProfile / OverlayHud / TaskHistory / DebugTrace / Vault / Dashboard
 │   ├── test/                # Kotlin JVM + 本地 HTTP + SSE MiniHarness 集成测试
 │   ├── build.sh             # 一键测试、编译、dex 与 v3 签名（产物 app/build/manoe.apk）
 │   └── toolchain.lock       # SHA-256 锁定的 Kotlin 2.1.21 与 Android Build Tools

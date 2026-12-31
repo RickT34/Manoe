@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import io.manoe.agent.runtime.buildNotification
 
 class ServerService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
