@@ -139,6 +139,8 @@ class Agent : Application() {
         private set
     internal lateinit var debugTraces: DebugTraceStore
         private set
+    internal val memoryController by lazy { MemoryController(memory, ioWriter, handler) }
+    private val memory by lazy { MemoryStore(vault::loadMemory, vault::saveMemory) }
     internal lateinit var mcpEngine: McpEngine
         private set
 
@@ -223,7 +225,7 @@ class Agent : Application() {
         mcpEngine = McpEngine(
             backend = AndroidDeviceBackend(this),
             renderer = AndroidRenderer(),
-            memory = MemoryStore(vault::loadMemory, vault::saveMemory).apply {
+            memory = memory.apply {
                 onChanged = { handler.post { changed?.invoke() } }
             },
             onVisualEvent = ::onVisualEvent
@@ -660,12 +662,6 @@ class Agent : Application() {
         bridge?.hud?.dismissResult(id)
     }
 
-    internal fun <T> memoryWork(work: (MemoryStore) -> T, done: (Result<T>) -> Unit) {
-        ioWriter.execute {
-            val result = runCatching { work(mcpEngine.memory) }
-            handler.post { done(result) }
-        }
-    }
 
     internal fun deleteTaskRecords(ids: Set<String>): Int {
         val deleted = taskHistory.deleteAll(ids)

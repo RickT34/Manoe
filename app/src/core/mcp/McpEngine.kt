@@ -318,8 +318,8 @@ internal class McpEngine(
         if (name == "memory") {
             if (cancelled() || Thread.currentThread().isInterrupted) return toolErrorResult("cancelled", "Cancelled")
             return try {
-                wrapDataResult(memory.execute(args))
-            } catch (e: McpToolError) {
+                wrapDataResult(MemoryTool(memory).execute(args))
+            } catch (e: MemoryError) {
                 toolErrorResult(e.code, e.message ?: e.code)
             } catch (e: IllegalArgumentException) {
                 toolErrorResult("invalid_arguments", e.message ?: "Invalid memory arguments")

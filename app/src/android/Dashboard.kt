@@ -403,7 +403,7 @@ class Dashboard : Activity() {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         }
         buildTaskPage()
-        memoryPage = MemoryPage(this, kit, agent)
+        memoryPage = MemoryPage(this, kit, agent.memoryController)
         connectColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
@@ -868,7 +868,7 @@ class Dashboard : Activity() {
             agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
             keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
-            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.mcpEngine.memory.version,
+            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.memoryController.version,
             if (activeTab == Tab.MEMORY) LocalDate.now() else null
         ).joinToString("|")
         if (!force && stamp == lastRenderStamp) return

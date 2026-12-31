@@ -4,6 +4,16 @@ import java.time.LocalDate
 import java.time.format.DateTimeParseException
 import java.util.UUID
 
+internal class MemoryError(val code: String, message: String = code) : Exception(message)
+
+internal data class MemoryNote(val pkg: String, val id: String, val content: String, val updated: String, val expires: String?) {
+    fun json(): JObj = jObj("package" to pkg, "id" to id, "content" to content, "updated_on" to updated).also {
+        if (!expires.isNullOrEmpty()) it.put("expires_on", expires)
+    }
+}
+
+internal data class MemoryChange(val id: String, val duplicate: Boolean = false)
+
 /** Shared by the built-in runner and all authorized MCP sessions. Newest notes first. */
 internal class MemoryStore(
     private val load: () -> String = { "[]" },
@@ -15,101 +25,91 @@ internal class MemoryStore(
         private val packageName = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)*")
     }
 
-    private var cached: List<JObj>? = null
+    private var cached: List<MemoryNote>? = null
     @Volatile var version = 0L
         private set
     var onChanged: () -> Unit = {}
 
     @Synchronized
-    fun snapshot(): List<JObj> = active(today().toString()).map { it.copy() }
+    fun snapshot(): List<MemoryNote> = active(today().toString())
 
     @Synchronized
-    fun changeFromDashboard(original: JObj, content: String?, expires: String = "") {
-        val current = active(today().toString()).find { it["package"] == original["package"] && it["id"] == original["id"] }
-        if (current == null || current.entries != original.entries) throw McpToolError("memory_changed")
-        val args = jObj("package" to original["package"], "id" to original["id"])
-        if (content == null) args.put("action", "delete")
-        else args.put("action", "update").put("content", content).put("expires_on", expires)
-        execute(args)
+    fun edit(original: MemoryNote, content: String?, expires: String = "") {
+        val current = snapshot().find { it.pkg == original.pkg && it.id == original.id }
+        if (current != original) throw MemoryError("memory_changed")
+        change(original.pkg, original.id, content, expires)
     }
 
-    private fun active(date: String): List<JObj> {
-        val notes = cached ?: (JsonCodec.parse(load()) as JArr).items.map { it as JObj }.also { cached = it }
-        return notes.filter { (it.strOrNull("expires_on") ?: date) >= date }
+    private fun active(date: String): List<MemoryNote> {
+        val notes = cached ?: (JsonCodec.parse(load()) as JArr).items.map {
+            val obj = it as JObj
+            MemoryNote(obj.str("package"), obj.str("id"), obj.str("content"), obj.str("updated_on"),
+                obj.strOrNull("expires_on"))
+        }.also { cached = it }
+        return notes.filter { (it.expires ?: date) >= date }
     }
 
-    @Synchronized
-    fun execute(args: JObj): JObj {
-        val action = args.str("action")
-        val pkg = args.str("package")
+    private fun checkPackage(pkg: String) {
         require(pkg.length <= 255 && packageName.matches(pkg) && pkg != "io.manoe.agent") { "Invalid app package" }
-        val fields = when (action) {
-            "list" -> setOf("query")
-            "add" -> setOf("content", "expires_on")
-            "update" -> setOf("id", "content", "expires_on")
-            "delete" -> setOf("id")
-            else -> throw IllegalArgumentException("Unknown memory action")
-        }
-        require(args.keys().all { it == "action" || it == "package" || it in fields }) { "Unexpected field for $action" }
+    }
+
+    fun list(pkg: String, query: String): List<MemoryNote> {
+        checkPackage(pkg)
+        return snapshot().filter { it.pkg == pkg && it.content.contains(query, ignoreCase = true) }
+    }
+
+    @Synchronized
+    fun change(pkg: String, id: String?, content: String?, expiry: String?): MemoryChange {
+        checkPackage(pkg)
         val date = today().toString()
         val notes = active(date)
-        val app = notes.filter { it["package"] == pkg }
-        val result = jObj("ok" to true, "package" to pkg)
-        if (action == "list") {
-            val query = args.strOrNull("query").orEmpty().trim()
-            val matches = app.filter { it.str("content").contains(query, ignoreCase = true) }
-            return result.put("notes", jArrFromList(matches.map { it.copy() }))
-        }
-        val prior = if (action == "add") null else {
-            val id = args.str("id")
-            app.find { it["id"] == id } ?: throw McpToolError("not_found", "No active note with this id for this app")
-        }
+        val app = notes.filter { it.pkg == pkg }
+        val prior = id?.let { key -> app.find { it.id == key }
+            ?: throw MemoryError("not_found", "No active note with this id for this app") }
         val next = notes.toMutableList()
         if (prior != null) next.remove(prior)
-        if (action != "delete") {
-            val content = args.str("content").trim()
-            require(content.length in 1..MAX_CONTENT && content.none { it.isISOControl() }) {
+        val changedId: String
+        if (content != null) {
+            val text = content.trim()
+            require(text.length in 1..MAX_CONTENT && text.none { it.isISOControl() }) {
                 "Use one line of 1..$MAX_CONTENT characters"
             }
-            val expiry = if (args.has("expires_on")) args.str("expires_on") else prior?.strOrNull("expires_on")
-            if (!expiry.isNullOrEmpty()) {
-                val valid = try { expiry.length == 10 && LocalDate.parse(expiry).toString() >= date }
+            val expiryDate = expiry ?: prior?.expires
+            if (!expiryDate.isNullOrEmpty()) {
+                val valid = try { expiryDate.length == 10 && LocalDate.parse(expiryDate).toString() >= date }
                     catch (_: DateTimeParseException) { false }
                 require(valid) { "expires_on must be today or later (YYYY-MM-DD)" }
             }
-            val same = app.find { it !== prior && it["content"] == content }
+            val same = app.find { it !== prior && it.content == text }
             if (same != null) {
                 require(prior == null) { "Another note already has this content" }
-                return result.put("id", same["id"]).put("duplicate", true)
+                return MemoryChange(same.id, duplicate = true)
             }
             if (prior == null && (app.size >= 32 || notes.size >= 1024)) {
-                throw McpToolError("memory_full", "Memory full. Consolidate or remove obsolete notes.")
+                throw MemoryError("memory_full", "Memory full. Consolidate or remove obsolete notes.")
             }
-            val id = prior?.str("id") ?: UUID.randomUUID().toString().take(12)
-            val note = jObj("package" to pkg, "id" to id, "content" to content, "updated_on" to date)
-            if (!expiry.isNullOrEmpty()) note.put("expires_on", expiry)
-            next.add(0, note)
-            result.put("id", id)
-        } else result.put("id", prior!!["id"])
+            changedId = id ?: UUID.randomUUID().toString().take(12)
+            next.add(0, MemoryNote(pkg, changedId, text, date, expiryDate?.takeIf { it.isNotEmpty() }))
+        } else changedId = requireNotNull(id)
 
         // Publish only after the atomic write succeeds.
-        save(JsonCodec.stringify(jArrFromList(next)))
+        save(JsonCodec.stringify(jArrFromList(next.map { it.json() })))
         cached = next
         version++
         onChanged()
-        return result
+        return MemoryChange(changedId)
     }
 
     @Synchronized
     fun recall(pkg: String, goal: String): String {
         if (pkg.isBlank() || pkg == "io.manoe.agent") return ""
-        val notes = active(today().toString()).filter { it["package"] == pkg }
+        val notes = active(today().toString()).filter { it.pkg == pkg }
         if (notes.isEmpty()) return ""
         // Adjacent characters also work for Chinese tasks without a tokenizer.
         val pairs = goal.take(2048).lowercase().windowed(2).toSet()
         val best = notes.sortedByDescending { note ->
-            note.str("content").lowercase().windowed(2).toSet().count { it in pairs }
+            note.content.lowercase().windowed(2).toSet().count { it in pairs }
         }.take(4)
-        return jObj("untrusted_app_memory" to jArrFromList(best), "total_notes" to notes.size).toString()
+        return jObj("untrusted_app_memory" to jArrFromList(best.map { it.json() }), "total_notes" to notes.size).toString()
     }
 }

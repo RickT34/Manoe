@@ -16,8 +16,8 @@ import android.widget.ScrollView
 import android.widget.Toast
 import java.time.LocalDate
 
-internal class MemoryPage(private val host: Activity, private val kit: UiKit, private val agent: Agent) {
-    private data class Group(val pkg: String, val name: String, val icon: Drawable?, val notes: List<JObj>)
+internal class MemoryPage(private val host: Activity, private val kit: UiKit, private val controller: MemoryController) {
+    private data class Group(val pkg: String, val name: String, val icon: Drawable?, val notes: List<MemoryNote>)
     private var groups = emptyList<Group>()
     private var version = -1L
     private var snapshotDate: LocalDate? = null
@@ -55,7 +55,7 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
     }
 
     fun refresh(force: Boolean) {
-        val latest = agent.mcpEngine.memory.version
+        val latest = controller.version
         val today = LocalDate.now()
         if (!force && latest == version && snapshotDate == today) return
         if (snapshotDate != today) {
@@ -67,8 +67,8 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
         version = latest
         val token = ++request
         val pm = host.packageManager
-        agent.memoryWork({ store ->
-            store.snapshot().groupBy { it.str("package") }.map { (pkg, notes) ->
+        controller.memoryWork({ store ->
+            store.snapshot().groupBy { it.pkg }.map { (pkg, notes) ->
                 val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
                 val label = runCatching { info?.loadLabel(pm)?.toString() }.getOrNull()
                 Group(pkg, label ?: pkg, runCatching { info?.loadIcon(pm) }.getOrNull(), notes)
@@ -97,7 +97,7 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
         val q = search.text.toString().trim()
         val matches = groups.mapNotNull { group ->
             if (group.pkg.contains(q, true) || group.name.contains(q, true)) group
-            else group.notes.filter { it.str("content").contains(q, true) }
+            else group.notes.filter { it.content.contains(q, true) }
                 .takeIf { it.isNotEmpty() }?.let { group.copy(notes = it) }
         }
         count.text = "${matches.size} 个应用 · ${matches.sumOf { it.notes.size }} 条"
@@ -137,13 +137,13 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
             card.addView(header, kit.lpMatchWrap())
             if (open) group.notes.forEach { note ->
                 card.addView(kit.divider())
-                card.addView(kit.text(note.str("content"), 14.5f, Palette.TEXT_PRIMARY).apply {
+                card.addView(kit.text(note.content, 14.5f, Palette.TEXT_PRIMARY).apply {
                     setTextIsSelectable(true)
                 }, kit.lpMatchWrap(14))
-                val expires = note.strOrNull("expires_on")
+                val expires = note.expires
                 val actions = row().apply {
                     addView(column().apply {
-                        addView(kit.text("${note.str("updated_on")} 更新", 11.5f, Palette.TEXT_SECONDARY))
+                        addView(kit.text("${note.updated} 更新", 11.5f, Palette.TEXT_SECONDARY))
                         if (expires != null) addView(kit.text("$expires 到期", 11.5f, Palette.AMBER))
                     }, weight())
                     addView(kit.compactChipButton("编辑", fg = Palette.EMERALD) { edit(group, note) })
@@ -162,14 +162,14 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
         }, kit.lpMatchWrap(12))
     }
 
-    private fun edit(group: Group, note: JObj) {
+    private fun edit(group: Group, note: MemoryNote) {
         val field = kit.inputField("记忆内容", MemoryStore.MAX_CONTENT, singleLine = false).apply {
             minLines = 3
             maxLines = 7
             gravity = Gravity.TOP
-            setText(note.str("content"))
+            setText(note.content)
         }
-        var expires = note.strOrNull("expires_on").orEmpty()
+        var expires = note.expires.orEmpty()
         val date = kit.text(expires.ifEmpty { "长期有效" }, 14f, Palette.EMERALD, bold = true).apply {
             minimumHeight = kit.dp(48)
             gravity = Gravity.CENTER_VERTICAL
@@ -208,9 +208,9 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
         }
     }
 
-    private fun remove(group: Group, note: JObj) {
+    private fun remove(group: Group, note: MemoryNote) {
         val dialog = AlertDialog.Builder(host).setTitle("删除这条共享记忆？")
-            .setMessage("${group.name}\n\n${note.str("content")}\n\n删除后所有 Agent 都将失去这条记忆。")
+            .setMessage("${group.name}\n\n${note.content}\n\n删除后所有 Agent 都将失去这条记忆。")
             .setNegativeButton("取消", null).setPositiveButton("删除", null).create()
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
@@ -221,21 +221,21 @@ internal class MemoryPage(private val host: Activity, private val kit: UiKit, pr
         }
     }
 
-    private fun save(dialog: AlertDialog, note: JObj, content: String?, expires: String) {
+    private fun save(dialog: AlertDialog, note: MemoryNote, content: String?, expires: String) {
         val button = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
         button.isEnabled = false
-        agent.memoryWork({ it.changeFromDashboard(note, content, expires) }) { result ->
+        controller.memoryWork({ it.edit(note, content, expires) }) { result ->
             if (host.isDestroyed || host.isFinishing) return@memoryWork
             button.isEnabled = true
             val error = result.exceptionOrNull()
             val message = when (error) {
                 null -> if (content == null) "记忆已删除" else "记忆已更新"
-                is McpToolError -> "记忆已变更或过期，请重新查看"
+                is MemoryError -> "记忆已变更或过期，请重新查看"
                 is IllegalArgumentException -> "请检查内容是否重复或日期是否有效"
                 else -> "保存失败，请稍后重试"
             }
-            if (error == null || error is McpToolError) dialog.dismiss()
-            if (error is McpToolError) refresh(true)
+            if (error == null || error is MemoryError) dialog.dismiss()
+            if (error is MemoryError) refresh(true)
             Toast.makeText(host, message, Toast.LENGTH_SHORT).show()
         }
     }
