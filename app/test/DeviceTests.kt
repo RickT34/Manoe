@@ -7,9 +7,12 @@ internal fun checkDeviceProfiles() {
     }
     val generic = DeviceProfile("x".repeat(90), 33, "unknown", "notxiaomi")
     check(generic.model.length == 80 && generic.launchHint == DEFAULT_LAUNCH_HINT)
+    check(generic.autoStartSettings == null && generic.autoStartGuide.contains("可跳过"))
     check(generic.captureMode == CaptureMode.DISPLAY)
     val device = DeviceProfile("test", 34, "Unknown", " ReDmi ")
     check(device.captureMode == CaptureMode.WINDOW && device.restrictedSettingsTitle.contains("小米"))
+    check(device.autoStartSettings!!.startsWith("com.miui.securitycenter/"))
+    check(DeviceProfile("test", 33, "Huawei").autoStartGuide.contains("自动管理"))
     val screen = TargetScreen("test.app", 900, 2100, 0)
     val wide = screen.copy(width = 2100, height = 1800, rotation = 1)
     val policy = SecurityPolicy.BALANCED

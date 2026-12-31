@@ -102,6 +102,7 @@ internal interface DeviceBackend {
     // Internal geometry for planning only. The backend must check safety again at dispatch.
     fun actionTarget(deadlineMs: Long): DeviceInfoSnapshot = info(deadlineMs)
     fun dashboardFocused(): Boolean = false
+    fun isForeground(pkg: String, deadlineMs: Long): Boolean = info(deadlineMs).effectivePkg == pkg
     fun tree(deadlineMs: Long): Pair<ParsedHierarchy, DeviceInfoSnapshot>
     fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot>
     fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {

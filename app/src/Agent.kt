@@ -23,6 +23,7 @@ import java.util.concurrent.CompletableFuture
 
 internal const val CHANNEL = "mcp_server"
 internal const val NOTICE = 42
+private const val RESULT_NOTICE = 43
 
 class Stop : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
@@ -602,35 +603,46 @@ class Agent : Application() {
     }
 
     internal fun openTaskResult(taskId: String?) {
-        handler.post {
-            val targetId = taskId ?: taskHistory.listAll().firstOrNull()?.id
-            pendingOpenTaskId = targetId
-            val intent = Intent(this, Dashboard::class.java).apply {
-                addFlags(
-                    Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                        Intent.FLAG_ACTIVITY_CLEAR_TOP
-                )
-                if (targetId != null) putExtra(Dashboard.EXTRA_OPEN_TASK_ID, targetId)
-            }
-            val startedViaBridge = runCatching {
-                val b = bridge ?: return@runCatching false
-                b.startActivity(intent)
-                true
-            }.getOrDefault(false)
-            if (!startedViaBridge) {
-                runCatching { startActivity(intent) }
-            }
+        val id = taskId ?: return
+        pendingOpenTaskId = id
+        val intent = Intent(this, Dashboard::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            putExtra(Dashboard.EXTRA_OPEN_TASK_ID, id)
         }
+        // Start directly from the HUD tap while its window is still visible. Some ROMs
+        // silently ignore background launches, so wait for Dashboard to acknowledge it.
+        runCatching { (bridge ?: this).startActivity(intent) }
+        handler.postDelayed({
+            if (pendingOpenTaskId != id) return@postDelayed
+            val posted = notifications() && runCatching {
+                val open = PendingIntent.getActivity(this, RESULT_NOTICE, intent,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                nm.notify(RESULT_NOTICE, Notification.Builder(this, CHANNEL)
+                    .setSmallIcon(resources.getIdentifier("mark", "drawable", packageName))
+                    .setContentTitle("查看 Manoe 任务结果")
+                    .setContentText("点按返回任务详情")
+                    .setVisibility(Notification.VISIBILITY_PRIVATE)
+                    .setContentIntent(open).setAutoCancel(true).build())
+            }.isSuccess
+            bridge?.hud?.showResultFallback(id, posted)
+        }, 1200L)
     }
 
-    internal fun deleteTaskRecord(taskId: String): Boolean {
-        val deleted = taskHistory.delete(taskId)
-        if (deleted) {
-            debugTraces.delete(taskId)
+    internal fun clearPendingResult(id: String) {
+        if (pendingOpenTaskId != id) return
+        pendingOpenTaskId = null
+        nm.cancel(RESULT_NOTICE)
+        bridge?.hud?.dismissResult(id)
+    }
+
+    internal fun deleteTaskRecords(ids: Set<String>): Int {
+        val deleted = taskHistory.deleteAll(ids)
+        if (deleted.isNotEmpty()) {
+            pendingOpenTaskId?.takeIf { it in deleted }?.let(::clearPendingResult)
+            debugTraces.deleteAll(deleted)
             changed?.invoke()
         }
-        return deleted
+        return deleted.size
     }
 
     private fun buildDebugTraceEnv(): DebugTraceEnv {
@@ -712,33 +724,44 @@ class Agent : Application() {
     }
 
     private fun askWindowReview(service: Bridge, target: ReviewTarget, tool: String,
-                                harness: MiniHarness): ReviewChoice {
-        val result = CompletableFuture<ReviewChoice>()
+                                harness: MiniHarness, trace: (JObj) -> Unit): ReviewChoice {
+        val result = CompletableFuture<ReviewChoice?>()
         handler.post {
             if (activeHarness !== harness || harness.stopping || bridge !== service ||
-                !unlocked() || outstanding != null || dismissReview != null) {
-                result.complete(ReviewChoice.DENY)
+                !unlocked() || outstanding != null || dismissReview != null || !service.reviewStillCurrent(target)) {
+                result.complete(null)
                 return@post
             }
             val status = harnessStatus
             lateinit var panel: WindowReview
-            fun finish(choice: ReviewChoice) {
+            fun finish(choice: ReviewChoice?) {
                 if (result.isDone) return
                 runCatching { panel.dismiss() }
                 dismissReview = null
                 harnessStatus = status
-                result.complete(if (unlocked() && bridge === service) choice else ReviewChoice.DENY)
+                result.complete(if (unlocked() && bridge === service) choice else null)
                 if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
                 changed?.invoke()
             }
             panel = WindowReview(service, target, tool, ::finish)
-            dismissReview = { finish(ReviewChoice.DENY) }
+            dismissReview = { finish(null) }
             harnessStatus = "等待你审查窗口访问请求"
-            runCatching { panel.show() }.onFailure { finish(ReviewChoice.DENY) }
+            runCatching { panel.show() }.onSuccess { trace(target.traceEvent("shown")) }
+                .onFailure { finish(null) }
             if (running || harnessRunning) nm.notify(NOTICE, buildNotification())
             changed?.invoke()
         }
-        return result.get()
+        while (true) {
+            try {
+                return result.get(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                    ?: throw Rejected("window_mismatch", "review_cancelled")
+            } catch (_: java.util.concurrent.TimeoutException) {
+                if (!service.reviewStillCurrent(target)) {
+                    handler.post { if (!result.isDone) dismissReview?.invoke() }
+                    throw Rejected("window_mismatch", "review_target_changed")
+                }
+            }
+        }
     }
 
     private fun launchHarnessRun(
@@ -757,8 +780,12 @@ class Agent : Application() {
             config = llmConfig,
             reviewTool = { name, args, call ->
                 val service = bridge
+                val step = harness.toolStep
+                val trace: (JObj) -> Unit = { event ->
+                    debugSession.recordEvent(event.put("tool", name).put("step", step))
+                }
                 if (service == null) call() else service.withWindowReview(name, args, reviews,
-                    { target -> askWindowReview(service, target, name, harness) }, call)
+                    { target -> askWindowReview(service, target, name, harness, trace) }, trace, call)
             },
             onProgress = { entry -> recordHarnessStep(entry, taskId = taskId, stepOffset = stepOffset) },
             onThought = { step, snippet -> onHarnessThought(step + stepOffset, snippet) },

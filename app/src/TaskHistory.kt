@@ -447,13 +447,14 @@ internal class TaskHistoryStore(
         return updated
     }
 
+    fun delete(taskId: String): Boolean = deleteAll(setOf(taskId)).isNotEmpty()
+
     @Synchronized
-    fun delete(taskId: String): Boolean {
-        val idx = records.indexOfFirst { it.id == taskId }
-        if (idx < 0 || records[idx].status == "running") return false
-        records.removeAt(idx)
-        emit()
-        return true
+    fun deleteAll(ids: Set<String>): Set<String> {
+        val deleted = mutableSetOf<String>()
+        records.removeAll { it.status != "running" && it.id in ids && deleted.add(it.id) }
+        if (deleted.isNotEmpty()) emit()
+        return deleted
     }
 
     private fun matchesQuery(rec: TaskRecord, q: String): Boolean {

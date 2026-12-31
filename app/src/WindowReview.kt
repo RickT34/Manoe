@@ -44,10 +44,16 @@ internal class WindowReview(private val service: Bridge, private val target: Rev
         card.addView(kit.text("允许 AI ${reviewTools.getValue(tool)}吗？", 19f, bold = true).apply {
             setPadding(0, kit.dp(6), 0, kit.dp(8))
         })
-        card.addView(kit.text("当前应用  ${target.screen.pkg}\n遮挡来源  ${target.owner}", 13f))
-        card.addView(kit.text("$kind  #${target.blockerId}  ·  覆盖 ${target.coverage}%  ·  $tool",
-            12f, Palette.AMBER))
-        card.addView(kit.text("允许后，模型可能读取屏幕内容，触摸可能落在黄框内的窗口上。会话授权包括本轮对该窗口的后续读取和操作。拒绝后本轮不再询问。", 13f, Palette.TEXT_SECONDARY).apply {
+        val explanation = if (target.contentOnly) {
+            card.addView(kit.text("当前应用  ${target.screen.pkg}", 13f))
+            "页面文字可能涉及安全验证。确认是普通页面后再允许读取，命中的区域会遮盖，其余内容会发送给模型。会话授权只限本轮对当前窗口的读取。"
+        } else {
+            card.addView(kit.text("当前应用  ${target.screen.pkg}\n遮挡来源  ${target.owner}", 13f))
+            card.addView(kit.text("$kind  #${target.blockerId}  ·  覆盖 ${target.coverage}%  ·  $tool",
+                12f, Palette.AMBER))
+            "允许后，模型可能读取屏幕内容，触摸可能落在黄框内的窗口上。会话授权包括本轮对该窗口的后续读取和操作。"
+        }
+        card.addView(kit.text(explanation + "拒绝后本轮不再询问。", 13f, Palette.TEXT_SECONDARY).apply {
             setPadding(0, kit.dp(6), 0, kit.dp(4))
         })
         fun option(label: String, choice: ReviewChoice, bg: Int, fg: Int) {

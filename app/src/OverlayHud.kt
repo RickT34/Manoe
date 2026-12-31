@@ -273,6 +273,7 @@ internal class OverlayHud(
             }
             finishedMode = true
             finishedTaskId = taskId
+            if (minimized) setMinimized(false)
             collapsed = false
             currentTitle = when {
                 cancelled -> "AI 任务已停止"
@@ -683,6 +684,15 @@ internal class OverlayHud(
         }
     }
 
+    internal fun dismissResult(id: String) {
+        if (finishedMode && finishedTaskId == id) hideImmediate()
+    }
+
+    internal fun showResultFallback(id: String, posted: Boolean) {
+        if (!finishedMode || finishedTaskId != id) return
+        openHintView?.text = if (posted) "请点按通知栏的「查看 Manoe 任务结果」" else "请从桌面打开 Manoe 查看结果"
+    }
+
     private fun hideImmediate() {
         main.removeCallbacks(autoHideRunnable)
         stopDotPulse()
@@ -1028,10 +1038,9 @@ internal class OverlayHud(
 
         val openFinishedResult = View.OnClickListener {
             if (!finishedMode) return@OnClickListener
-            val tid = finishedTaskId
-            hideImmediate()
-            onOpenResultRequested(tid)
+            onOpenResultRequested(finishedTaskId)
         }
+        box.setOnClickListener(openFinishedResult)
 
         val title = TextView(service).apply {
             textSize = 13f
@@ -1039,7 +1048,6 @@ internal class OverlayHud(
             setTextColor(Palette.TEXT_PRIMARY)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setOnClickListener(openFinishedResult)
         }
         titleView = title
         header.addView(title, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
@@ -1153,7 +1161,6 @@ internal class OverlayHud(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dpx(9), dpx(7), dpx(10), dpx(7))
             background = pillDrawable(0xB8071118.toInt(), 10f, 0x661E3545.toInt(), 1f)
-            setOnClickListener(openFinishedResult)
         }
         val accentBar = View(service).apply {
             background = pillDrawable(Palette.EMERALD, 2f, Color.TRANSPARENT, 0f)

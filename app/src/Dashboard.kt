@@ -185,7 +185,7 @@ class Dashboard : Activity() {
         agent.changed = update
         val pending = agent.pendingOpenTaskId
         if (pending != null) {
-            agent.pendingOpenTaskId = null
+            agent.clearPendingResult(pending)
             openTaskDetail(pending)
         }
         refreshUi(force = true)
@@ -223,7 +223,7 @@ class Dashboard : Activity() {
         val fromExtra = intent?.getStringExtra(EXTRA_OPEN_TASK_ID)
         val target = fromExtra ?: agent.pendingOpenTaskId
         if (!target.isNullOrBlank()) {
-            agent.pendingOpenTaskId = null
+            agent.clearPendingResult(target)
             intent?.removeExtra(EXTRA_OPEN_TASK_ID)
             openTaskDetail(target)
         }
@@ -959,6 +959,48 @@ class Dashboard : Activity() {
         renderTaskHistoryList()
     }
 
+    private fun chooseTasksToDelete() {
+        val tasks = agent.taskHistory.search(taskSearchQuery).filter { it.status != "running" }
+        if (tasks.isEmpty()) {
+            Toast.makeText(this, "没有可删除的任务记录", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = tasks.map { "${formatTaskTime(it.sortTimeMs)}  ·  ${it.goal.take(80)}" }.toTypedArray()
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (taskSearchQuery.isBlank()) "选择任务记录" else "选择搜索结果")
+            .setMultiChoiceItems(labels, null as BooleanArray?, null)
+            .setNeutralButton("全选", null)
+            .setNegativeButton("取消", null)
+            .setPositiveButton("删除", null)
+            .create()
+        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        dialog.show()
+        val list = dialog.listView
+        val selectAll = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
+        val delete = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+        fun syncButtons() {
+            val count = list.checkedItemCount
+            selectAll.text = if (count == tasks.size) "取消全选" else "全选"
+            delete.text = "删除 ($count)"
+            delete.isEnabled = count > 0
+        }
+        list.setOnItemClickListener { _, _, _, _ -> syncButtons() }
+        selectAll.setOnClickListener {
+            val checked = list.checkedItemCount != tasks.size
+            for (i in tasks.indices) list.setItemChecked(i, checked)
+            syncButtons()
+        }
+        delete.setOnClickListener {
+            val ids = tasks.indices.filter { list.isItemChecked(it) }.map { tasks[it].id }.toSet()
+            confirm("删除 ${ids.size} 条任务记录？", "将永久删除所选任务的输出、执行轨迹和调试文件。运行中的任务会保留。", "确认删除") {
+                dialog.dismiss()
+                val count = agent.deleteTaskRecords(ids)
+                Toast.makeText(this, "已删除 $count 条任务记录", Toast.LENGTH_SHORT).show()
+            }
+        }
+        syncButtons()
+    }
+
     private fun renderTaskHistoryList() {
         val totalAll = agent.taskHistory.listAll().size
         val page = agent.taskHistory.page(taskSearchQuery, taskVisibleLimit)
@@ -968,9 +1010,15 @@ class Dashboard : Activity() {
         } else {
             "匹配 ${page.totalMatching} / $totalAll"
         }
-        taskHistoryCountSlot.addView(
-            kit.pill(countLabel, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root
-        )
+        taskHistoryCountSlot.addView(LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(kit.pill(countLabel, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root)
+            if (page.totalMatching > 0) {
+                addView(kit.compactChipButton("批量删除", null, Palette.SURFACE_ALT, Palette.CRIMSON, Palette.BORDER) {
+                    chooseTasksToDelete()
+                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) })
+            }
+        })
 
         taskHistoryListBox.removeAllViews()
         if (page.items.isEmpty()) {
@@ -1335,7 +1383,7 @@ class Dashboard : Activity() {
                 addView(
                     kit.compactChipButton("删除", null, Palette.CRIMSON_BG, Palette.CRIMSON, Palette.CRIMSON) {
                         confirm("删除此任务记录？", "将永久移除该任务的最终输出与执行轨迹。", "确认删除") {
-                            agent.deleteTaskRecord(rec.id)
+                            agent.deleteTaskRecords(setOf(rec.id))
                             closeTaskDetail()
                         }
                     },
@@ -1752,8 +1800,9 @@ class Dashboard : Activity() {
             ) { openSettings(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS), appDetailsIntent()) },
             kit.lpMatchWrap(8)
         )
+        permCard.addView(autoStartRow(), kit.lpMatchWrap(8))
         permCard.addView(
-            kit.button("打开应用详情（允许受限设置 / 自启动）", Palette.SURFACE_ALT, Palette.EMERALD, "ic_settings", Palette.BORDER_BRIGHT, 42, true) {
+            kit.button("打开应用详情（允许受限设置）", Palette.SURFACE_ALT, Palette.EMERALD, "ic_settings", Palette.BORDER_BRIGHT, 42, true) {
                 openSettings(appDetailsIntent())
             },
             kit.lpMatchWrap(10)
@@ -2127,6 +2176,7 @@ class Dashboard : Activity() {
             }
             okCard.addView(okRow)
             onboardingColumn.addView(okCard, kit.lpMatchWrap(14))
+            onboardingColumn.addView(autoStartRow(), kit.lpMatchWrap(12))
 
             val policyHint = if (agent.policy == SecurityPolicy.BALANCED)
                 "平衡模式 · 默认保护锁屏、密码框和敏感授权页。可在设置中更改。"
@@ -2679,6 +2729,23 @@ class Dashboard : Activity() {
         dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         dialog.show()
         dialog.getButton(AlertDialog.BUTTON_POSITIVE).filterTouchesWhenObscured = true
+    }
+
+    private fun autoStartRow() = kit.actionRow(
+        iconName = "ic_settings", iconTint = Palette.AMBER, iconBg = Palette.AMBER_BG,
+        title = "允许后台自启动（推荐）",
+        subtitle = "若重新打开后无障碍服务经常断开，请检查此项",
+        badgeText = "查看设置", badgeBg = Palette.AMBER_BG, badgeFg = Palette.AMBER
+    ) {
+        val profile = agent.device.profile
+        confirm("允许 Manoe 后台自启动",
+            profile.autoStartGuide + "\n\n这有助于系统回收进程后恢复服务，不会自动开启无障碍权限或 MCP 服务。若仍断开，请检查无障碍开关，并将电池优化设为无限制。",
+            "前往设置") {
+            val component = profile.autoStartSettings?.let { android.content.ComponentName.unflattenFromString(it) }
+            if (component != null && runCatching { startActivity(Intent().setComponent(component)) }.isSuccess)
+                return@confirm
+            openSettings(appDetailsIntent(), Intent(Settings.ACTION_SETTINGS))
+        }
     }
 
     private fun openSettings(intent: Intent, fallback: Intent? = null) {

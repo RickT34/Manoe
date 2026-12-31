@@ -22,6 +22,10 @@ internal class AndroidDevice {
 internal class AndroidDeviceBackend(private val agent: Agent) : DeviceBackend {
     override fun isAccessibilityReady() = agent.bridge != null
     override fun dashboardFocused() = agent.dashboardFocused
+    override fun isForeground(pkg: String, deadlineMs: Long) = withBridge(deadlineMs) { _, live ->
+        live()
+        matchesForegroundApp(pkg)
+    }
 
     override fun deviceMetadata(): DeviceMeta {
         val device = agent.device

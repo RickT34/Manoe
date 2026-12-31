@@ -617,7 +617,7 @@ private fun checkLaunchHint() {
         if (protected && name == "screenshot") throw Rejected("protected_package")
         engine.executeTool(name, args)
     }
-    fun open() = actions.execute("app", jObj("action" to "open", "name" to "Calculator"))
+    fun open(name: String = "Calculator") = actions.execute("app", jObj("action" to "open", "name" to name))
         .objOrNull("structuredContent")!!
     device.ignoreOpen = true
     val unverified = open()
@@ -625,10 +625,37 @@ private fun checkLaunchHint() {
     protected = true
     val blocked = open()
     check(blocked["code"] == "protected_package" && blocked["hint"] == hint)
-    protected = false
     device.ignoreOpen = false
+    val hidden = open()
+    check(hidden["opened"] == "com.android.calculator2" && hidden["observation_error"] == "protected_package")
+    check(hidden["retry"] == false && hidden["hint"] != hint)
+    check(protectedHandover(hidden)!!.startsWith("目标应用已打开"))
+    check(protectedHandover(jObj("code" to "secure_surface")) != null)
+    check(protectedHandover(jObj("code" to "window_access_denied")) == null)
+    check(protectedHandover(unverified) == null)
+    val badBounds = HarnessAct(engine, true, { false }, { now += it }) { name, args ->
+        if (name == "screenshot") throw Rejected("window_mismatch", "empty_root_bounds")
+        engine.executeTool(name, args)
+    }
+    val blockedLaunch = badBounds.execute("app", jObj("action" to "open", "name" to "Demo App"))
+        .objOrNull("structuredContent")!!
+    check(blockedLaunch["opened"] == "com.example.demo")
+    check(protectedHandover(blockedLaunch)!!.contains("有效区域"))
+    val blockedRead = badBounds.execute(jObj("steps" to jArr())).objOrNull("structuredContent")!!
+    check(protectedHandover(blockedRead)!!.contains("有效区域"))
+    check(protectedHandover(jObj("code" to "window_mismatch", "error" to "window_mismatch (review_cancelled)")) == null)
+    protected = false
     val confirmed = open()
     check(confirmed["opened"] == "com.android.calculator2" && !confirmed.has("hint"))
+    device.blankTree = true
+    device.transientTreeFailures = 3
+    for ((pkg, name) in device.apps(now)) {
+        val imageOnly = open(name)
+        check(imageOnly["opened"] == pkg && imageOnly["ok"] == true && !imageOnly.has("ui"))
+    }
+    device.ignoreOpen = true
+    val wrongApp = open("Demo App")
+    check(wrongApp["code"] == "launch_unverified" && !wrongApp.has("opened"))
 }
 
 private fun checkHarnessAct() {
@@ -1477,6 +1504,12 @@ internal fun checkStandaloneMcp() {
     check(reloaded.get(t1.id)?.finalText == "明天多云，降水概率 10%")
     check(reloaded.get(t1.id)?.turns?.size == 2)
     check(reloaded.delete(t2.id) && reloaded.get(t2.id) == null)
+    val batch = historyStore.search("批量任务").map { it.id }.toSet()
+    check(batch.size == 6)
+    check(historyStore.deleteAll(batch + tRunning.id + "missing") == batch)
+    check(historyStore.deleteAll(batch).isEmpty())
+    check(historyStore.get(tRunning.id)?.status == "running")
+    check(TaskHistoryStore.deserialize(persistedRaw).map { it.id }.toSet() == setOf(t1.id, t2.id, tRunning.id))
 
     // 10b. DebugTraceExporter: LLM/tool telemetry, summary aggregation, pretty JSON, and strict redaction
     val traceTask = historyStore.startTask("验证调试导出 Bearer superSecretToken12345", "gpt-5")

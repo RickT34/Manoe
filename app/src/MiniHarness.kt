@@ -767,6 +767,22 @@ internal data class HarnessRunResult(
     val lastAppPackage: String = ""
 )
 
+internal fun protectedHandover(data: JObj?): String? {
+    val reason = when (data?.get("code")) {
+        "window_mismatch" -> {
+            if ((data["observation_error"] ?: data["error"]) != "window_mismatch (empty_root_bounds)") return null
+            "重新读取后仍无法确认页面的有效区域，AI 已暂停。"
+        }
+        "secure_surface" -> "系统未返回可用截图，可能是安全页面或画面全黑。"
+        "window_overlap" -> "其他窗口挡住了当前页面，请先移开遮挡。"
+        "protected_package", "sensitive_title", "protected_screen" -> "当前页面受保护，AI 无法继续读取。"
+        "screen_locked" -> "设备已锁定，请先解锁。"
+        else -> return null
+    }
+    val opened = if (data.has("opened")) "目标应用已打开。" else ""
+    return "$opened$reason 请手动处理，回到普通页面后点「继续」，或停止任务。"
+}
+
 internal class MiniHarness(
     private val engine: McpEngine,
     private val config: LlmConfig,
@@ -780,6 +796,8 @@ internal class MiniHarness(
 ) {
     private val cancelled = AtomicBoolean(false)
     internal val stopping get() = cancelled.get()
+    internal var toolStep = 0
+        private set
     private val pauseRequested = AtomicBoolean(false)
     @Volatile private var activeConn: HttpURLConnection? = null
     @Volatile private var pauseLatch: CountDownLatch? = null
@@ -1091,6 +1109,7 @@ internal class MiniHarness(
                 }
 
                 val observations = JArr()
+                toolStep = step
                 var stepLoopNudge: String? = null
                 var loopDetected = false
 
@@ -1252,6 +1271,28 @@ internal class MiniHarness(
                         )
                     )
 
+                    val handover = if (isToolError && onPauseState != null && !engine.dashboardFocused())
+                        protectedHandover(structured) else null
+                    if (handover != null) {
+                        onProgress(HarnessStepEntry(step, "wait", handover))
+                        val (resumed, reply) = awaitPause(step, handover, fromAskUser = true)
+                        if (!resumed || cancelled.get()) {
+                            return finishResult(false, "已手动停止任务。", cancelledRun = true)
+                        }
+                        errorStreak = 0
+                        context.followUp(messages.size, reply)
+                        observations.items.clear()
+                        for (j in i until toolCalls.size) {
+                            val rem = toolCalls[j] as? JObj ?: continue
+                            val content = if (j == i) structured!!.copy().apply {
+                                put("note", "User resumed after a protected screen. Inspect again before acting. Do not repeat the launch.")
+                                if (reply.isNotEmpty()) put("user_reply", reply)
+                            } else jObj("ok" to false, "skipped" to "manual_handover")
+                            messages.add(jObj("role" to "tool", "tool_call_id" to (rem.strOrNull("id") ?: "call_${step}_$j"),
+                                "content" to JsonCodec.stringify(content)))
+                        }
+                        break
+                    }
                     messages.add(
                         jObj(
                             "role" to "tool",

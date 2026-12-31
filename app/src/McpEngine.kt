@@ -301,6 +301,9 @@ internal class McpEngine(
     }
 
     internal fun dashboardFocused() = backend.dashboardFocused()
+    internal fun isForeground(pkg: String) = runCatching {
+        backend.isForeground(pkg, clockMs() + 1000L)
+    }.getOrDefault(false)
 
     internal fun executeTool(name: String, args: JObj, cancelled: () -> Boolean = { false }): JObj {
         val allowed = TOOL_ALLOWED_ARGS[name]

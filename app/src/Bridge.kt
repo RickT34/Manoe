@@ -18,7 +18,7 @@ private fun Rect.frame() = Frame(left, top, right, bottom)
 private fun Frame.rect() = Rect(left, top, right, bottom)
 private fun Rect.box() = Box(left, top, right, bottom)
 private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect, val ime: Rect?,
-                      window: Rect, generation: Long) {
+                      window: Rect, generation: Long, val contentTarget: ReviewTarget?) {
     val key = WindowKey(screen, root.windowId, generation, bounds.frame(), ime?.frame(), window.frame())
 }
 private class Inspection(val tree: ParsedHierarchy?, val masks: List<Rect>)
@@ -51,6 +51,7 @@ class Bridge : AccessibilityService() {
     @Volatile internal var onGestureDebug: ((GestureDebugEvent) -> Unit)? = null
     private var lastCapture = 0L
     private val toolPermit = ThreadLocal<ReviewTarget>()
+    private val windowTrace = ThreadLocal<(JObj) -> Unit>()
     private data class CatalogEntry(val pkg: String, val label: String, val intent: Intent)
     @Volatile private var cachedCatalog: Triple<SecurityPolicy, Long, List<CatalogEntry>>? = null
 
@@ -163,23 +164,56 @@ class Bridge : AccessibilityService() {
     // Probe outside McpEngine's execution lock and deadlines.
     internal fun withWindowReview(
         name: String, args: JObj, reviews: WindowReviews,
+        ask: (ReviewTarget) -> ReviewChoice, trace: (JObj) -> Unit, call: () -> JObj
+    ): JObj {
+        windowTrace.set(trace)
+        try {
+            return reviewAndCall(name, args, reviews, ask, call)
+        } finally {
+            windowTrace.remove()
+        }
+    }
+
+    private fun reviewAndCall(
+        name: String, args: JObj, reviews: WindowReviews,
         ask: (ReviewTarget) -> ReviewChoice, call: () -> JObj
     ): JObj {
         if (agent.policy != SecurityPolicy.BALANCED ||
             name !in reviewTools || name == "key" && isEscapeKey((args["key"] as? String).orEmpty()) ||
             name == "app" && args["action"] != "open") return call()
         var request: ReviewTarget? = null
-        try {
+        val initial = try {
             surface(op = "info") { request = it }
         } catch (e: Rejected) {
+            if (e.code == "window_mismatch" && e.detail in setOf("empty_root_bounds", "window_changed_during_refresh")) throw e
             if (e.code != "window_overlap") return call()
+            null
+        }
+        // Only replay reads. A gesture or app launch may already have taken effect.
+        if (initial != null && name in setOf("screenshot", "ui_tree", "find")) {
+            val result = call()
+            val data = result.objOrNull("structuredContent")
+            if (data?.get("code") != "sensitive_title" || data["error"] != "sensitive_title (node_content)")
+                return result
+            request = initial.contentTarget?.takeIf { it.eligible(agent.policy) } ?: return result
         }
         val target = request ?: return call()
         if (!target.eligible(agent.policy)) return call()
         var prompted = false
         requireSafe(reviews.allow(target, agent.policy) {
             prompted = true
-            ask(target)
+            val start = SystemClock.elapsedRealtime()
+            windowTrace.get()?.invoke(target.traceEvent("requested"))
+            try {
+                val choice = ask(target)
+                requireSafe(reviewStillCurrent(target), "window_mismatch", "review_target_changed")
+                windowTrace.get()?.invoke(target.traceEvent(choice.name.lowercase(), SystemClock.elapsedRealtime() - start))
+                choice
+            } catch (e: Rejected) {
+                windowTrace.get()?.invoke(target.traceEvent("cancelled", SystemClock.elapsedRealtime() - start)
+                    .put("detail", e.detail ?: e.code))
+                throw e
+            }
         }, "window_access_denied")
         if (prompted) {
             val end = SystemClock.elapsedRealtime() + 600
@@ -189,11 +223,25 @@ class Bridge : AccessibilityService() {
                 }) Thread.sleep(16)
         }
         requireSafe(agent.bridge === this && agent.unlocked(), "window_mismatch")
+        requireSafe(reviewStillCurrent(target), "window_mismatch", "review_target_changed")
         toolPermit.set(target)
         try {
             return call()
         } finally {
             toolPermit.remove()
+        }
+    }
+
+    internal fun reviewStillCurrent(target: ReviewTarget): Boolean {
+        if (agent.bridge !== this || !target.eligible(agent.policy)) return false
+        var blocker: ReviewTarget? = null
+        return try {
+            val current = readSurface("info", null, { blocker = it }, allowRefresh = false)
+            target.contentOnly && current.contentTarget == target
+        } catch (e: Rejected) {
+            e.code == "window_overlap" && blocker == target
+        } catch (_: RuntimeException) {
+            false
         }
     }
 
@@ -208,7 +256,8 @@ class Bridge : AccessibilityService() {
         throw e
     }
 
-    private fun readSurface(op: String, permit: ReviewTarget?, probe: ((ReviewTarget) -> Unit)?): Surface {
+    private fun readSurface(op: String, permit: ReviewTarget?, probe: ((ReviewTarget) -> Unit)?,
+                            previousGeometry: WindowGeometry? = null, allowRefresh: Boolean = true): Surface {
         val epoch = proofs.generation
         val policy = agent.policy
         requireSafe(agent.unlocked(), "screen_locked")
@@ -230,7 +279,14 @@ class Bridge : AccessibilityService() {
         val window = selected?.let { sel -> list.firstOrNull { it.id == sel.id } }
             ?: throw Rejected("no_focused_app_window", missingDetail)
         requireSafe(window.displayId == Display.DEFAULT_DISPLAY, "window_mismatch", "non_default_display")
-        val root = rootInActiveWindow ?: throw Rejected("not_ready", "no_active_root")
+        val activeRoot = rootInActiveWindow ?: throw Rejected("not_ready", "no_active_root")
+        val root = if (previousGeometry == null) activeRoot else {
+            requireSafe(window.id == activeRoot.windowId && activeRoot.packageName?.toString() == previousGeometry.screen.pkg,
+                "window_mismatch", "window_changed_during_refresh")
+            val fresh = window.root ?: activeRoot
+            requireSafe(fresh.refresh(), "not_ready", "node_recycled")
+            fresh
+        }
         val pkg = root.packageName?.toString() ?: throw Rejected("not_ready", "no_root_package")
         val screen = geometry(pkg)
         val frame = selected.frame.rect()
@@ -241,8 +297,24 @@ class Bridge : AccessibilityService() {
         }
         requireSafe(acceptsWindow(pkg, op, agent.dashboardFocused, policy),
             "protected_package", "package=${safeDiagnosticPackage(pkg)}")
-        val bounds = Rect(frame)
-        requireSafe(bounds.intersect(root.rect()), "window_mismatch", "empty_root_bounds")
+        val sample = WindowGeometry(screen, selected.id, selected.type, selected.frame, root.rect().frame())
+        val bounds = sample.bounds(previousGeometry)?.rect()
+        if (bounds == null) {
+            val retry = allowRefresh && Looper.myLooper() != Looper.getMainLooper()
+            windowTrace.get()?.invoke(sample.traceEvent(if (retry) "refreshing" else "unavailable")
+                .put("reason", "empty_root_bounds"))
+            if (!retry) throw Rejected("window_mismatch", "empty_root_bounds")
+            Thread.sleep(80L)
+            return try {
+                readSurface(op, permit, probe, sample, allowRefresh = false)
+            } catch (e: Rejected) {
+                if (e.detail != "empty_root_bounds") {
+                    windowTrace.get()?.invoke(sample.traceEvent("refresh_rejected").put("reason", e.detail ?: e.code))
+                }
+                throw e
+            }
+        }
+        if (previousGeometry != null) windowTrace.get()?.invoke(sample.traceEvent("recovered"))
         if (policy != SecurityPolicy.FULL_ACCESS) {
             requireSafe(!explicitSensitiveDialog(window.title?.toString().orEmpty()), "sensitive_title", "window_title")
             requireSafe(!explicitSensitiveDialog(foreground?.takeIf { it.first == pkg }?.second.orEmpty()), "sensitive_title", "activity")
@@ -258,7 +330,8 @@ class Bridge : AccessibilityService() {
             if (node != null && node.windowId == blocker.id && owner != null &&
                 !node.isSensitiveInput(policy, node.supportsTextInput())) {
                 val target = ReviewTarget(screen, selected.id, overlap.bounds, blocker.id, blocker.type,
-                    blocker.frame, owner, other.title?.toString().orEmpty(), node.className?.toString().orEmpty())
+                    blocker.frame, owner, other.title?.toString().orEmpty(), node.className?.toString().orEmpty(),
+                    geometry = sample)
                 if (target.eligible(policy)) {
                     // A single consent must never clear a second overlapping window.
                     val rest = evaluateOverlaps(selected, snapshots.filterNot { it.id == blocker.id },
@@ -273,7 +346,18 @@ class Bridge : AccessibilityService() {
         overlap.rejectedDetail?.let { throw Rejected("window_overlap", it) }
         val clipped = overlap.bounds.rect()
         requireSafe(clipped.intersect(0, 0, screen.width, screen.height), "window_mismatch", "offscreen")
-        return Surface(root, screen, clipped, overlap.ime?.rect(), frame, epoch)
+        val contentTarget = if (policy == SecurityPolicy.BALANCED && window.type == WIN_APPLICATION &&
+            blocker == null && (probe != null || permit?.contentOnly == true)) {
+            ReviewTarget(screen, selected.id, clipped.frame(), selected.id, window.type, clipped.frame(),
+                pkg, window.title?.toString().orEmpty(), foreground?.takeIf { it.first == pkg }?.second.orEmpty(),
+                contentOnly = true, geometry = sample)
+        } else null
+        // A missing blocker must not turn an approved tool into a call on a new screen.
+        if (permit != null) {
+            requireSafe(if (permit.contentOnly) contentTarget == permit else blocker != null && sample == permit.geometry,
+                "window_mismatch", "review_target_changed")
+        }
+        return Surface(root, screen, clipped, overlap.ime?.rect(), frame, epoch, contentTarget)
     }
 
     private fun sanitizeAttr(value: CharSequence?): String {
@@ -326,11 +410,15 @@ class Bridge : AccessibilityService() {
                         true
                     } else if (inSystemUi && (sensitive(rawText) || sensitive(rawDesc) || sensitive(rawHint))) {
                         true
-                    } else {
-                        requireSafe(!explicitSensitiveDialog(rawText) && !explicitSensitiveDialog(rawDesc) &&
-                            !explicitSensitiveDialog(rawHint), "sensitive_title", "node_content")
-                        false
-                    }
+                    } else if (explicitSensitiveDialog(rawText) || explicitSensitiveDialog(rawDesc) ||
+                        explicitSensitiveDialog(rawHint)) {
+                        requireSafe(s.contentTarget != null && s.contentTarget == toolPermit.get(),
+                            "sensitive_title", "node_content")
+                        val mask = n.rect()
+                        requireSafe(!mask.isEmpty && mask.intersect(s.bounds), "sensitive_title", "node_content")
+                        masks.add(mask)
+                        return null
+                    } else false
                 }
                 SecurityPolicy.FULL_ACCESS -> isPwd
             }
@@ -623,6 +711,16 @@ class Bridge : AccessibilityService() {
     internal fun listApps(live: () -> Unit): List<Pair<String, String>> {
         live()
         return catalogEntries().map { it.pkg to it.label }
+    }
+
+    // Only confirm an already requested app. No screenshot or protected window data.
+    internal fun matchesForegroundApp(pkg: String): Boolean {
+        if (!agent.unlocked() || protectedPackage(pkg, agent.policy)) return false
+        val root = rootInActiveWindow ?: return false
+        return root.packageName?.toString() == pkg && windows.any {
+            it.id == root.windowId && it.isFocused && it.isActive && it.type == WIN_APPLICATION &&
+                it.displayId == Display.DEFAULT_DISPLAY && !it.isInPictureInPictureMode
+        }
     }
 
     internal fun launchApp(pkg: String, live: () -> Unit) {

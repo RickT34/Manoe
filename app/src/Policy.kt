@@ -91,11 +91,22 @@ internal data class OverlapResult(
 
 internal enum class ReviewChoice { ONCE, SESSION, DENY }
 
+internal data class WindowGeometry(
+    val screen: TargetScreen, val id: Int, val type: Int, val window: Frame, val root: Frame
+) {
+    fun bounds(previous: WindowGeometry?): Frame? {
+        if (previous != null) requireSafe(previous.screen == screen && previous.id == id && previous.type == type,
+            "window_mismatch", "window_changed_during_refresh")
+        return window.intersect(root)
+    }
+}
+
 // Window IDs and geometry bind consent to the actual foreground/overlay pair.
 internal data class ReviewTarget(
     val screen: TargetScreen, val focusId: Int, val bounds: Frame,
     val blockerId: Int, val type: Int, val frame: Frame,
-    val owner: String, val title: String, val component: String
+    val owner: String, val title: String, val component: String,
+    val contentOnly: Boolean = false, val geometry: WindowGeometry? = null
 ) {
     val coverage get() = (frame.intersect(bounds)?.area ?: 0L) * 100 / bounds.area.coerceAtLeast(1)
 
@@ -103,7 +114,9 @@ internal data class ReviewTarget(
         policy == SecurityPolicy.BALANCED && type in listOf(WIN_APPLICATION, WIN_SYSTEM) &&
             packagePattern.matches(owner) && !protectedPackage(owner) && !protectedPackage(screen.pkg) &&
             !isSystemUiPackage(owner) && !isSystemUiPackage(screen.pkg) &&
-            !sensitive(title) && !sensitive(component) && coverage >= 35
+            !sensitive(title) && !sensitive(component) && coverage >= 35 &&
+            (!contentOnly || (type == WIN_APPLICATION && focusId == blockerId &&
+                screen.pkg == owner && bounds == frame))
 }
 
 // Owned by one MiniHarness run. Only the current tool gets a one-shot permit.

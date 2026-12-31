@@ -777,6 +777,7 @@ internal class SnapshotStore(
             "source" to box.toJsonArray()
         )
         meta.put("capture_ms", captureNs / 1_000_000L)
+        if (ui == null && state.pkg.isNotBlank()) meta.put("package", state.pkg)
         if (inheritSize) {
             meta.put("screen_size", jArr(view.sizeW, view.sizeH))
             meta.put("screen_source", fullBox.toJsonArray())

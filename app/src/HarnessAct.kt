@@ -337,7 +337,7 @@ internal class HarnessAct(
     private fun call(name: String, args: JObj): JObj {
         active()
         val result = try { invoke(name, args) } catch (e: Rejected) {
-            throw Failure(e.code, e.code)
+            throw Failure(e.code, e.detail?.let { "${e.code} ($it)" } ?: e.code)
         }
         if (result.boolOrNull("isError") == true) {
             val data = result.objOrNull("structuredContent")
@@ -420,6 +420,12 @@ internal class HarnessAct(
             if (launch.has("launch_hint") && engine.dashboardFocused()) result.put("hint", launch["launch_hint"])
             observe(JObj(), result, emptyList())
         } catch (e: Failure) {
+            val requested = result.strOrNull("requested")
+            if (requested != null && engine.isForeground(requested)) {
+                result.put("opened", requested).put("observation_error", e.message).put("code", e.code)
+                    .put("hint", "App is in the foreground. Do not reopen it. Observation failed. Respect any access denial.")
+                return response(result, null)
+            }
             response(result.put("error", e.message).put("code", e.code), null)
         }
     }
@@ -467,6 +473,7 @@ internal class HarnessAct(
         return try {
             observe(options, result, steps.take(completed))
         } catch (e: Failure) {
+            if (!result.has("code")) result.put("code", e.code)
             response(result.put("observation_error", e.message).put("retry", false), null)
         }
     }
@@ -508,7 +515,7 @@ internal class HarnessAct(
         val data = raw.objOrNull("structuredContent")!!
         val ui = if (uiOnly) data else data.objOrNull("ui")
         if (!uiOnly) snapshot = data.strOrNull("snapshot_id")
-        val pkg = ui?.strOrNull("package")
+        val pkg = ui?.strOrNull("package") ?: data.strOrNull("package")
         if (result.has("requested")) {
             if (pkg == result["requested"]) {
                 result.put("opened", pkg).remove("retry")

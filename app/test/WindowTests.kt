@@ -6,6 +6,16 @@ internal fun checkWindowGuards() {
     check(runCatching { sessionCapabilities(29) }.isFailure)
     val screen = TargetScreen("example.calculator", 1080, 2400, 0)
     val key = WindowKey(screen, 8, 5L, Frame(0, 40, 1080, 2300), null)
+    val missing = WindowGeometry(screen, key.id, WIN_APPLICATION, key.bounds, Frame(0, 0, 0, 0))
+    check(missing.bounds(null) == null && missing.bounds(missing) == null)
+    check(missing.copy(root = Frame(1200, 100, 1300, 200)).bounds(missing) == null)
+    val recovered = missing.copy(root = Frame(0, 0, 1080, 2400))
+    check(recovered.bounds(missing) == key.bounds)
+    for (replacement in listOf(recovered.copy(id = 9), recovered.copy(screen = screen.copy(pkg = "another.app")),
+        recovered.copy(type = WIN_SYSTEM), recovered.copy(screen = screen.copy(rotation = 1)))) {
+        val failure = runCatching { replacement.bounds(missing) }.exceptionOrNull()
+        check(failure is Rejected && failure.detail == "window_changed_during_refresh")
+    }
     val proof = ForegroundCheck(key, 100L)
     for (op in ops) {
         check(acceptsWindow("io.manoe.agent", op, true) == (op == "open" || op == "info"))
@@ -161,6 +171,27 @@ internal fun checkWindowGuards() {
         check(!reviews.allow(different, balancedPolicy) { error("repeat denial") })
     }
     check(!WindowReviews().allow(request, balancedPolicy) { ReviewChoice.DENY })
+    val content = request.copy(type = WIN_APPLICATION, blockerId = request.focusId,
+        frame = request.bounds, contentOnly = true)
+    check(reviews.allow(content, balancedPolicy) { ReviewChoice.ONCE })
+    check(!reviews.allow(content, balancedPolicy) { ReviewChoice.DENY })
+    check(!reviews.allow(content, balancedPolicy) { error("denial must persist") })
+    check(reviews.allow(content.copy(title = "Other"), balancedPolicy) { ReviewChoice.SESSION })
+    check(!content.copy(owner = "other.app").eligible(balancedPolicy))
+    check(!content.copy(component = "GrantPermissionsActivity").eligible(balancedPolicy))
+    check(!content.copy(focusId = -1).eligible(balancedPolicy))
+    val reviewed = content.copy(geometry = recovered, title = "Private window")
+    val trace = reviewed.traceEvent("once", 120L)
+    check(trace["event"] == "window_review" && trace["reason"] == "node_content" && trace["wait_ms"] == 120L)
+    check(trace["package"] == screen.pkg && trace.arrOrNull("root_bounds")?.size == 4)
+    check(!trace.toString().contains(reviewed.title))
+    check(request.traceEvent("shown")["blocker_id"] == request.blockerId)
+    val interrupted = WindowReviews()
+    check(runCatching {
+        interrupted.allow(reviewed, balancedPolicy) { throw Rejected("window_mismatch", "review_target_changed") }
+    }.exceptionOrNull() is Rejected)
+    check(interrupted.allow(reviewed, balancedPolicy) { ReviewChoice.SESSION })
+    check(!interrupted.allow(reviewed.copy(geometry = missing), balancedPolicy) { ReviewChoice.DENY })
     check(!reviews.allow(request, SecurityPolicy.FULL_ACCESS) { error("full-access") })
     for (unsafe in listOf(request.copy(owner = "com.android.permissioncontroller"),
         request.copy(owner = "io.manoe.agent"), request.copy(owner = ""),

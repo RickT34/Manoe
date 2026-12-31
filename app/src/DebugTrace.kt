@@ -142,10 +142,11 @@ internal class DebugTraceStore(
         }
     }
 
-    fun delete(taskId: String) {
-        flushIo()
-        synchronized(lock) {
-            runCatching { safeTaskDir(taskId).deleteRecursively() }
+    fun deleteAll(ids: Set<String>) {
+        ioExecutor.execute {
+            synchronized(lock) {
+                for (id in ids) runCatching { safeTaskDir(id).deleteRecursively() }
+            }
         }
     }
 
@@ -310,6 +311,23 @@ internal class DebugTraceStore(
             gestureCount = gestures.size
         )
     }
+}
+
+private fun Frame.traceBounds() = jArr(left, top, right, bottom)
+
+internal fun WindowGeometry.traceEvent(status: String) = jObj(
+    "event" to "window_geometry", "status" to status, "package" to screen.pkg,
+    "window_id" to id, "window_type" to windowTypeName(type),
+    "window_bounds" to window.traceBounds(), "root_bounds" to root.traceBounds()
+)
+
+internal fun ReviewTarget.traceEvent(status: String, waitMs: Long? = null): JObj {
+    val event = geometry?.traceEvent(status) ?: jObj("package" to screen.pkg, "status" to status)
+    event.put("event", "window_review").put("reason", if (contentOnly) "node_content" else "window_overlap")
+    if (!contentOnly) event.put("blocker_id", blockerId).put("blocker_type", windowTypeName(type))
+        .put("blocker_bounds", frame.traceBounds()).put("blocker_package", owner)
+    if (waitMs != null) event.put("wait_ms", waitMs)
+    return event
 }
 
 internal class DebugTraceSession(
