@@ -136,7 +136,7 @@ private class FakeDeviceBackend : DeviceBackend {
             transientTreeFailures--
             throw Rejected("not_ready", "window_changed")
         }
-        return UiEngine.parseHierarchy(xml) to currentInfo()
+        return TestHierarchy.parseHierarchy(xml) to currentInfo()
     }
     override fun capturePixelImage(deadlineMs: Long): Pair<PixelImage, DeviceInfoSnapshot> {
         captures++
@@ -145,7 +145,7 @@ private class FakeDeviceBackend : DeviceBackend {
     override fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
         combinedCaptures++
         val (image, info) = capturePixelImage(deadlineMs)
-        return CapturedFrame(image, info, if (blankTree) null else UiEngine.parseHierarchy(xml))
+        return CapturedFrame(image, info, if (blankTree) null else TestHierarchy.parseHierarchy(xml))
     }
     override fun apps(deadlineMs: Long): List<Pair<String, String>> = listOf(
         "com.example.demo" to "Demo App",
@@ -226,10 +226,7 @@ private fun checkVisualFeedback() {
         val result = engine.executeTool(name, jObj(*args))
         val meta = result.objOrNull("structuredContent")!!
         check(result.boolOrNull("isError") == false) { JsonCodec.stringify(meta) }
-        if (meta.has("no_visual_change")) {
-            val text = result.arrOrNull("content")!![1] as JObj
-            check(JsonCodec.parseObject(text.str("text")).boolOrNull("no_visual_change") == true)
-        }
+        if (name == "screenshot") check(result.has("image") && !result.has("content"))
         return meta
     }
     fun tap() = call("click", "x" to 250, "y" to 600)
@@ -382,7 +379,7 @@ private fun checkSingleObservation() {
         } else engine.executeTool(name, args)
     }
     check(transientAct.execute(jObj("steps" to jArr()))["isError"] == false && transientAct.diagnostics["observation_retries"] == 1)
-    val doubleTap = jObj("steps" to jArr(jObj("double" to "[100,200]")))
+    val doubleTap = jObj("steps" to jArr(jObj("double" to jArr(100,200))))
     check(transientAct.execute(doubleTap).objOrNull("structuredContent")!!["no_visual_change"] == true)
     val zoomed = transientAct.execute(doubleTap).objOrNull("structuredContent")!!
     check(transientAct.diagnostics["loop"] == "miss" && zoomed.has("region") && zoomed.has("screen_size"))
@@ -445,10 +442,10 @@ private fun checkGestureArguments() {
         engine.executeTool(name, args)
     }
     fun run(vararg steps: JObj) = act.execute(jObj("steps" to jArr(*steps))).objOrNull("structuredContent")!!
-    val encoded = jObj("tap" to "[288,605]")
-    check(run(encoded)["ok"] == false)
+    val tap = jObj("tap" to jArr(288, 605))
+    check(run(tap)["ok"] == false)
     check(run()["ok"] == true)
-    val switched = run(jObj("key" to "home"), encoded)
+    val switched = run(jObj("key" to "home"), tap)
     check(switched["completed"] == 1 && switched["failed_step"] == 2 && switched.has("ui"))
     check(device.recorded == listOf("key:home"))
     device.recorded.clear()
@@ -466,24 +463,13 @@ private fun checkGestureArguments() {
         invalidStep(jObj("wait" to jObj(old to true)), "wait must")
     }
     for (bad in listOf(-1, 60001, 1.5, "300", "stable", "immediate")) invalidStep(jObj("wait" to bad), "wait must")
-    invalidStep(jObj("parallel" to jArr(encoded, jObj("hold" to "[20,30]"))), "tap or swipe")
-    invalidStep(jObj("parallel" to jArr(encoded, jObj("swipe" to "[20,30]"))), "4 integer")
-    invalidStep(jObj("parallel" to jArr(encoded, jObj("tap" to "[20,65536]"))), "65535")
+    invalidStep(jObj("parallel" to jArr(tap, jObj("hold" to "[20,30]"))), "tap or swipe")
+    invalidStep(jObj("parallel" to jArr(tap, jObj("swipe" to "[20,30]"))), "4 integer")
+    invalidStep(jObj("parallel" to jArr(tap, jObj("tap" to jArr(20,65536)))), "65535")
     val fingers = jArr(jObj("tap" to jArr(288,605)), jObj("swipe" to jArr(172,600,172,250)))
     check(run(jObj("parallel" to fingers))["ok"] == true)
-    check(run(jObj("parallel" to jArr(encoded, jObj("swipe" to "[172,600,172,250]"))))["ok"] == true)
-    check(device.gestures.size == 2 && device.gestures.first() == device.gestures.last())
-    fun equivalent(op: String, raw: String, coords: JArr) {
-        run()
-        val count = device.recorded.size
-        check(run(jObj(op to raw))["ok"] == true)
-        check(run(jObj(op to coords))["ok"] == true)
-        check(device.recorded.size == count + 2 && device.recorded[count] == device.recorded.last())
-    }
-    equivalent("tap", "[288,605]", jArr(288, 605))
-    equivalent("hold", " [288, 605] ", jArr(288, 605))
-    equivalent("swipe", "[172,600,172,250]", jArr(172, 600, 172, 250))
-    equivalent("drag", "[172,600,172,250]", jArr(172, 600, 172, 250))
+    check(device.gestures.size == 1)
+    check(run(jObj("swipe" to "[172,600,172,250]"))["ok"] == false)
     val count = device.recorded.size
     for (label in listOf("1,234", "(285,575)", "[Inbox, 2]")) {
         check(run(jObj("tap" to label))["code"] == "not_found")
@@ -492,7 +478,7 @@ private fun checkGestureArguments() {
     check(run(jObj("type" to "[288,605]"))["ok"] == true && device.recorded.last() == "input:[288,605]")
     val encodedCrop = act.execute(jObj("steps" to jArr(), "observe" to jObj("region" to "[100,30,300,150]")))
         .objOrNull("structuredContent")!!
-    check(encodedCrop["ok"] == true && encodedCrop["region"].toString() == "[100,30,300,150]")
+    check(encodedCrop["ok"] == false)
     val badCrop = act.execute(jObj("steps" to jArr(), "observe" to jObj("region" to "[12.3,30,300,150]")))
         .objOrNull("structuredContent")!!
     check(badCrop["ok"] == false)
@@ -727,11 +713,70 @@ private fun checkHarnessAct() {
         <node class="android.widget.RelativeLayout" content-desc="PigBot, 2条未读" clickable="true" bounds="[0,100][1000,300]"/>
         <node class="android.widget.Button" content-desc="取消发送" clickable="true" bounds="[0,500][100,600]"/>
     </hierarchy>"""
+    val before = device.treeCount
     check(run(jObj("tap" to "PigBot"), opts = none)["ok"] == true)
+    check(device.treeCount == before + 1)
     check(device.recorded.last() == "tap:500,200,80")
     val count = device.recorded.size
     check(run(jObj("tap" to "发送"), opts = none)["ok"] == false)
+    check(device.treeCount == before + 2)
+    check(run(jObj("tap" to jObj("label" to "PigBot")), opts = none)["ok"] == false)
     check(device.recorded.size == count)
+}
+
+private fun checkSnapshotRetirement() {
+    val started = java.util.concurrent.CountDownLatch(1)
+    val resume = java.util.concurrent.CountDownLatch(1)
+    val device = FakeDeviceBackend()
+    val backend = object : DeviceBackend by device {
+        override fun captureFrameWithTree(deadlineMs: Long): CapturedFrame {
+            started.countDown()
+            check(resume.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            return device.captureFrameWithTree(deadlineMs)
+        }
+    }
+    val engine = McpEngine(backend, FakeRenderer())
+    val worker = java.util.concurrent.Executors.newFixedThreadPool(2)
+    try {
+        val shot = worker.submit<JObj> { engine.executeTool("screenshot", JObj()) }
+        check(started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+        worker.submit { engine.clearSnapshots() }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+        resume.countDown()
+        val oldId = shot.get().objOrNull("structuredContent")!!.str("snapshot_id")
+        val click = engine.executeTool("click", jObj("snapshot_id" to oldId, "x" to 10, "y" to 10))
+        check(click.objOrNull("structuredContent")!!["code"] == "unknown_or_expired_snapshot")
+        check(device.recorded.isEmpty())
+    } finally {
+        resume.countDown()
+        worker.shutdownNow()
+    }
+}
+
+private fun checkStreamNegotiation() {
+    val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    val options = mutableListOf<Boolean>()
+    server.createContext("/v1/chat/completions") { exchange ->
+        val request = JsonCodec.parseObject(exchange.requestBody.bufferedReader().use { it.readText() })
+        val withUsage = request.has("stream_options")
+        options.add(withUsage)
+        val body = when {
+            withUsage -> """{"error":{"message":"stream_options unsupported"}}"""
+            options.size == 2 -> """{"choices":[{"message":{"tool_calls":[{"id":"a","type":"function","function":{"name":"device","arguments":"{}"}}]}}]}"""
+            else -> """{"choices":[{"message":{"content":"done"}}]}"""
+        }.toByteArray()
+        exchange.responseHeaders.add("Content-Type", "application/json")
+        exchange.sendResponseHeaders(if (withUsage) 400 else 200, body.size.toLong())
+        exchange.responseBody.use { it.write(body) }
+    }
+    server.start()
+    try {
+        val cfg = LlmConfig("http://127.0.0.1:${server.address.port}/v1/chat/completions", "", "demo",
+            maxSteps = 3, contextWindow = 128000)
+        val result = MiniHarness(McpEngine(FakeDeviceBackend(), FakeRenderer()), cfg).run("demo")
+        check(result.ok && options == listOf(true, false, false))
+    } finally {
+        server.stop(0)
+    }
 }
 
 private fun checkResponsesApi() {
@@ -826,10 +871,14 @@ private fun checkResponsesApi() {
 
         val reasoning = jObj("type" to "reasoning", "summary" to jArr(jObj("text" to "first"), jObj("text" to "second")))
         val completed = jObj("type" to "response.completed", "response" to jObj("output" to jArr(reasoning)))
-        // More than a BufferedReader's read-ahead window must remain after the terminal event.
-        val stream = ("data: $completed\n\ndata: [DONE]\n\n" + ": keepalive\n".repeat(4000)).byteInputStream()
+        val bytes = "data: $completed\n\ndata: [DONE]\n\n".toByteArray()
+        val stream = object : java.io.ByteArrayInputStream(bytes) {
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (available() == 0) throw java.net.SocketTimeoutException("read after completion")
+                return super.read(b, off, len)
+            }
+        }
         val parsed = harness.readSseResponse(stream, 1)
-        check(stream.available() == 0)
         check((parsed.arrOrNull("choices")!![0] as JObj).objOrNull("message")!!["reasoning_content"] == "first\nsecond")
     } finally {
         server.stop(0)
@@ -837,6 +886,8 @@ private fun checkResponsesApi() {
 }
 
 internal fun checkStandaloneMcp() {
+    checkSnapshotRetirement()
+    checkStreamNegotiation()
     checkResponsesApi()
     checkCaptureSequence()
     checkLaunchHint()
@@ -853,9 +904,9 @@ internal fun checkStandaloneMcp() {
 
     // 2. UiEngine redaction, compact summary, label_contains, parseBounds
     val backend = FakeDeviceBackend()
-    val tree = UiEngine.parseHierarchy(backend.xml)
-    check(UiEngine.parseBounds("[-10,20][300,400]") == Box(-10, 20, 300, 400))
-    check(UiEngine.parseBounds("") == Box(0, 0, 0, 0))
+    val tree = TestHierarchy.parseHierarchy(backend.xml)
+    check(TestHierarchy.parseBounds("[-10,20][300,400]") == Box(-10, 20, 300, 400))
+    check(TestHierarchy.parseBounds("") == Box(0, 0, 0, 0))
     val summary = UiEngine.summary("com.example.demo", ".MainActivity", null, tree.root)
     val targets = summary.arrOrNull("targets")!!
     check(targets.size == 3)
@@ -863,7 +914,7 @@ internal fun checkStandaloneMcp() {
     check(!pwdTarget.has("text") && !pwdTarget.has("description"))
     val foundInstall = UiEngine.match(tree, SelectorSpec(labelContains = "安装"))
     check(foundInstall.size == 1 && foundInstall[0].bounds.centerX == 910 && foundInstall[0].bounds.centerY == 350)
-    check(runCatching { UiEngine.parseHierarchy("<!DOCTYPE foo><hierarchy/>") }.isFailure)
+    check(runCatching { TestHierarchy.parseHierarchy("<!DOCTYPE foo><hierarchy/>") }.isFailure)
 
     // 3. Vision contours & proposals (T + V) & zero-area password regression
     val renderer = FakeRenderer()
@@ -872,7 +923,7 @@ internal fun checkStandaloneMcp() {
     val proposals = Vision.propose(img, Box(0, 0, img.width, img.height), boxes)
     check(proposals.any { it.kind == "T" })
     check(proposals.any { it.kind == "V" })
-    val form = UiEngine.parseHierarchy("""<hierarchy>
+    val form = TestHierarchy.parseHierarchy("""<hierarchy>
         <node editable="true" bounds="[5,10][150,60]"/>
         <node clickable="true" visible-to-user="false" bounds="[5,60][150,110]"/>
         <node password="true" clickable="true" bounds="[5,110][150,160]"/>
@@ -924,7 +975,7 @@ internal fun checkStandaloneMcp() {
     // preflight & compact ui_tree
     val (preflightText, preflightPkg) = engine.preflight()
     check(preflightPkg == "com.example.demo" && preflightText.contains("policy=balanced") && preflightText.contains("Search Notes"))
-    val compactUi = callTool("ui_tree", jObj("compact" to true)).objOrNull("structuredContent")!!
+    val compactUi = callTool("ui_tree", JObj()).objOrNull("structuredContent")!!
     check(compactUi.arrOrNull("targets")!!.size == 3)
 
     // find
@@ -1499,6 +1550,12 @@ internal fun checkStandaloneMcp() {
     // Round-trip serialization + stale running task recovery on reload
     check(persistedRaw.isNotEmpty())
     val tRunning = historyStore.startTask("进行中任务", "gpt-4.1")
+    check(runCatching { TaskHistoryStore.deserialize(persistedRaw.dropLast(1)) }.isFailure)
+    check(runCatching { TaskHistoryStore.deserialize("[{}]") }.isFailure)
+    val loading = TaskHistoryStore()
+    val early = loading.startTask("new", "demo")
+    loading.restore(TaskHistoryStore.deserialize(persistedRaw))
+    check(loading.get(early.id)?.status == "running" && loading.get(t1.id) != null)
     val reloaded = TaskHistoryStore(initial = TaskHistoryStore.deserialize(persistedRaw))
     check(reloaded.get(tRunning.id)?.status == "stopped")
     check(reloaded.get(t1.id)?.finalText == "明天多云，降水概率 10%")
@@ -1743,7 +1800,7 @@ internal fun checkStandaloneMcp() {
           </node>
         </hierarchy>
     """.trimIndent()
-    val filteredTree = rpc("tools/call", jObj("name" to "ui_tree", "arguments" to jObj("compact" to true)))
+    val filteredTree = rpc("tools/call", jObj("name" to "ui_tree", "arguments" to JObj()))
         .objOrNull("result")!!.objOrNull("structuredContent")!!
     check(filteredTree.boolOrNull("keyboard") == true)
     val fTargets = filteredTree.arrOrNull("targets")!!
@@ -2253,7 +2310,7 @@ private fun checkExecutionPaths() {
     }
     device.xml = "<hierarchy>$buttons$captions</hierarchy>"
     val dense = data(call("screenshot"))
-    for (summary in listOf(dense.objOrNull("ui")!!, data(call("ui_tree", jObj("compact" to true))))) {
+    for (summary in listOf(dense.objOrNull("ui")!!, data(call("ui_tree", JObj())))) {
         val targets = summary.arrOrNull("targets")!!
         check(summary.boolOrNull("truncated") == true && targets.size == 80)
         check(targets.items.count { (it as JObj).str("text").startsWith("合计") } == 15)
@@ -2268,13 +2325,12 @@ private fun checkFrameRegressions() {
     val renderer = FakeRenderer()
     var time = 0L
     val engine = McpEngine(device, renderer, clockMs = { time }, sleeper = { time += it })
-    val args = jObj("include_ui" to true, "annotate" to false)
+    val args = jObj("annotate" to false)
     device.blankTree = true
     device.policy = SecurityPolicy.FULL_ACCESS
     device.currentPkg = "io.manoe.agent"
-    val denied = engine.executeTool("screenshot", args)
-    check(denied.objOrNull("structuredContent")?.str("code") == "protected_package")
-    check(engine.executeTool("screenshot", jObj("annotate" to false)).boolOrNull("isError") == false)
+    val ownFrame = engine.executeTool("screenshot", args)
+    check(ownFrame["isError"] == false && ownFrame.objOrNull("structuredContent")?.has("ui") == false)
     device.policy = SecurityPolicy.BALANCED
     device.currentPkg = "com.example.demo"
     check(engine.executeTool("screenshot", args).objOrNull("structuredContent")?.has("ui") == true)
@@ -2282,7 +2338,7 @@ private fun checkFrameRegressions() {
     device.combinedCaptures = 0
     device.captures = 0
     device.reads = 0
-    val observation = engine.executeTool("screenshot", jObj("include_ui" to true))
+    val observation = engine.executeTool("screenshot", JObj())
     check(observation.objOrNull("structuredContent")?.has("ui") == true)
     check(device.captures == 1 && device.reads == 0 && device.combinedCaptures == 1)
 

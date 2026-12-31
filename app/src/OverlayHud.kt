@@ -815,9 +815,7 @@ internal class OverlayHud(
         ).apply {
             gravity = Gravity.TOP or Gravity.START
             title = TITLE_CANVAS
-            if (Build.VERSION.SDK_INT >= 28) {
-                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
+            layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
         }
 
         val (screenW, screenH) = screenSize()

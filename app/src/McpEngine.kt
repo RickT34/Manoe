@@ -130,7 +130,7 @@ internal class McpToolError(val code: String, message: String = code) : Exceptio
 
 internal class McpEngine(
     private val backend: DeviceBackend,
-    renderer: ImageRenderer,
+    private val renderer: ImageRenderer,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
     private val sleeper: (Long) -> Unit = { Thread.sleep(it) },
     private val onVisualEvent: (VisualEvent) -> Unit = {}
@@ -147,7 +147,7 @@ internal class McpEngine(
     }
 
     private val execLock = Any()
-    private val snapshots = SnapshotStore(renderer, clockMs)
+    @Volatile private var snapshots = SnapshotStore(renderer, clockMs)
     private val batchId = ThreadLocal<String>()
 
     // Do not hold execLock across waits or a user window review.
@@ -163,7 +163,8 @@ internal class McpEngine(
     }
 
     fun clearSnapshots() {
-        synchronized(execLock) { snapshots.clear() }
+        // A worker may be waiting for the main thread. Retire its store without taking execLock.
+        snapshots = SnapshotStore(renderer, clockMs)
     }
 
     internal inner class Session {
@@ -243,6 +244,12 @@ internal class McpEngine(
                     ?: return Triple(JsonCodec.stringify(rpcError(id, -32602, "Missing tool name")), "tools/call", false)
                 val arguments = params.objOrNull("arguments") ?: JObj()
                 val callResult = session.call(name, arguments, cancelled)
+                if (!callResult.has("content")) {
+                    val content = JArr()
+                    callResult.remove("image")?.let { content.add(it) }
+                    content.add(jObj("type" to "text", "text" to callResult["structuredContent"].toString()))
+                    callResult.put("content", content)
+                }
                 Triple(JsonCodec.stringify(rpcResult(id, callResult)), name, callResult.boolOrNull("isError") != true)
             }
             else -> Triple(JsonCodec.stringify(rpcError(id, -32601, "Method not found: $method")), method, false)
@@ -320,9 +327,9 @@ internal class McpEngine(
                 if (Thread.currentThread().isInterrupted || cancelled()) throw McpToolError("cancelled")
                 when (name) {
                     "ui_tree" -> runUiTree()
-                    "screenshot" -> runScreenshot(args)
+                    "screenshot" -> runScreenshot(args, snapshots)
                     "find" -> wrapDataResult(runFind(args))
-                    "app" -> runApp(args)
+                    "app" -> runApp(args, snapshots)
                     "device" -> {
                         val info = backend.info(clockMs() + 5000L)
                         val meta = backend.deviceMetadata()
@@ -335,11 +342,11 @@ internal class McpEngine(
                         else status.put("package", info.effectivePkg).put("activity", info.effectiveActivity)
                         wrapDataResult(status)
                     }
-                    "click" -> runClick(args)
-                    "swipe" -> runSwipe(args)
-                    "gesture" -> runParallel(args)
-                    "input_text" -> runInputText(args)
-                    "key" -> runKey(args)
+                    "click" -> runClick(args, snapshots)
+                    "swipe" -> runSwipe(args, snapshots)
+                    "gesture" -> runParallel(args, snapshots)
+                    "input_text" -> runInputText(args, snapshots)
+                    "key" -> runKey(args, snapshots)
                     else -> toolErrorResult("unknown_tool", "Unknown tool: $name")
                 }
             }
@@ -374,40 +381,10 @@ internal class McpEngine(
         "structuredContent" to jObj("ok" to false, "code" to code, "error" to text)
     )
 
-    private fun wrapDataResult(data: Any): JObj {
-        val text = JsonCodec.stringify(data)
-        val out = jObj(
-            "isError" to false,
-            "content" to jArr(jObj("type" to "text", "text" to text))
-        )
-        if (data is JObj) {
-            out.put("structuredContent", data)
-        } else {
-            out.put("structuredContent", jObj("result" to data))
-        }
-        return out
-    }
-
-    private fun wrapFrameResult(data: JObj, frame: FramePayload?): JObj {
-        val merged = data.copy()
-        val content = JArr()
-        if (frame != null) {
-            for ((k, v) in frame.meta.entries) merged.put(k, v)
-            content.add(jObj("type" to "image", "mimeType" to frame.mime, "data" to frame.dataBase64))
-            val includeText = merged.has("ui") || merged.has("labels") ||
-                merged.has("method") || merged.has("tapped_native")
-            if (includeText) {
-                content.add(jObj("type" to "text", "text" to JsonCodec.stringify(merged)))
-            }
-        } else {
-            content.add(jObj("type" to "text", "text" to JsonCodec.stringify(merged)))
-        }
-        return jObj(
-            "isError" to false,
-            "content" to content,
-            "structuredContent" to merged
-        )
-    }
+    private fun wrapDataResult(data: Any): JObj = jObj(
+        "isError" to false,
+        "structuredContent" to if (data is JObj) data else jObj("result" to data)
+    )
 
     private fun runUiTree(): JObj {
         val deadline = clockMs() + 15_000L
@@ -464,9 +441,8 @@ internal class McpEngine(
         return McpToolError(reason, text)
     }
 
-    private fun runScreenshot(args: JObj): JObj {
+    private fun runScreenshot(args: JObj, snapshots: SnapshotStore): JObj {
         val annotate = args.boolOrNull("annotate")
-        val includeUi = args.boolOrNull("include_ui")
         val snapshotId = args.strOrNull("snapshot_id")
         var regionLabel: String? = null
         var regionBox: Box? = null
@@ -495,10 +471,10 @@ internal class McpEngine(
             showRuler = args.boolOrNull("ruler"),
             regionLabel = regionLabel,
             regionBox = regionBox,
-            snapshotId = snapshotId,
-            includeUi = includeUi
+            snapshotId = snapshotId
         )
-        return wrapFrameResult(JObj(), frame)
+        return wrapDataResult(frame.meta).put("image",
+            jObj("type" to "image", "mimeType" to frame.mime, "data" to frame.dataBase64))
     }
 
     private fun runFind(args: JObj): JArr {
@@ -537,7 +513,7 @@ internal class McpEngine(
         throw McpToolError("ambiguous_or_missing_app", msg)
     }
 
-    private fun runApp(args: JObj): JObj {
+    private fun runApp(args: JObj, snapshots: SnapshotStore): JObj {
         val action = args.str("action")
         if (action == "list") {
             require(!args.has("name") && !args.has("package")) { "Use query to filter the app list" }
@@ -575,10 +551,11 @@ internal class McpEngine(
         return info
     }
 
-    private fun runClick(args: JObj): JObj {
+    private fun runClick(args: JObj, snapshots: SnapshotStore): JObj {
         val x = args.intOrNull("x")
         val y = args.intOrNull("y")
         val selectorObj = args.objOrNull("selector")
+        val rowLabel = args.strOrNull("label")
         val targetId = args.strOrNull("target_id")
         val snapshotId = args.strOrNull("snapshot_id")
         val gesture = args.strOrNull("gesture") ?: "tap"
@@ -590,15 +567,16 @@ internal class McpEngine(
         var visualLabel = ""
         var visualBox: Box? = null
 
-        if (selectorObj != null) {
+        if (selectorObj != null || rowLabel != null) {
+            require(selectorObj == null || rowLabel == null) { "ambiguous target" }
             if (x != null || y != null || targetId != null || snapshotId != null) {
                 throw IllegalArgumentException("ambiguous target")
             }
-            val selector = SelectorSpec.fromJson(selectorObj)
+            val selector = if (selectorObj != null) SelectorSpec.fromJson(selectorObj) else SelectorSpec(label = rowLabel)
             val (parsed, info) = backend.tree(deadline)
             if (info.foregroundProtected) throw protectedError(info)
             expected = info.toTargetScreen()
-            val node = UiEngine.singleNode(parsed, selector)
+            val node = UiEngine.singleNode(parsed, selector, rowLabel)
             point = node.bounds.centerX to node.bounds.centerY
             visualBox = node.bounds
             visualLabel = node.attr("text")?.takeIf { it.isNotEmpty() }
@@ -634,7 +612,7 @@ internal class McpEngine(
         return wrapDataResult(result)
     }
 
-    private fun runParallel(args: JObj): JObj {
+    private fun runParallel(args: JObj, snapshots: SnapshotStore): JObj {
         val deadline = clockMs() + 20_000L
         val info = requireActiveTargetScreen(deadline)
         val fingers = args.arrOrNull("fingers")!!.items
@@ -655,7 +633,7 @@ internal class McpEngine(
         return wrapDataResult(jObj("ok" to true))
     }
 
-    private fun runSwipe(args: JObj): JObj {
+    private fun runSwipe(args: JObj, snapshots: SnapshotStore): JObj {
         val x1 = args.intOrNull("x1")
         val y1 = args.intOrNull("y1")
         val x2 = args.intOrNull("x2")
@@ -714,7 +692,7 @@ internal class McpEngine(
         return wrapDataResult(jObj("ok" to true))
     }
 
-    private fun runInputText(args: JObj): JObj {
+    private fun runInputText(args: JObj, snapshots: SnapshotStore): JObj {
         val text = args.str("text")
         if (text.length > 16384) throw McpToolError("invalid_length")
         val deadline = clockMs() + 15_000L
@@ -725,7 +703,7 @@ internal class McpEngine(
         return wrapDataResult(jObj("ok" to true, "method" to "accessibility", "status" to "accepted"))
     }
 
-    private fun runKey(args: JObj): JObj {
+    private fun runKey(args: JObj, snapshots: SnapshotStore): JObj {
         val keyName = args.str("key")
         if (keyName !in SUPPORTED_KEYS) throw McpToolError("unsupported_agent_capability")
         val deadline = clockMs() + 15_000L
@@ -744,12 +722,12 @@ internal class McpEngine(
     }
 
     private val TOOL_ALLOWED_ARGS: Map<String, Set<String>> = mapOf(
-        "ui_tree" to setOf("compact"),
-        "screenshot" to setOf("annotate", "region", "snapshot_id", "include_ui", "ruler"),
+        "ui_tree" to emptySet(),
+        "screenshot" to setOf("annotate", "region", "snapshot_id", "ruler"),
         "find" to setOf("selector"),
         "device" to emptySet(),
         "app" to setOf("action", "name", "package", "query"),
-        "click" to setOf("x", "y", "target_id", "snapshot_id", "selector", "gesture"),
+        "click" to setOf("x", "y", "target_id", "snapshot_id", "selector", "label", "gesture"),
         "swipe" to setOf("x1", "y1", "x2", "y2", "snapshot_id", "direction", "drag"),
         "gesture" to setOf("fingers", "snapshot_id"),
         "input_text" to setOf("text"),

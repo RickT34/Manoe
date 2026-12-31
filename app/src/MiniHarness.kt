@@ -794,6 +794,8 @@ internal class MiniHarness(
     private val onDebugEvent: (JObj) -> Unit = {},
     private val onDebugImage: (step: Int, seq: Int, toolName: String, mime: String, dataBase64: String) -> Pair<String, Int>? = { _, _, _, _, _ -> null }
 ) {
+    private var streamEnabled = true
+    private var streamUsage = config.protocol == LlmProtocol.CHAT
     private val cancelled = AtomicBoolean(false)
     internal val stopping get() = cancelled.get()
     internal var toolStep = 0
@@ -823,6 +825,8 @@ internal class MiniHarness(
     }
 
     fun run(goal: String, priorTurns: List<TaskTurn> = emptyList()): HarnessRunResult {
+        streamEnabled = true
+        streamUsage = config.protocol == LlmProtocol.CHAT
         val trimmedGoal = goal.trim()
         if (trimmedGoal.isEmpty()) return HarnessRunResult(false, "请输入任务内容。", 0)
         if (!config.isConfigured) return HarnessRunResult(false, "请先配置模型 API 地址与模型名称。", 0)
@@ -1532,30 +1536,10 @@ internal class MiniHarness(
     private fun invokeMcpTool(name: String, arguments: JObj): ToolInvocation {
         val res = actions.execute(name, arguments)
         val isError = res.boolOrNull("isError") == true
-        val content = res.arrOrNull("content")
-        var imagePair: Pair<String, String>? = null
-        val textParts = ArrayList<String>()
-        if (content != null) {
-            for (i in 0 until content.size) {
-                val block = content[i] as? JObj ?: continue
-                when (block.strOrNull("type")) {
-                    "text" -> block.strOrNull("text")?.let { textParts.add(it) }
-                    "image" -> {
-                        val mime = block.strOrNull("mimeType") ?: "image/jpeg"
-                        val data = block.strOrNull("data")
-                        if (!data.isNullOrEmpty()) imagePair = mime to data
-                    }
-                }
-            }
-        }
-        val structured = res["structuredContent"] as? JObj
-        val ui = structured?.objOrNull("ui")
-        val text = when {
-            ui != null -> compactObservation(structured!!, ui)
-            textParts.isNotEmpty() -> textParts.joinToString("\n")
-            structured != null -> JsonCodec.stringify(structured)
-            else -> "{}"
-        }
+        val imagePair = res.objOrNull("image")?.let { it.str("mimeType") to it.str("data") }
+        val structured = res.objOrNull("structuredContent")!!
+        val ui = structured.objOrNull("ui")
+        val text = if (ui != null) compactObservation(structured, ui) else JsonCodec.stringify(structured)
         val capped = if (text.length > 16_000) text.take(16_000) + "...(truncated)" else text
         return ToolInvocation(capped, imagePair, isError, structured)
     }
@@ -1600,7 +1584,7 @@ internal class MiniHarness(
                 .put("max_output_tokens", 2048)
         } else body.put(if (config.provider == LlmProvider.OPENAI) "max_completion_tokens" else "max_tokens", 2048)
         return runCatching {
-            val response = postChat(request, step, allowStream = false, summary = true)
+            val response = postChat(request, step, summary = true)
             response.objOrNull("usage")?.let {
                 account(it.intOrNull("prompt_tokens") ?: it.intOrNull("input_tokens") ?: 0,
                     it.intOrNull("completion_tokens") ?: it.intOrNull("output_tokens") ?: 0)
@@ -1616,14 +1600,13 @@ internal class MiniHarness(
     private fun postChat(
         body: JObj,
         step: Int,
-        allowStream: Boolean = true,
-        includeStreamUsage: Boolean = true,
         summary: Boolean = false
     ): JObj {
+        val allowStream = streamEnabled && !summary
         val reqPayload = if (allowStream) {
             body.copy().also {
                 it.put("stream", true)
-                if (includeStreamUsage && config.protocol == LlmProtocol.CHAT) it.put("stream_options", jObj("include_usage" to true))
+                if (streamUsage) it.put("stream_options", jObj("include_usage" to true))
             }
         } else body
         val url = URL(config.chatEndpoint())
@@ -1667,17 +1650,14 @@ internal class MiniHarness(
                     if (failure is PreviousResponseMissing || failure is ContextLengthException) throw failure
                     if (status in setOf(404, 405, 501)) throw IllegalStateException("HTTP $status: 无法访问 Responses API。请检查地址或在模型预设中选择 Chat Completions。")
                 }
-                if (allowStream && includeStreamUsage && status == 400 &&
-                    (lower.contains("stream_options") || lower.contains("include_usage"))
-                ) {
-                    if (activeConn === conn) activeConn = null
-                    runCatching { conn.disconnect() }
-                    return postChat(body, step, allowStream = true, includeStreamUsage = false)
-                }
-                if (allowStream && status == 400 && lower.contains("stream")) {
-                    if (activeConn === conn) activeConn = null
-                    runCatching { conn.disconnect() }
-                    return postChat(body, step, allowStream = false, includeStreamUsage = false)
+                if (allowStream && status == 400 && ("stream" in lower || "include_usage" in lower)) {
+                    if (streamUsage && ("stream_options" in lower || "include_usage" in lower)) {
+                        streamUsage = false
+                    } else {
+                        streamEnabled = false
+                    }
+                    conn.disconnect()
+                    return postChat(body, step)
                 }
                 if (status == 400 && (lower.contains("context_length") || lower.contains("maximum context") || lower.contains("too many tokens"))) {
                     throw ContextLengthException("HTTP 400: $detail", ModelContextResolver.extractLimitFromError(detail))
@@ -1702,7 +1682,6 @@ internal class MiniHarness(
     }
 
     internal fun readSseResponse(stream: InputStream, step: Int): JObj {
-        var completedResponse: JObj? = null
         val reasoningBuf = ThoughtBuffer()
         val contentBuf = ThoughtBuffer()
         val toolAccs = LinkedHashMap<Int, ToolCallAcc>()
@@ -1727,8 +1706,6 @@ internal class MiniHarness(
         BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
             while (!cancelled.get()) {
                 val line = reader.readLine() ?: break
-                // Drain the remaining SSE body, including any trailing [DONE], before connection reuse.
-                if (completedResponse != null) continue
                 val trimmed = line.trim()
                 if (!trimmed.startsWith("data:")) continue
                 val payload = trimmed.removePrefix("data:").trim()
@@ -1741,8 +1718,7 @@ internal class MiniHarness(
                         "response.reasoning_summary_text.delta" -> reasoningBuf.append(chunk.strOrNull("delta").orEmpty())
                         "response.completed" -> {
                             maybeEmitThought(force = true)
-                            completedResponse = ResponsesApi.decode(chunk.objOrNull("response") ?: error("Missing response"))
-                            continue
+                            return ResponsesApi.decode(chunk.objOrNull("response") ?: error("Missing response"))
                         }
                         "response.incomplete" -> throw ResponsesApi.incomplete(chunk.objOrNull("response") ?: chunk)
                         "response.failed" -> throw ResponsesApi.failure(
@@ -1785,7 +1761,7 @@ internal class MiniHarness(
             }
         }
         if (config.protocol == LlmProtocol.RESPONSES) {
-            return completedResponse ?: throw IOException("Responses stream ended before response.completed")
+            throw IOException("Responses stream ended before response.completed")
         }
         maybeEmitThought(force = true)
 

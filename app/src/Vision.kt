@@ -676,7 +676,6 @@ internal class SnapshotStore(
         regionLabel: String? = null,
         regionBox: Box? = null,
         snapshotId: String? = null,
-        includeUi: Boolean? = null,
     ): FramePayload {
         var captureNs = 0L
         val parent: SnapshotView
@@ -698,8 +697,8 @@ internal class SnapshotStore(
             expiresMs = clockMs() + TTL_MS
             val tree = captured.tree ?: try {
                 source.dumpHierarchy()
-            } catch (e: Exception) {
-                if (includeUi == true) throw e
+            } catch (e: Rejected) {
+                if (e.code != "not_ready" && !(e.code == "protected_package" && state.pkg == "io.manoe.agent")) throw e
                 null
             }
             val masks = LinkedHashSet<Box>(captured.masks)
@@ -729,11 +728,10 @@ internal class SnapshotStore(
         }
         val masks = parent.masks
         val ui = parent.ui
-        if (includeUi == true && ui == null) throw VisionError("snapshot_ui_unavailable")
         val candidates = ui?.controls.orEmpty().filter {
             it.box.centerX in box.left until box.right && it.box.centerY in box.top until box.bottom
         }
-        val details = if (ui != null && includeUi != false) {
+        val details = if (ui != null) {
             UiEngine.summary(state.pkg, ui.activity, ui.keyboard, ui.root, box, candidates, ui.truncated)
         } else null
         val count = details?.arrOrNull("targets")?.items?.count { (it as JObj).has("target_id") }

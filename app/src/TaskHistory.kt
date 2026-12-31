@@ -153,7 +153,7 @@ internal data class TaskRecord(
             val steps = ArrayList<TaskStepDetail>(stepsArr?.size ?: 0)
             if (stepsArr != null) {
                 for (i in 0 until stepsArr.size) {
-                    val s = stepsArr[i] as? JObj ?: continue
+                    val s = stepsArr[i] as JObj
                     steps.add(TaskStepDetail.fromJson(s))
                 }
             }
@@ -161,7 +161,7 @@ internal data class TaskRecord(
             val turns = ArrayList<TaskTurn>(turnsArr?.size ?: 0)
             if (turnsArr != null) {
                 for (i in 0 until turnsArr.size) {
-                    val t = turnsArr[i] as? JObj ?: continue
+                    val t = turnsArr[i] as JObj
                     turns.add(TaskTurn.fromJson(t))
                 }
             }
@@ -213,24 +213,26 @@ internal class TaskHistoryStore(
         }
 
         fun deserialize(raw: String): List<TaskRecord> {
-            val parsed = runCatching { JsonCodec.parse(raw) }.getOrNull() as? JArr ?: return emptyList()
-            val out = ArrayList<TaskRecord>(parsed.size)
-            for (i in 0 until parsed.size) {
-                val obj = parsed[i] as? JObj ?: continue
-                runCatching {
-                    val rec = TaskRecord.fromJson(obj)
-                    if (rec.id.isNotEmpty() && rec.goal.isNotEmpty()) out.add(rec)
-                }
+            val parsed = JsonCodec.parse(raw) as JArr
+            val ids = HashSet<String>()
+            return parsed.items.map {
+                val record = TaskRecord.fromJson(it as JObj)
+                require(record.id.isNotBlank() && ids.add(record.id) && record.goal.isNotBlank())
+                record
             }
-            return out.sortedByDescending { it.sortTimeMs }.take(MAX_RECORDS)
         }
     }
 
     private val rng = SecureRandom()
     private val records = ArrayList<TaskRecord>()
 
-    init {
-        val normalized = initial.map { rec ->
+    init { restore(initial) }
+
+    // Tasks may already have started while the disk read was in flight.
+    @Synchronized
+    fun restore(initial: List<TaskRecord>) {
+        val currentIds = records.mapTo(HashSet()) { it.id }
+        val normalized = initial.filterNot { it.id in currentIds }.map { rec ->
             if (rec.status == "running") {
                 rec.copy(
                     status = "stopped",
@@ -239,7 +241,8 @@ internal class TaskHistoryStore(
                 )
             } else rec
         }
-        records.addAll(normalized.sortedByDescending { it.sortTimeMs }.take(MAX_RECORDS))
+        records.addAll(normalized)
+        sortAndTrim()
     }
 
     private fun nextId(): String {

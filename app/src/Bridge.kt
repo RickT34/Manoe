@@ -21,7 +21,7 @@ private class Surface(val root: Node, val screen: TargetScreen, val bounds: Rect
                       window: Rect, generation: Long, val contentTarget: ReviewTarget?) {
     val key = WindowKey(screen, root.windowId, generation, bounds.frame(), ime?.frame(), window.frame())
 }
-private class Inspection(val tree: ParsedHierarchy?, val masks: List<Rect>)
+private class Inspection(val tree: ParsedHierarchy, val masks: List<Rect>)
 private fun Node.rect() = Rect().also(::getBoundsInScreen)
 private fun Node.hasPasswordInputType(): Boolean {
     val type = inputType and (EditorInfo.TYPE_MASK_CLASS or EditorInfo.TYPE_MASK_VARIATION)
@@ -374,7 +374,7 @@ class Bridge : AccessibilityService() {
         return if (needsFilter) capped.filter { it >= ' ' || it in "\t\n\r" } else capped
     }
 
-    private fun inspect(s: Surface, buildTree: Boolean): Inspection {
+    private fun inspect(s: Surface): Inspection {
         val policy = agent.policy
         val masks = ArrayList<Rect>()
         var count = 0
@@ -422,13 +422,13 @@ class Bridge : AccessibilityService() {
                 }
                 SecurityPolicy.FULL_ACCESS -> isPwd
             }
-            val r = if (buildTree || isPwd) n.rect() else null
-            if (isPwd && r != null && shouldMaskNodeBounds(r.frame(), s.screen.width, s.screen.height, explicitPassword)) {
+            val r = n.rect()
+            if (isPwd && shouldMaskNodeBounds(r.frame(), s.screen.width, s.screen.height, explicitPassword)) {
                 masks.add(r)
             }
             val childInPassword = inPassword || (nodeSensitive && (explicitPassword || supportsInput))
             val childCount = n.childCount
-            val children = if (buildTree && childCount > 0) ArrayList<UiNode>(minOf(childCount, 32)) else null
+            val children = if (childCount > 0) ArrayList<UiNode>(minOf(childCount, 32)) else null
             for (i in 0 until childCount) {
                 if (count >= maxNodes) {
                     truncated = true
@@ -438,8 +438,6 @@ class Bridge : AccessibilityService() {
                 val builtChild = walk(child, i, depth + 1, childInPassword)
                 if (children != null && builtChild != null) children.add(builtChild)
             }
-            if (!buildTree) return null
-            checkNotNull(r)
             val text = if (isPwd || redactSensitive) "" else rawText
             val desc = if (isPwd || redactSensitive) "" else rawDesc
             val hint = if (isPwd || redactSensitive) "" else rawHint
@@ -473,16 +471,11 @@ class Bridge : AccessibilityService() {
         } catch (_: RuntimeException) {
             throw Rejected("not_ready", "node_recycled")
         }
-        val hierarchy = if (buildTree) {
-            val topChildren = if (rootNode != null) listOf(rootNode) else emptyList()
-            val wrapper = UiNode(
-                "hierarchy",
-                mapOf("rotation" to s.screen.rotation.toString()),
-                topChildren,
-                s.bounds.box()
-            )
-            ParsedHierarchy(wrapper, truncated)
-        } else null
+        val wrapper = UiNode(
+            "hierarchy", mapOf("rotation" to s.screen.rotation.toString()),
+            listOfNotNull(rootNode), s.bounds.box()
+        )
+        val hierarchy = ParsedHierarchy(wrapper, truncated)
         return Inspection(hierarchy, masks)
     }
 
@@ -590,7 +583,7 @@ class Bridge : AccessibilityService() {
         try {
             live()
             requireSafe(current.screen.fits(bitmap.width, bitmap.height), "display_changed", "image_size_mismatch")
-            val inspected = if (wantTree) inspect(current, buildTree = true) else null
+            val inspected = if (wantTree) inspect(current) else null
             val area = current.bounds
             val canvas = Canvas(bitmap)
             val black = Paint().apply { color = Color.BLACK }
@@ -824,8 +817,7 @@ class Bridge : AccessibilityService() {
 
     internal fun readTree(deadline: Long, live: () -> Unit): Pair<ParsedHierarchy, DeviceInfoSnapshot> =
         withSurface("tree", deadline, live) { current, dispatch ->
-            val tree = inspect(current, buildTree = true).tree
-                ?: throw Rejected("not_ready", "empty_hierarchy")
+            val tree = inspect(current).tree
             dispatch()
             tree to surfaceInfo(current)
         }

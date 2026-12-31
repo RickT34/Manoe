@@ -81,9 +81,10 @@ async def verify_mcp(port: int, token: str) -> None:
                     assert stale.isError and stale.structuredContent["completed"] == 0
             clicked = await session.call_tool("act", tap)
             assert not clicked.isError and clicked.structuredContent["completed"] == 1
-            for value in ("[288,605]", [288, 605]):
-                result = await session.call_tool("act", {"steps": [{"tap": value}]})
-                assert not result.isError and result.structuredContent["completed"] == 1
+            result = await session.call_tool("act", {"steps": [{"tap": [288, 605]}]})
+            assert not result.isError and result.structuredContent["completed"] == 1
+            string_label = await session.call_tool("act", {"steps": [{"tap": "[288,605]"}]})
+            assert string_label.isError
             crop = await session.call_tool("act", {
                 "steps": [], "observe": {"region": [100, 90, 150, 120]}
             })
@@ -132,7 +133,7 @@ fun main(args: Array<String>) {
         override fun isAccessibilityReady() = true
         override fun deviceMetadata() = DeviceMeta("AndroidTest", 35, 1080, 1920, SecurityPolicy.BALANCED, sessionCapabilities(35))
         override fun info(deadlineMs: Long) = mkInfo()
-        override fun tree(deadlineMs: Long) = UiEngine.parseHierarchy(xml) to mkInfo()
+        override fun tree(deadlineMs: Long) = TestHierarchy.parseHierarchy(xml) to mkInfo()
         override fun capturePixelImage(deadlineMs: Long) = PixelImage(1080, 1920, IntArray(1080 * 1920) { 0xff203040.toInt() }) to mkInfo()
         override fun apps(deadlineMs: Long) = listOf("com.example.sdk" to "SDK Demo")
         override fun tap(x: Int, y: Int, durationMs: Int, expected: TargetScreen, deadlineMs: Long) {}
@@ -178,6 +179,7 @@ fun main(args: Array<String>) {
                 str(ROOT / "app/src/DeviceProfile.kt"),
                 str(ROOT / "app/src/JsonCodec.kt"),
                 str(ROOT / "app/src/UiEngine.kt"),
+                str(ROOT / "app/test/TestHierarchy.kt"),
                 str(ROOT / "app/src/Vision.kt"),
                 str(ROOT / "app/src/HarnessAct.kt"),
                 str(ROOT / "app/src/McpEngine.kt"),

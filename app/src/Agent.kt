@@ -31,7 +31,6 @@ class Stop : BroadcastReceiver() {
         if (agent.harnessRunning && !agent.running) {
             agent.stopHarness()
         } else {
-            agent.stopHarness()
             agent.stop("已通过通知栏停止 MCP 服务。", userInitiated = true)
         }
     }
@@ -65,7 +64,8 @@ class Agent : Application() {
     private val ioWriter = Executors.newSingleThreadExecutor { r ->
         Thread(r, "manoe-io-writer").apply { isDaemon = true }
     }
-    private val pendingHistory = java.util.concurrent.atomic.AtomicReference<List<TaskRecord>?>()
+    private val historyWriteQueued = java.util.concurrent.atomic.AtomicBoolean()
+    private var historyLoaded = false // Accessed only on ioWriter.
     private val pendingKeys = java.util.concurrent.atomic.AtomicReference<List<ApiKeyRecord>?>()
     private val harnessExecutor = Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(this) }
@@ -125,8 +125,6 @@ class Agent : Application() {
     internal val boundPort: Int get() = httpServer?.boundPort ?: config.port
     internal var stopping = false
         private set
-    internal var busy = false
-        private set
     internal var message = ""
         private set
 
@@ -184,15 +182,15 @@ class Agent : Application() {
 
         debugTraces = DebugTraceStore(File(filesDir, "debug_traces"))
 
-        val storedHistory = runCatching { vault.loadTaskHistory() }.getOrDefault(emptyList())
-        taskHistory = TaskHistoryStore(
-            initial = storedHistory,
-            onChanged = { list ->
-                taskHistoryVersion++
-                if (pendingHistory.getAndSet(list) == null) {
-                    ioWriter.execute {
-                        val snapshot = pendingHistory.getAndSet(null) ?: return@execute
-                        runCatching { vault.saveTaskHistory(snapshot) }.onFailure {
+        taskHistory = TaskHistoryStore(onChanged = {
+            taskHistoryVersion++
+            if (historyWriteQueued.compareAndSet(false, true)) {
+                ioWriter.execute {
+                    historyWriteQueued.set(false)
+                    if (historyLoaded) {
+                        try {
+                            vault.saveTaskHistory(taskHistory.listAll())
+                        } catch (_: Exception) {
                             handler.post {
                                 message = "任务历史保存失败，请检查设备剩余空间。"
                                 changed?.invoke()
@@ -201,7 +199,23 @@ class Agent : Application() {
                     }
                 }
             }
-        )
+        })
+        ioWriter.execute {
+            try {
+                taskHistory.restore(vault.loadTaskHistory())
+                historyLoaded = true
+            } catch (_: Exception) {
+                handler.post {
+                    message = "任务历史读取失败，已保留原文件。本次启动期间的新任务仅保存在内存中。"
+                    changed?.invoke()
+                }
+                return@execute
+            }
+            handler.post {
+                taskHistoryVersion++
+                changed?.invoke()
+            }
+        }
 
         mcpEngine = McpEngine(
             backend = AndroidDeviceBackend(this),
@@ -340,7 +354,7 @@ class Agent : Application() {
     }
 
     internal fun setPolicy(next: SecurityPolicy) {
-        if (running || harnessRunning || busy || policy == next) return
+        if (running || harnessRunning || policy == next) return
         if (runCatching { vault.savePolicy(next) }.isFailure) {
             message = "无法保存安全策略设置。"
             changed?.invoke()
@@ -352,7 +366,7 @@ class Agent : Application() {
     }
 
     internal fun updateConfig(next: ServerConfig) {
-        if (running || busy || config == next) return
+        if (running || config == next) return
         if (!next.validPort) {
             message = "端口必须在 1024..65535 之间。"
             changed?.invoke()
@@ -430,7 +444,7 @@ class Agent : Application() {
 
     internal fun onSystemTrigger(source: String) {
         handler.post {
-            if (!desiredActive || !config.autoStart || running || stopping || busy) return@post
+            if (!desiredActive || !config.autoStart || running || stopping) return@post
             if (bridge == null || !notifications()) return@post
             if (!config.keepOnLock && !unlocked()) return@post
             message = if (source == "boot") "开机自启动：已恢复本地 MCP 服务。" else "无障碍服务已恢复：已自动启动 MCP 服务。"
@@ -543,7 +557,7 @@ class Agent : Application() {
     }
 
     internal fun start(fromAuto: Boolean = false) {
-        if (running || stopping || busy) return
+        if (running || stopping) return
         if (!notifications()) {
             message = "请先开启前台通知权限。"
             changed?.invoke()
@@ -772,7 +786,7 @@ class Agent : Application() {
     ) {
         synchronized(harnessLogsLock) { harnessLogs.clear() }
         val taskId = record.id
-        val debugSession = debugTraces.startSession(taskId, stepOffset = stepOffset)
+        val debugSession by lazy { debugTraces.startSession(taskId, stepOffset = stepOffset) }
         val reviews = WindowReviews()
         lateinit var harness: MiniHarness
         harness = MiniHarness(
@@ -812,7 +826,7 @@ class Agent : Application() {
         changed?.invoke()
 
         harnessExecutor.execute {
-            val gestureListener: (GestureDebugEvent) -> Unit = { g -> debugSession.recordGesture(g) }
+            val gestureListener = debugSession::recordGesture
             bridge?.onGestureDebug = gestureListener
             val until = SystemClock.elapsedRealtime() + 450L
             while (dashboardFocused && !harness.stopping && SystemClock.elapsedRealtime() < until) {

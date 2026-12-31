@@ -15,22 +15,27 @@ internal class Vault(private val context: Context) {
     private val keyPrefs = context.getSharedPreferences("mcp_keys", Context.MODE_PRIVATE)
     private val policyPrefs = context.getSharedPreferences("policy", Context.MODE_PRIVATE)
     private val alias = "manoe.mcp.keys.v1"
-    private val historyFile get() = File(context.filesDir, "task_history.json")
+    private val historyFile = android.util.AtomicFile(File(context.filesDir, "task_history.json"))
 
     fun loadTaskHistory(): List<TaskRecord> {
-        val file = historyFile
-        if (!file.exists()) return emptyList()
-        val raw = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: return emptyList()
-        return TaskHistoryStore.deserialize(raw)
+        if (!historyFile.baseFile.exists()) return emptyList()
+        return TaskHistoryStore.deserialize(historyFile.readFully().toString(Charsets.UTF_8))
     }
 
     fun saveTaskHistory(records: List<TaskRecord>) {
-        val raw = TaskHistoryStore.serialize(records)
-        val tmp = File(context.filesDir, "task_history.json.tmp")
-        tmp.writeText(raw, Charsets.UTF_8)
-        if (!tmp.renameTo(historyFile)) {
-            historyFile.writeText(raw, Charsets.UTF_8)
-            tmp.delete()
+        val stream = historyFile.startWrite()
+        try {
+            val writer = stream.bufferedWriter(Charsets.UTF_8)
+            writer.write("[")
+            records.forEachIndexed { index, record ->
+                if (index > 0) writer.write(",")
+                JsonCodec.writeTo(writer, record.toJson())
+            }
+            writer.flush()
+            historyFile.finishWrite(stream)
+        } catch (e: Exception) {
+            historyFile.failWrite(stream)
+            throw e
         }
     }
 

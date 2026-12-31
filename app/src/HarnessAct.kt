@@ -210,32 +210,15 @@ internal class HarnessAct(
     }
     private val target = Regex("[TV][0-9]{2,}")
 
-    private fun decodeCoords(raw: Any, count: Int): Any {
-        if (raw !is String) return raw
-        val text = raw.trim()
-        if (!text.startsWith('[') || !text.endsWith(']') || ',' !in text) return raw
-        val array = try { JsonCodec.parse(text) } catch (_: JsonSyntaxError) { return raw }
-        if (array !is JArr || !array.items.all { it is Number }) return raw
-        return coords(array, count)
-    }
-
-    // Some providers serialize the array a second time inside the step.
-    // Decode before batch validation so all snapshot and mutation guards still apply.
-    private fun gestureValue(op: String, raw: Any): Any = when (op) {
-        "tap", "hold", "double" -> decodeCoords(raw, 2)
-        "swipe", "drag" -> decodeCoords(raw, 4)
-        "parallel" -> {
-            require(raw is JArr && raw.size in 2..5) { "parallel requires 2..5 fingers" }
-            jArrFromList(raw.items.map { finger ->
-                require(finger is JObj && finger.size() == 1 && (finger.has("tap") || finger.has("swipe"))) {
-                    "Each parallel finger must have exactly one tap or swipe"
-                }
-                val key = finger.keys().single()
-                val count = if (key == "tap") 2 else 4
-                coords(decodeCoords(finger[key] ?: errorArgs("Missing parallel $key coordinates"), count), count)
-            })
-        }
-        else -> raw
+    private fun parallelFingers(raw: Any): JArr {
+        require(raw is JArr && raw.size in 2..5) { "parallel requires 2..5 fingers" }
+        return jArrFromList(raw.items.map { finger ->
+            require(finger is JObj && finger.size() == 1 && (finger.has("tap") || finger.has("swipe"))) {
+                "Each parallel finger must have exactly one tap or swipe"
+            }
+            val key = finger.keys().single()
+            coords(finger[key], if (key == "tap") 2 else 4)
+        })
     }
 
     private fun coords(value: Any?, count: Int): JArr {
@@ -269,16 +252,14 @@ internal class HarnessAct(
         options.boolOrNull("ruler")
         if (options.has("region")) {
             require(raw.size == 0 && snapshot != null) { "Crop with steps=[] after a screenshot" }
-            val region = decodeCoords(options["region"] ?: errorArgs("Missing region"), 4)
-            if (region !is String) {
-                coords(region, 4)
-                options.put("region", region)
-            }
+            val region = options["region"]
+            if (region !is String) coords(region, 4)
         }
         return raw.items.map { item ->
             require(item is JObj && item.size() == 1) { "Each step must have exactly one operation" }
             val op = item.keys().single()
-            val value = gestureValue(op, item[op] ?: errorArgs("Missing $op argument"))
+            val argument = item[op] ?: errorArgs("Missing $op argument")
+            val value = if (op == "parallel") parallelFingers(argument) else argument
             val byImage = when (op) {
                 "tap","hold","double" -> if (value is JObj) {
                     selector(value)
@@ -365,23 +346,11 @@ internal class HarnessAct(
                     value is JObj -> jObj("selector" to value)
                     value is JArr -> jObj("snapshot_id" to id, "x" to value[0], "y" to value[1])
                     target.matches(value as String) -> jObj("snapshot_id" to id, "target_id" to value)
-                    else -> jObj("selector" to jObj("label" to value))
+                    else -> jObj("label" to value)
                 }
                 if (op == "hold") args.put("gesture", "long")
                 if (op == "double") args.put("gesture", "double")
-                try {
-                    call("click", args)
-                } catch (e: Failure) {
-                    // Only retry a failed lookup. Never retry a dispatched gesture.
-                    if (value !is String || !args.has("selector") || e.code != "not_found") throw e
-                    // Some conversation rows use "name, unread count, preview" as their description.
-                    val found = call("find", jObj("selector" to jObj("description_contains" to value)))
-                        .objOrNull("structuredContent")!!.arrOrNull("result")!!
-                    val desc = (found.items.singleOrNull() as? JObj)?.strOrNull("description") ?: throw e
-                    if (!desc.startsWith("$value,") && !desc.startsWith("$value，")) throw e
-                    args.put("selector", jObj("description" to desc))
-                    call("click", args)
-                }
+                call("click", args)
             }
             "parallel" -> call("gesture", jObj("snapshot_id" to id, "fingers" to value))
             "swipe","drag" -> call("swipe", if (value is JArr) jObj("snapshot_id" to id, "drag" to (op == "drag"),
@@ -578,7 +547,7 @@ internal class HarnessAct(
             try {
                 val start = System.nanoTime()
                 try {
-                    val raw = if (uiOnly) call("ui_tree", jObj("compact" to true))
+                    val raw = if (uiOnly) call("ui_tree", JObj())
                         else call("screenshot", shot)
                     val data = raw.objOrNull("structuredContent")!!
                     data["capture_ms"]?.let { diagnostics.put("capture_ms", it) }
@@ -630,8 +599,8 @@ internal class HarnessAct(
     private fun response(data: JObj, raw: JObj?): JObj {
         val error = data.has("error") || data.has("observation_error")
         data.put("ok", !error)
-        val content = jArrFromList(raw?.arrOrNull("content")?.items.orEmpty().filter { (it as? JObj)?.get("type") == "image" })
-        content.add(jObj("type" to "text", "text" to data.toString()))
-        return jObj("isError" to error, "structuredContent" to data, "content" to content)
+        val result = jObj("isError" to error, "structuredContent" to data)
+        raw?.get("image")?.let { result.put("image", it) }
+        return result
     }
 }
