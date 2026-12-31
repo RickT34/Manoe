@@ -34,7 +34,7 @@ async def verify_mcp(port: int, token: str) -> None:
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
-            assert names == {"device", "app", "act", "ask_user"}, names
+            assert names == {"device", "app", "act", "ask_user", "memory"}, names
             info = await session.call_tool("device", {})
             assert info.structuredContent["package"] == "com.example.sdk"
             apps = await session.call_tool("app", {"action": "list", "query": "sdk"})
@@ -74,11 +74,26 @@ async def verify_mcp(port: int, token: str) -> None:
             target = original["ui"]["targets"][0]
             assert target["target_id"] == "T01" and target["center"] == [200, 173]
             tap = {"steps": [{"tap": "T01"}]}
+            package = {"package": "com.example.sdk"}
+            note = await session.call_tool("memory", {**package, "action": "add", "content": "签到领红包"})
+            assert not note.isError
+            note_id = note.structuredContent["id"]
             async with streamablehttp_client(url, headers=headers) as (r2, w2, _):
                 async with ClientSession(r2, w2) as second:
                     await second.initialize()
+                    notes = await second.call_tool("memory", {**package, "action": "list", "query": "红包"})
+                    assert notes.structuredContent["notes"][0]["id"] == note_id
+                    updated = await second.call_tool("memory", {
+                        **package, "action": "update", "id": note_id, "content": "每日签到"
+                    })
+                    assert not updated.isError
                     stale = await second.call_tool("act", tap)
                     assert stale.isError and stale.structuredContent["completed"] == 0
+            notes = await session.call_tool("memory", {**package, "action": "list"})
+            assert notes.structuredContent["notes"][0]["content"] == "每日签到"
+            deleted = await session.call_tool("memory", {**package, "action": "delete", "id": note_id})
+            assert not deleted.isError
+            assert (await session.call_tool("memory", {**package, "action": "list"})).structuredContent["notes"] == []
             clicked = await session.call_tool("act", tap)
             assert not clicked.isError and clicked.structuredContent["completed"] == 1
             result = await session.call_tool("act", {"steps": [{"tap": [288, 605]}]})
@@ -178,6 +193,7 @@ fun main(args: Array<String>) {
                 str(ROOT / "app/src/DeviceBackend.kt"),
                 str(ROOT / "app/src/DeviceProfile.kt"),
                 str(ROOT / "app/src/JsonCodec.kt"),
+                str(ROOT / "app/src/MemoryStore.kt"),
                 str(ROOT / "app/src/UiEngine.kt"),
                 str(ROOT / "app/test/TestHierarchy.kt"),
                 str(ROOT / "app/src/Vision.kt"),
@@ -204,7 +220,7 @@ fun main(args: Array<String>) {
                 raise RuntimeError(f"Kotlin server failed to start: {ready!r}\n{err}")
             port = int(ready.split()[1])
             asyncio.run(verify_mcp(port, token))
-            print("MCP Python SDK Streamable HTTP interop test passed (device, app, act, ask_user).")
+            print("MCP Python SDK Streamable HTTP interop test passed (device, app, act, ask_user, memory).")
         finally:
             proc.terminate()
             proc.wait(timeout=5)

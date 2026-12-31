@@ -638,6 +638,7 @@ internal fun evaluateTools(
         ToolAvailability("act", "批量操作与自动观察，当前策略 ${policy.wire}", ready && "tree" in caps, requirement),
         ToolAvailability("app", "查询和打开应用", ready, requirement),
         ToolAvailability("device", "设备状态和前台应用", ready, requirement),
-        ToolAvailability("ask_user", "请求用户接管，等待人工确认", true, "已就绪")
+        ToolAvailability("ask_user", "请求用户接管，等待人工确认", true, "已就绪"),
+        ToolAvailability("memory", "按应用读写所有 Agent 共享的记忆", true, "已就绪")
     )
 }

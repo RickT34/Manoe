@@ -65,7 +65,9 @@ class Agent : Application() {
         Thread(r, "manoe-io-writer").apply { isDaemon = true }
     }
     private val historyWriteQueued = java.util.concurrent.atomic.AtomicBoolean()
-    private var historyLoaded = false // Accessed only on ioWriter.
+    internal enum class HistoryState { LOADING, READY, FAILED }
+    @Volatile internal var historyState = HistoryState.LOADING
+        private set
     private val pendingKeys = java.util.concurrent.atomic.AtomicReference<List<ApiKeyRecord>?>()
     private val harnessExecutor = Executors.newSingleThreadExecutor()
     private val vault by lazy { Vault(this) }
@@ -187,7 +189,7 @@ class Agent : Application() {
             if (historyWriteQueued.compareAndSet(false, true)) {
                 ioWriter.execute {
                     historyWriteQueued.set(false)
-                    if (historyLoaded) {
+                    if (historyState == HistoryState.READY) {
                         try {
                             vault.saveTaskHistory(taskHistory.listAll())
                         } catch (_: Exception) {
@@ -203,8 +205,9 @@ class Agent : Application() {
         ioWriter.execute {
             try {
                 taskHistory.restore(vault.loadTaskHistory())
-                historyLoaded = true
+                historyState = HistoryState.READY
             } catch (_: Exception) {
+                historyState = HistoryState.FAILED
                 handler.post {
                     message = "任务历史读取失败，已保留原文件。本次启动期间的新任务仅保存在内存中。"
                     changed?.invoke()
@@ -220,12 +223,17 @@ class Agent : Application() {
         mcpEngine = McpEngine(
             backend = AndroidDeviceBackend(this),
             renderer = AndroidRenderer(),
+            memory = MemoryStore(vault::loadMemory, vault::saveMemory).apply {
+                onChanged = { handler.post { changed?.invoke() } }
+            },
             onVisualEvent = ::onVisualEvent
         )
 
         val screen = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 when (intent.action) {
+                    Intent.ACTION_DATE_CHANGED, Intent.ACTION_TIME_CHANGED, Intent.ACTION_TIMEZONE_CHANGED ->
+                        changed?.invoke()
                     Intent.ACTION_SCREEN_OFF -> {
                         bridge?.invalidateWindow()
                         dismissReview?.invoke()
@@ -242,6 +250,9 @@ class Agent : Application() {
             }
         }
         registerReceiver(screen, IntentFilter().apply {
+            addAction(Intent.ACTION_DATE_CHANGED)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
             addAction(Intent.ACTION_SCREEN_OFF)
             addAction(Intent.ACTION_USER_PRESENT)
         })
@@ -498,7 +509,7 @@ class Agent : Application() {
     internal fun buildAgentConfigPrompt(key: ApiKeyRecord): String {
         val url = if (config.bindAll) primaryLanUrl() else loopbackUrl()
         val extra = if (config.bindAll) "\n如果是运行在这台手机本机的 Agent（如 dsh / Termux），请将 url 改为：${loopbackUrl()}" else ""
-        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中。确认工具列表为 device、app、act 和 ask_user，再调用 act({"steps":[],"observe":{"mode":"none"}}) 验收连通性。$extra
+        return """请帮我把下面这台 Android 手机上的 Manoe Streamable HTTP MCP 服务器添加到你的 MCP 配置中。确认工具列表为 device、app、act、ask_user 和 memory，再调用 act({"steps":[],"observe":{"mode":"none"}}) 验收连通性。$extra
 
 ```json
 {
@@ -647,6 +658,13 @@ class Agent : Application() {
         pendingOpenTaskId = null
         nm.cancel(RESULT_NOTICE)
         bridge?.hud?.dismissResult(id)
+    }
+
+    internal fun <T> memoryWork(work: (MemoryStore) -> T, done: (Result<T>) -> Unit) {
+        ioWriter.execute {
+            val result = runCatching { work(mcpEngine.memory) }
+            handler.post { done(result) }
+        }
     }
 
     internal fun deleteTaskRecords(ids: Set<String>): Int {

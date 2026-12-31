@@ -37,7 +37,7 @@ compile() {
         -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar" "$@"
 }
 compile \
-    src/DeviceBackend.kt src/DeviceProfile.kt \
+    src/DeviceBackend.kt src/DeviceProfile.kt src/MemoryStore.kt \
     src/Policy.kt src/JsonCodec.kt src/UiEngine.kt src/Vision.kt \
     src/McpEngine.kt src/McpHttpServer.kt src/TaskHistory.kt src/DebugTrace.kt src/HarnessAct.kt src/MiniHarness.kt src/ResponsesApi.kt \
     test/*.kt -d "$out/tests.jar"

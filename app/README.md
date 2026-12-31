@@ -1,13 +1,13 @@
 # Manoe Android App (`app/`)
 
-Pure-Kotlin, zero-third-party-runtime-dependency Android app (`io.manoe.agent`, ~2.8 MB APK) for autonomous agent phone control (`minSdk 30` / Android 11+, `targetSdk 35`), built around an embedded Streamable HTTP MCP core (`device`, `app`, `act`, `ask_user`) paired with a built-in streaming OpenAI-compatible AI runner and live on-screen action HUD.
+Pure-Kotlin, zero-third-party-runtime-dependency Android app (`io.manoe.agent`, ~2.8 MB APK) for autonomous agent phone control (`minSdk 30` / Android 11+, `targetSdk 35`), built around an embedded Streamable HTTP MCP core (`device`, `app`, `act`, `ask_user`, `memory`) paired with a built-in streaming OpenAI-compatible AI runner and live on-screen action HUD.
 
 ## Modules (`app/src/`)
 
 | File | Responsibility |
 | --- | --- |
 | `MiniHarness.kt` | Built-in OpenAI Chat Completions tool-calling agent loop with SSE streaming (`stream=true` + JSON fallback), paragraph-opening `ThoughtSummarizer`, token-based `ContextCompactor`, multi-preset model configs, multimodal vision forwarding, and instant cancellation |
-| `HarnessAct.kt` | Unified `device`, `app`, `act`, and `ask_user` tool schema, argument validation, batched step execution (`tap`/`hold`/`double`/`drag`/`parallel`/`swipe`/`type`/`key`/`find`/`wait`), adaptive observation timing, transient retries, and `LoopDetector` |
+| `HarnessAct.kt` | Unified `device`, `app`, `act`, `ask_user`, and `memory` tool schema, argument validation, batched step execution (`tap`/`hold`/`double`/`drag`/`parallel`/`swipe`/`type`/`key`/`find`/`wait`), adaptive observation timing, transient retries, and `LoopDetector` |
 | `McpEngine.kt` | Embedded Streamable HTTP MCP core (`Mcp-Session-Id` lifecycle), serialized execution lane, `VisualEvent` emission, `ApiKeyManager` (`mn_...` tokens with cached hashes and async persistence), and gesture/wait primitives |
 | `McpHttpServer.kt` | Pure JDK `ServerSocket` HTTP/1.1 Streamable HTTP server (`/mcp`, `/health`, Bearer auth, session management, chunked & content-length bodies) |
 | `UiEngine.kt` | Direct in-process `UiNode` hierarchy model & XML parser, password redaction, `compact` target summary, `Selector` (`text`/`label`/`description`, `*_contains`, `resource_id`, `class_name`, `index`), and UI control signature hashing |

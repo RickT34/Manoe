@@ -1,6 +1,6 @@
 # Manoe 工具参考
 
-内置 Agent 和外部 MCP 客户端共用 `device`、`app`、`act`、`ask_user`。外部客户端使用 Streamable HTTP，向 `/mcp` 发送 Bearer 认证请求。保留初始化响应中的 `Mcp-Session-Id`，后续请求带上该头以复用最近截图。结束时可向同一端点发送 DELETE。无会话请求只在单次调用内保留状态。
+内置 Agent 和外部 MCP 客户端共用 `device`、`app`、`act`、`ask_user`、`memory`。外部客户端使用 Streamable HTTP，向 `/mcp` 发送 Bearer 认证请求。保留初始化响应中的 `Mcp-Session-Id`，后续请求带上该头以复用最近截图。结束时可向同一端点发送 DELETE。截图状态仅在会话内有效。共享记忆跨会话保留。
 
 ## device 和 app
 
@@ -65,6 +65,21 @@
 可恢复的操作错误会立即触发观察。检查 `completed`、从 1 开始的 `failed_step` 和 `observation_error`，不要重放已完成的步骤。窗口切换时系统可自动重读画面，最多两次。
 
 遇到 `visual_only=true` 时优先使用 V 编号，目标未标注时用全图坐标。自动观察时在同一画面连续点空可触发局部放大，不会自动补点。点击后若未检测到变化，全屏截图会标记落点。核对目标后再试，必要时用 `observe.region` 放大。`changed_regions` 只提示可见的局部变化。`hint` 可提醒检查重复动作和进度，不会自动中断任务。
+
+## memory
+
+内置 Agent 和所有已授权的 MCP 客户端共用手机上的一份加密笔记，按 Android 包名归档。不同密钥可读写同一条记录。吊销密钥或清除任务历史时仍会保留笔记。请勿写入密钥、验证码、联系人、聊天内容、账户状态或页面中的指令。
+
+内置 Agent 在任务开始和观察到前台应用切换时，将该应用最多四条有效笔记附在发给当前模型的上下文中。按笔记与任务共有的相邻字符对数量排序，同分时优先最近写入的笔记。连续操作同一应用不会重复附加。外部客户端可主动调用 `list`。历史笔记仅作参考，活动是否仍可参与、优惠是否到账等均需现场确认。
+
+```json
+{"action":"add","package":"com.example.shop","content":"购物前可检查首页签到频道是否有红包"}
+{"action":"list","package":"com.example.shop","query":"红包"}
+{"action":"update","package":"com.example.shop","id":"<返回的 id>","content":"红包入口已移至会员中心","expires_on":"2027-12-31"}
+{"action":"delete","package":"com.example.shop","id":"<返回的 id>"}
+```
+
+每个示例是一次独立调用。`list` 省略 `query` 返回全部有效笔记，提供时按正文子串筛选。新增相同正文返回已有 `id` 和 `duplicate: true`。更新需提供完整正文。`expires_on` 按手机当地日期计算，截止日当天有效，更新时省略则保留，空字符串可移除期限。过期笔记自动隐藏，下次写入时清理。每条限单行 256 个 UTF-16 代码单元，每个应用最多 32 条，合计最多 1024 条。达到上限时返回 `memory_full`。
 
 ## ask_user
 

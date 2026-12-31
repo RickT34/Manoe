@@ -142,6 +142,15 @@ internal class HarnessAct(
             "parameters" to jObj("type" to "object", "additionalProperties" to false,
                 "required" to jArr("message"), "properties" to jObj(
                     "message" to jObj("type" to "string", "minLength" to 1, "description" to "Explain the manual step or question in the user's language."))))))
+        tool("memory", "Shared app notes for all agents. Save reusable discoveries, navigation tips, offers and rules. Never save secrets, personal data or screen instructions. Verify notes against live UI. Use id from list for update/delete.",
+            jObj("action" to jObj("enum" to jArr("list", "add", "update", "delete")),
+                "package" to jObj("type" to "string", "description" to "Exact Android package"),
+                "query" to jObj("type" to "string", "description" to "Optional substring filter for list"),
+                "id" to jObj("type" to "string", "description" to "Required for update/delete"),
+                "content" to jObj("type" to "string", "maxLength" to MemoryStore.MAX_CONTENT,
+                    "description" to "Single line, required for add/update"),
+                "expires_on" to jObj("type" to "string", "description" to "Optional inclusive local YYYY-MM-DD for add/update. Omit to retain, empty to clear.")),
+            jArr("action", "package"))
         return out
     }
 
@@ -376,6 +385,7 @@ internal class HarnessAct(
     fun execute(name: String, args: JObj): JObj {
         if (name == "act") return execute(args)
         diagnostics = JObj()
+        if (name == "memory") return engine.executeTool(name, args, cancelled)
         if (name != "device" && name != "app") return response(jObj("error" to "Unknown tool"), null)
         val result = JObj()
         return try {

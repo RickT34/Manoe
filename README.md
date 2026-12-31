@@ -36,7 +36,7 @@
 **Manoe**（`manoe`，源自法语 *manœuvre* 灵巧操纵 × *manus* 手）将 **内置流式 AI 执行器、端侧精准视觉定位与开放 MCP 内核** 全部打包进了一个 **~2.8 MB 的纯 Kotlin 安卓单 APK**，无需电脑后端、无需数据线/ADB/Root：
 
 - **🤖 独立 AI 执行 + 实时屏幕可视化**：支持多模型预设与一键测活拉模型，填入任意 OpenAI 兼容 API 即可在首页下达自然语言任务；执行时实时展示思考摘要与手势轨迹，内置自动上下文压缩、任务历史续跑与调试包导出。
-- **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user` 四个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与毫秒延时，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
+- **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user`、`memory` 五个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与毫秒延时，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
 - **🎯 端侧融合视觉定位与标尺**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、3×3 分区放大（`R`）、全图坐标标尺与点空落点反馈（详见 [精准页面定位](#-精准页面定位)）。
 - **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置两档本地安全策略（`balanced` / `full-access`）与单次窗口审查机制。
 
@@ -131,7 +131,7 @@
 
 ## 🎯 精准页面定位
 
-内置 Agent 和外部 MCP 共用 `device`、`app`、`act` 和 `ask_user`。用 `app({"action":"open","name":"微信"})` 打开应用并自动观察，用 `device({})` 查看设备状态；调用 `act({"steps":[]})` 观察当前页面，得到控件编号（例如下图的 `T06`）后即可传入 `act({"steps":[{"tap":"T06"}]})` 点击并自动返回结果。外部客户端需保留初始化响应中的 `Mcp-Session-Id`。
+内置 Agent 和外部 MCP 共用 `device`、`app`、`act`、`ask_user` 和 `memory`。用 `app({"action":"open","name":"微信"})` 打开应用并自动观察，用 `device({})` 查看设备状态；调用 `act({"steps":[]})` 观察当前页面，得到控件编号（例如下图的 `T06`）后即可传入 `act({"steps":[{"tap":"T06"}]})` 点击并自动返回结果。外部客户端需保留初始化响应中的 `Mcp-Session-Id`。
 
 <div align="center">
   <img src="docs/assets/page-targeting.png" alt="系统秒表原图、T/V 全屏标注与像素标尺，以及点击 T06 后秒表运行界面" width="100%">
@@ -159,7 +159,7 @@ Manoe/
 │   └── toolchain.lock       # SHA-256 锁定的 Kotlin 2.1.21 与 Android Build Tools
 ├── tests/
 │   └── test_mcp_interop.py  # 官方 Python MCP SDK Streamable HTTP 互操作测试
-├── docs/                    # 架构设计、MCP 工具参考与排错指南
+├── docs/                    # 产品功能清单、架构设计、MCP 工具参考与排错指南
 └── AGENTS.md                # AI Agent 自动接入指南
 ```
 
@@ -175,6 +175,7 @@ python3 tests/test_mcp_interop.py
 
 ### 技术文档
 
+- [产品功能清单](docs/product-spec.md)
 - [Android App 模块说明](app/README.md)
 - [MCP 内核与工具参考](docs/mcp-tools.md)
 - [端侧架构与安全设计](docs/architecture.md)

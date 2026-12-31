@@ -206,10 +206,21 @@ internal class TaskHistoryStore(
         const val MAX_DETAIL_CHARS = 4_500
         const val MAX_FINAL_CHARS = 24_000
 
-        fun serialize(records: List<TaskRecord>): String {
-            val arr = JArr()
-            for (r in records) arr.add(r.toJson())
-            return JsonCodec.stringify(arr)
+        fun writeTo(out: Appendable, records: List<TaskRecord>) {
+            out.append('[')
+            records.forEachIndexed { index, record ->
+                if (index > 0) out.append(',')
+                JsonCodec.writeTo(out, record.toJson())
+            }
+            out.append(']')
+        }
+
+        fun serialize(records: List<TaskRecord>): String = buildString { writeTo(this, records) }
+
+        fun readPersisted(raw: String): List<TaskRecord> {
+            // The old streaming writer omitted only the final array delimiter.
+            val missingEnd = raw == "[" || (raw.startsWith("[{") && raw.endsWith('}'))
+            return deserialize(if (missingEnd) raw + "]" else raw)
         }
 
         fun deserialize(raw: String): List<TaskRecord> {

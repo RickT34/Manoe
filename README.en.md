@@ -36,7 +36,7 @@
 **Manoe** (`manoe`, inspired by French *manœuvre* × Latin *manus*) packs a **built-in streaming AI runner, on-device precision visual targeting, and an open MCP core** into a single **~2.8 MB pure-Kotlin Android APK** — no PC backend, no USB / ADB, no Root:
 
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Manage multiple OpenAI-compatible model presets with one-tap connectivity & model discovery, and run natural-language tasks directly from the home tab with real-time thinking overlays, automatic context compaction, searchable task continuation, and ZIP debug bundle export.
-- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, and `ask_user` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and timed waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
+- **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, `ask_user`, and `memory` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and timed waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
 - **🎯 On-Device Hybrid Visual Targeting & Rulers**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 region zooming (`R`), full-screen pixel rulers, and tap-miss crosshair feedback (see [Precision Page Targeting](#-precision-page-targeting)).
 - **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, two device-local security policies (`balanced` / `full-access`), and per-run window overlap review.
 
@@ -131,7 +131,7 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-The built-in agent and external MCP clients share four tools: `device`, `app`, `act`, and `ask_user`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect device status. Call `act({"steps":[]})` to observe the current screen, then tap a returned control (such as `T06` below) with `act({"steps":[{"tap":"T06"}]})` to act and observe automatically. Keep the `Mcp-Session-Id` returned at initialization.
+The built-in agent and external MCP clients share five tools including `device`, `app`, `act`, `ask_user`, and `memory`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect device status. Call `act({"steps":[]})` to observe the current screen, then tap a returned control (such as `T06` below) with `act({"steps":[{"tap":"T06"}]})` to act and observe automatically. Keep the `Mcp-Session-Id` returned at initialization.
 
 <div align="center">
   <img src="docs/assets/page-targeting-en.png" alt="Clock app stopwatch, T/V full-screen labels with edge pixel ruler, and stopwatch running after tapping T06" width="100%">
@@ -159,7 +159,7 @@ Manoe/
 │   └── toolchain.lock       # SHA-256 pinned Kotlin 2.1.21 and Android Build Tools
 ├── tests/
 │   └── test_mcp_interop.py  # Official MCP Python SDK Streamable HTTP interop test
-├── docs/                    # Architecture, MCP tools reference, troubleshooting
+├── docs/                    # Product spec, architecture, MCP tools reference, troubleshooting
 └── AGENTS.md                # AI agent onboarding guide
 ```
 
@@ -175,6 +175,7 @@ python3 tests/test_mcp_interop.py
 
 ### Technical Guides
 
+- [Product Features (Chinese)](docs/product-spec.md)
 - [Android App Module Guide](app/README.md)
 - [MCP Core & Tool Reference](docs/mcp-tools.md)
 - [On-Device Architecture & Security](docs/architecture.md)

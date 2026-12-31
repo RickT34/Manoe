@@ -49,9 +49,13 @@ Streamable HTTP MCP 配置模板：
 
 连通验收：
 1. `GET http://<地址>:18080/health` 返回 `{"ok":true,"server":"manoe-standalone","accessibility_ready":true,...}`。
-2. 确认 MCP 工具列表为 `device`、`app`、`act` 和 `ask_user`。调用 `act({"steps":[],"observe":{"mode":"none"}})`，确认 `ok: true`。
+2. 确认 MCP 工具列表为 `device`、`app`、`act`、`ask_user` 和 `memory`。调用 `act({"steps":[],"observe":{"mode":"none"}})`，确认 `ok: true`。
 
 ---
+
+## 产品功能与开发参考
+
+开发、审查和测试时参考[产品功能清单](docs/product-spec.md)。实现细节见[架构文档](docs/architecture.md)，接口约定见[MCP 工具参考](docs/mcp-tools.md)。
 
 ## 安全红线、能力边界与开发测试
 

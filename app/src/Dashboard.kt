@@ -34,6 +34,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.text.SimpleDateFormat
+import java.time.LocalDate
 import java.util.Date
 import java.util.Locale
 
@@ -50,6 +51,7 @@ class Dashboard : Activity() {
 
     private enum class Tab(val label: String, val iconName: String) {
         TASK("任务", "ic_sparkles"),
+        MEMORY("记忆", "ic_book"),
         CONNECT("连接", "ic_link"),
         SETTINGS("设置", "ic_settings")
     }
@@ -65,6 +67,8 @@ class Dashboard : Activity() {
     private var taskSearchQuery = ""
     private val refreshSearch = Runnable { renderTaskHistoryList() }
     private var taskVisibleLimit = TASK_PAGE_SIZE
+    private val checkedTasks = linkedSetOf<String>()
+    private lateinit var memoryPage: MemoryPage
     private var selectedTaskId: String? = null
     private val expandedStepIndices = LinkedHashSet<Int>()
     private var renderedDetailTaskId: String? = null
@@ -87,7 +91,7 @@ class Dashboard : Activity() {
         val headRow: LinearLayout,
         val summaryView: TextView,
         val chevronView: TextView?,
-        val detailBox: LinearLayout?
+        val detailBox: Lazy<LinearLayout>?
     )
 
     private val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
@@ -183,11 +187,6 @@ class Dashboard : Activity() {
     override fun onResume() {
         super.onResume()
         agent.changed = update
-        val pending = agent.pendingOpenTaskId
-        if (pending != null) {
-            agent.clearPendingResult(pending)
-            openTaskDetail(pending)
-        }
         refreshUi(force = true)
     }
 
@@ -196,6 +195,11 @@ class Dashboard : Activity() {
     override fun onBackPressed() {
         if (selectedTaskId != null) {
             closeTaskDetail()
+            return
+        }
+        if (activeTab == Tab.TASK && checkedTasks.isNotEmpty()) {
+            checkedTasks.clear()
+            renderTaskHistoryList()
             return
         }
         super.onBackPressed()
@@ -220,17 +224,30 @@ class Dashboard : Activity() {
                 return
             }
         }
-        val fromExtra = intent?.getStringExtra(EXTRA_OPEN_TASK_ID)
-        val target = fromExtra ?: agent.pendingOpenTaskId
-        if (!target.isNullOrBlank()) {
-            agent.clearPendingResult(target)
-            intent?.removeExtra(EXTRA_OPEN_TASK_ID)
-            openTaskDetail(target)
+    }
+
+    private fun selectPendingTask() {
+        val target = intent?.getStringExtra(EXTRA_OPEN_TASK_ID)?.takeIf { it.isNotBlank() }
+            ?: agent.pendingOpenTaskId ?: return
+        // Keep the notification intent intact until the asynchronous restore has settled.
+        val state = agent.historyState
+        val found = agent.taskHistory.get(target) != null
+        if (!found && state == Agent.HistoryState.LOADING) return
+        intent?.removeExtra(EXTRA_OPEN_TASK_ID)
+        agent.clearPendingResult(target)
+        if (found) selectTask(target)
+        else if (state == Agent.HistoryState.READY) {
+            Toast.makeText(this, "找不到这条任务记录", Toast.LENGTH_SHORT).show()
         }
     }
 
     private fun openTaskDetail(taskId: String) {
         if (agent.taskHistory.get(taskId) == null) return
+        selectTask(taskId)
+        refreshUi(force = true)
+    }
+
+    private fun selectTask(taskId: String) {
         showingOnboarding = false
         activeTab = Tab.TASK
         if (selectedTaskId != taskId) {
@@ -239,7 +256,6 @@ class Dashboard : Activity() {
             taskDetailFollowUpInput.setText("")
             taskDetailScroll.scrollTo(0, 0)
         }
-        refreshUi(force = true)
     }
 
     private fun closeTaskDetail() {
@@ -382,11 +398,12 @@ class Dashboard : Activity() {
         rootLayout.addView(headerBar, LinearLayout.LayoutParams(-1, -2))
         rootLayout.addView(kit.divider())
 
-        // 2. Persistent 4-Page Stack
+        // 2. Persistent page stack
         pageStack = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(-1, 0, 1f)
         }
         buildTaskPage()
+        memoryPage = MemoryPage(this, kit, agent)
         connectColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(kit.dp(16), kit.dp(14), kit.dp(16), kit.dp(24))
@@ -404,6 +421,7 @@ class Dashboard : Activity() {
         onboardingPage = wrapScroll(onboardingColumn)
 
         pageStack.addView(taskPage, FrameLayout.LayoutParams(-1, -1))
+        pageStack.addView(memoryPage.root, FrameLayout.LayoutParams(-1, -1))
         pageStack.addView(connectPage, FrameLayout.LayoutParams(-1, -1))
         pageStack.addView(settingsPage, FrameLayout.LayoutParams(-1, -1))
         pageStack.addView(onboardingPage, FrameLayout.LayoutParams(-1, -1))
@@ -456,6 +474,7 @@ class Dashboard : Activity() {
                 minimumHeight = kit.dp(52)
                 setOnClickListener {
                     if (activeTab != tab) {
+                        checkedTasks.clear()
                         activeTab = tab
                         refreshUi(force = true)
                     }
@@ -729,6 +748,7 @@ class Dashboard : Activity() {
                     val q = s?.toString().orEmpty()
                     if (q != taskSearchQuery) {
                         taskSearchQuery = q
+                        checkedTasks.clear()
                         taskVisibleLimit = TASK_PAGE_SIZE
                         taskSearchClearBtn.visibility = if (q.isNotEmpty()) View.VISIBLE else View.GONE
                         taskSearchInput.removeCallbacks(refreshSearch)
@@ -755,7 +775,7 @@ class Dashboard : Activity() {
     }
 
     private fun syncWindowSecureFlag() {
-        if (agent.policy == SecurityPolicy.FULL_ACCESS) {
+        if (agent.policy == SecurityPolicy.FULL_ACCESS && activeTab != Tab.MEMORY) {
             window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         } else {
             window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -763,6 +783,7 @@ class Dashboard : Activity() {
     }
 
     private fun refreshUi(force: Boolean = false) {
+        selectPendingTask()
         syncWindowSecureFlag()
         val perms = permissionStatus()
         val policy = agent.policy
@@ -784,6 +805,7 @@ class Dashboard : Activity() {
         headerBar.visibility = if (showingOnboarding || showingDetail) View.GONE else View.VISIBLE
         onboardingPage.visibility = if (showingOnboarding && !showingDetail) View.VISIBLE else View.GONE
         taskPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.TASK) View.VISIBLE else View.GONE
+        memoryPage.root.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.MEMORY) View.VISIBLE else View.GONE
         connectPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.CONNECT) View.VISIBLE else View.GONE
         settingsPage.visibility = if (!showingOnboarding && !showingDetail && activeTab == Tab.SETTINGS) View.VISIBLE else View.GONE
         bottomNav.visibility = if (imeVisible || showingOnboarding || showingDetail) View.GONE else View.VISIBLE
@@ -846,7 +868,8 @@ class Dashboard : Activity() {
             agent.harnessStatus, agent.lastHarnessResult, agent.taskHistoryVersion, taskSearchQuery, taskVisibleLimit,
             keys.size, keys.firstOrNull()?.lastUsed,
             calls.size, calls.firstOrNull()?.timestampMs, steps.size, steps.firstOrNull()?.summary,
-            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs
+            showLanEndpoint, showRestrictedDiagram, showToolsList, showAllLogs, agent.mcpEngine.memory.version,
+            if (activeTab == Tab.MEMORY) LocalDate.now() else null
         ).joinToString("|")
         if (!force && stamp == lastRenderStamp) return
         lastRenderStamp = stamp
@@ -858,6 +881,7 @@ class Dashboard : Activity() {
         } else {
             when (activeTab) {
                 Tab.TASK -> updateTaskPage(perms, cfg, llm, aiRunning)
+                Tab.MEMORY -> memoryPage.refresh(force)
                 Tab.CONNECT -> renderConnectPage(perms, cfg, active, aiRunning, keys, calls)
                 Tab.SETTINGS -> renderSettingsPage(perms, policy, cfg, active, aiRunning)
             }
@@ -959,48 +983,6 @@ class Dashboard : Activity() {
         renderTaskHistoryList()
     }
 
-    private fun chooseTasksToDelete() {
-        val tasks = agent.taskHistory.search(taskSearchQuery).filter { it.status != "running" }
-        if (tasks.isEmpty()) {
-            Toast.makeText(this, "没有可删除的任务记录", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val labels = tasks.map { "${formatTaskTime(it.sortTimeMs)}  ·  ${it.goal.take(80)}" }.toTypedArray()
-        val dialog = AlertDialog.Builder(this)
-            .setTitle(if (taskSearchQuery.isBlank()) "选择任务记录" else "选择搜索结果")
-            .setMultiChoiceItems(labels, null as BooleanArray?, null)
-            .setNeutralButton("全选", null)
-            .setNegativeButton("取消", null)
-            .setPositiveButton("删除", null)
-            .create()
-        dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        dialog.show()
-        val list = dialog.listView
-        val selectAll = dialog.getButton(AlertDialog.BUTTON_NEUTRAL)
-        val delete = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-        fun syncButtons() {
-            val count = list.checkedItemCount
-            selectAll.text = if (count == tasks.size) "取消全选" else "全选"
-            delete.text = "删除 ($count)"
-            delete.isEnabled = count > 0
-        }
-        list.setOnItemClickListener { _, _, _, _ -> syncButtons() }
-        selectAll.setOnClickListener {
-            val checked = list.checkedItemCount != tasks.size
-            for (i in tasks.indices) list.setItemChecked(i, checked)
-            syncButtons()
-        }
-        delete.setOnClickListener {
-            val ids = tasks.indices.filter { list.isItemChecked(it) }.map { tasks[it].id }.toSet()
-            confirm("删除 ${ids.size} 条任务记录？", "将永久删除所选任务的输出、执行轨迹和调试文件。运行中的任务会保留。", "确认删除") {
-                dialog.dismiss()
-                val count = agent.deleteTaskRecords(ids)
-                Toast.makeText(this, "已删除 $count 条任务记录", Toast.LENGTH_SHORT).show()
-            }
-        }
-        syncButtons()
-    }
-
     private fun renderTaskHistoryList() {
         val totalAll = agent.taskHistory.listAll().size
         val page = agent.taskHistory.page(taskSearchQuery, taskVisibleLimit)
@@ -1010,15 +992,9 @@ class Dashboard : Activity() {
         } else {
             "匹配 ${page.totalMatching} / $totalAll"
         }
-        taskHistoryCountSlot.addView(LinearLayout(this).apply {
-            gravity = Gravity.CENTER_VERTICAL
-            addView(kit.pill(countLabel, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root)
-            if (page.totalMatching > 0) {
-                addView(kit.compactChipButton("批量删除", null, Palette.SURFACE_ALT, Palette.CRIMSON, Palette.BORDER) {
-                    chooseTasksToDelete()
-                }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = kit.dp(6) })
-            }
-        })
+        val selectable = page.items.filter { it.status != "running" }.map { it.id }.toSet()
+        checkedTasks.retainAll(selectable)
+        taskHistoryCountSlot.addView(kit.pill(countLabel, Palette.SURFACE_ALT, Palette.TEXT_SECONDARY).root)
 
         taskHistoryListBox.removeAllViews()
         if (page.items.isEmpty()) {
@@ -1043,12 +1019,40 @@ class Dashboard : Activity() {
             return
         }
 
+        val controls = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val boxes = mutableMapOf<String, CheckBox>()
+        fun updateSelection() {
+            controls.removeAllViews()
+            val all = checkedTasks.size == selectable.size
+            controls.addView(kit.compactChipButton(if (all) "取消全选" else "全选本页", fg = Palette.EMERALD) {
+                boxes.values.forEach { it.isChecked = !all }
+            })
+            val count = checkedTasks.size
+            controls.addView(kit.text(if (count > 0) "已选 $count" else "", 12f, Palette.TEXT_SECONDARY, maxLines = 1)
+                .apply { gravity = Gravity.CENTER }, LinearLayout.LayoutParams(0, -2, 1f))
+            if (count > 0) {
+                controls.addView(kit.compactChipButton("删除", fill = Palette.CRIMSON_BG, fg = Palette.CRIMSON,
+                    strokeColor = Palette.CRIMSON_BG) {
+                    val ids = checkedTasks.toSet()
+                    confirm("删除 ${ids.size} 条任务记录？", "所选任务的输出、执行轨迹和调试文件将永久删除。", "确认删除") {
+                        checkedTasks.clear()
+                        val deleted = agent.deleteTaskRecords(ids)
+                        renderTaskHistoryList()
+                        Toast.makeText(this, "已删除 $deleted 条任务记录", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+        }
+        if (selectable.isNotEmpty()) {
+            updateSelection()
+            taskHistoryListBox.addView(controls, kit.lpMatchWrap())
+        }
+
         for ((idx, rec) in page.items.withIndex()) {
             val (statusIcon, statusTint, statusBg) = taskStatusVisual(rec.status)
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = kit.ripple(Palette.SURFACE_ALT, 12, Palette.BORDER, 1)
-                setPadding(kit.dp(13), kit.dp(11), kit.dp(12), kit.dp(11))
+                setPadding(0, kit.dp(11), kit.dp(12), kit.dp(11))
                 isClickable = true
                 isFocusable = true
                 setOnClickListener { openTaskDetail(rec.id) }
@@ -1087,7 +1091,30 @@ class Dashboard : Activity() {
                 kit.lpMatchWrap(5)
             )
 
-            taskHistoryListBox.addView(row, kit.lpMatchWrap(if (idx == 0) 2 else 8))
+            val item = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+            fun highlight(checked: Boolean) {
+                item.background = if (checked) kit.shape(Palette.EMERALD_BG, 12, Palette.EMERALD_DARK, 1)
+                    else kit.shape(Palette.SURFACE_ALT, 12, Palette.BORDER, 1)
+            }
+            val box = CheckBox(this).apply {
+                isEnabled = rec.id in selectable
+                isChecked = rec.id in checkedTasks
+                contentDescription = "选择任务 ${rec.goal.take(60)}"
+                buttonTintList = android.content.res.ColorStateList(
+                    arrayOf(intArrayOf(android.R.attr.state_checked), intArrayOf()),
+                    intArrayOf(Palette.EMERALD, if (isEnabled) Palette.TEXT_SECONDARY else Palette.BORDER_BRIGHT))
+                filterTouchesWhenObscured = true
+                setOnCheckedChangeListener { _, checked ->
+                    if (checked) checkedTasks.add(rec.id) else checkedTasks.remove(rec.id)
+                    highlight(checked)
+                    updateSelection()
+                }
+            }
+            if (box.isEnabled) boxes[rec.id] = box
+            highlight(box.isChecked)
+            item.addView(box, LinearLayout.LayoutParams(kit.dp(42), kit.dp(48)).apply { marginStart = kit.dp(6) })
+            item.addView(row, LinearLayout.LayoutParams(0, -2, 1f))
+            taskHistoryListBox.addView(item, kit.lpMatchWrap(if (idx == 0 && selectable.isEmpty()) 2 else 8))
         }
 
         if (page.hasMore) {
@@ -1141,7 +1168,9 @@ class Dashboard : Activity() {
         )
         holder.summaryView.maxLines = if (expanded) Int.MAX_VALUE else 2
         holder.chevronView?.text = if (expanded) "收起 ▴" else "详情 ▾"
-        holder.detailBox?.visibility = if (expanded) View.VISIBLE else View.GONE
+        holder.detailBox?.let { box ->
+            if (expanded || box.isInitialized()) box.value.visibility = if (expanded) View.VISIBLE else View.GONE
+        }
     }
 
     private fun buildStepRowView(idx: Int, stepItem: TaskStepDetail, isLast: Boolean): View {
@@ -1242,12 +1271,12 @@ class Dashboard : Activity() {
             kit.text(if (isExpanded) "收起 ▴" else "详情 ▾", 11.5f, Palette.EMERALD, bold = true)
         } else null
 
-        val detailBox = if (hasDetail) {
+        // Avoid constructing selectable text and buttons for every collapsed step on cold start.
+        val detailBox = if (hasDetail) lazy(LazyThreadSafetyMode.NONE) {
             LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 background = kit.shape(Palette.TERMINAL_BG, 10, Palette.BORDER, 1)
                 setPadding(kit.dp(11), kit.dp(9), kit.dp(11), kit.dp(9))
-                visibility = if (isExpanded) View.VISIBLE else View.GONE
                 val detailTop = LinearLayout(this@Dashboard).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
@@ -1266,7 +1295,7 @@ class Dashboard : Activity() {
                     },
                     kit.lpMatchWrap(6)
                 )
-            }
+            }.also { contentCol.addView(it, kit.lpMatchWrap(6)) }
         } else null
 
         val headRow = LinearLayout(this).apply {
@@ -1296,7 +1325,7 @@ class Dashboard : Activity() {
             }
         }
         contentCol.addView(headRow, LinearLayout.LayoutParams(-1, -2))
-        if (detailBox != null) contentCol.addView(detailBox, kit.lpMatchWrap(6))
+        if (isExpanded) detailBox?.value
 
         stepContainer.addView(marker, LinearLayout.LayoutParams(kit.dp(20), -2).apply { topMargin = kit.dp(4) })
         stepContainer.addView(contentCol, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = kit.dp(8) })

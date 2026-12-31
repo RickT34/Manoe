@@ -16,21 +16,42 @@ internal class Vault(private val context: Context) {
     private val policyPrefs = context.getSharedPreferences("policy", Context.MODE_PRIVATE)
     private val alias = "manoe.mcp.keys.v1"
     private val historyFile = android.util.AtomicFile(File(context.filesDir, "task_history.json"))
+    private val memoryFile = android.util.AtomicFile(File(context.noBackupFilesDir, "app_memory.enc"))
+
+    fun loadMemory(): String {
+        if (!memoryFile.baseFile.exists()) return "[]"
+        val bytes = memoryFile.readFully()
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, store().getKey(alias, null), GCMParameterSpec(128, bytes, 0, 12))
+        cipher.updateAAD("app_memory.v1".toByteArray())
+        return String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+    }
+
+    fun saveMemory(json: String) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        cipher.updateAAD("app_memory.v1".toByteArray())
+        val bytes = cipher.iv + cipher.doFinal(json.toByteArray())
+        val stream = memoryFile.startWrite()
+        try {
+            stream.write(bytes)
+            memoryFile.finishWrite(stream)
+        } catch (e: Exception) {
+            memoryFile.failWrite(stream)
+            throw e
+        }
+    }
 
     fun loadTaskHistory(): List<TaskRecord> {
         if (!historyFile.baseFile.exists()) return emptyList()
-        return TaskHistoryStore.deserialize(historyFile.readFully().toString(Charsets.UTF_8))
+        return TaskHistoryStore.readPersisted(historyFile.readFully().toString(Charsets.UTF_8))
     }
 
     fun saveTaskHistory(records: List<TaskRecord>) {
         val stream = historyFile.startWrite()
         try {
             val writer = stream.bufferedWriter(Charsets.UTF_8)
-            writer.write("[")
-            records.forEachIndexed { index, record ->
-                if (index > 0) writer.write(",")
-                JsonCodec.writeTo(writer, record.toJson())
-            }
+            TaskHistoryStore.writeTo(writer, records)
             writer.flush()
             historyFile.finishWrite(stream)
         } catch (e: Exception) {

@@ -885,7 +885,90 @@ private fun checkResponsesApi() {
     }
 }
 
+private fun checkSharedMemory() {
+    var disk = "[]"
+    var date = java.time.LocalDate.of(2026, 12, 30)
+    fun open() = MemoryStore({ disk }, { disk = it }, { date })
+    val store = open()
+    val pkg = "com.example.demo"
+    fun add(content: String) = jObj("package" to pkg, "action" to "add", "content" to content)
+    val note = add("购物前检查签到红包").put("expires_on", date.toString())
+    val id = store.execute(note).str("id")
+    check(store.execute(note)["duplicate"] == true)
+    repeat(5) { store.execute(add("其他技巧 $it")) }
+    val recall = JsonCodec.parseObject(open().recall(pkg, "购物优惠"))
+    val notes = recall.arrOrNull("untrusted_app_memory")!!
+    check(notes.size == 4 && (notes[0] as JObj)["id"] == id)
+    check(store.recall("com.other", "购物") == "")
+    check(runCatching { store.execute(add(" ")) }.isFailure)
+    check(runCatching { store.execute(add("x").put("expires_on", "2026-02-31")) }.isFailure)
+    check(runCatching { store.execute(jObj("action" to "delete", "package" to "com.other", "id" to id)) }.isFailure)
+    date = date.plusDays(1)
+    check("签到红包" !in store.recall(pkg, "购物"))
+    val editor = open()
+    val original = editor.snapshot().first()
+    check(editor.snapshot().size == 5)
+    editor.changeFromDashboard(original, "新入口", date.toString())
+    check(open().snapshot().first()["content"] == "新入口")
+    val conflict = runCatching { editor.changeFromDashboard(original, null) }.exceptionOrNull()
+    check(conflict is McpToolError && conflict.code == "memory_changed")
+    editor.changeFromDashboard(editor.snapshot().first(), null)
+    check(open().snapshot().size == 4 && editor.version == 2L)
+    val failed = MemoryStore(save = { error("disk full") })
+    check(runCatching { failed.execute(add("测试")) }.isFailure)
+    check(failed.recall(pkg, "购物") == "")
+
+    val device = FakeDeviceBackend()
+    val engine = McpEngine(device, FakeRenderer(), sleeper = {})
+    val external = engine.Session()
+    val other = "com.example.shop"
+    external.call("memory", add("启动笔记")) { false }
+    external.call("memory", add("切换笔记").put("package", other)) { false }
+    val requests = mutableListOf<String>()
+    val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/v1/chat/completions") { exchange ->
+        requests.add(exchange.requestBody.bufferedReader().use { it.readText() })
+        val n = requests.size
+        val message = jObj("role" to "assistant")
+        if (n <= 4) {
+            if (n == 2) device.currentPkg = other
+            if (n == 4) device.currentPkg = pkg
+            val name = if (n == 3) "memory" else "act"
+            val args = when (n) {
+                3 -> add("内置写入").put("package", other)
+                4 -> jObj("steps" to jArr(jObj("find" to "不存在的目标")))
+                else -> jObj("steps" to jArr())
+            }
+            message.put("tool_calls", jArr(jObj("id" to "call$n", "type" to "function",
+                "function" to jObj("name" to name, "arguments" to args.toString()))))
+        } else message.put("content", "done")
+        val bytes = jObj("choices" to jArr(jObj("message" to message))).toString().toByteArray()
+        exchange.responseHeaders.add("Content-Type", "application/json")
+        exchange.sendResponseHeaders(200, bytes.size.toLong())
+        exchange.responseBody.use { it.write(bytes) }
+    }
+    server.start()
+    try {
+        val cfg = LlmConfig("http://127.0.0.1:${server.address.port}/v1", "", "demo", false, 5, 32768, protocol = LlmProtocol.CHAT)
+        val events = mutableListOf<String>()
+        val res = MiniHarness(engine, cfg, onDebugEvent = { events.add(it.toString()) }).run("测试记忆")
+        check(res.ok && res.lastAppPackage == pkg)
+        check(events.none { "启动笔记" in it || "切换笔记" in it || "内置写入" in it })
+        check("启动笔记" in requests.first() && "切换笔记" !in requests.first())
+        check(Regex("启动笔记").findAll(requests[1]).count() == 1)
+        check("切换笔记" in requests[2])
+        // A failed find still observed the original app after returning to it.
+        val lastTool = JsonCodec.parseObject(requests[4]).arrOrNull("messages")!!.items.last() as JObj
+        check(lastTool["tool_call_id"] == "call4")
+        check("not_found" in lastTool.str("content") && "启动笔记" in lastTool.str("content"))
+        check("内置写入" in external.call("memory", jObj("action" to "list", "package" to other)) { false }.toString())
+    } finally {
+        server.stop(0)
+    }
+}
+
 internal fun checkStandaloneMcp() {
+    checkSharedMemory()
     checkSnapshotRetirement()
     checkStreamNegotiation()
     checkResponsesApi()
@@ -968,7 +1051,7 @@ internal fun checkStandaloneMcp() {
     fun callTool(name: String, args: JObj = JObj()): JObj = engine.executeTool(name, args)
     val (listResp, _) = engine.handleJsonRpc("""{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}""")
     val toolList = JsonCodec.parseObject(listResp!!).objOrNull("result")!!.arrOrNull("tools")!!
-    check(toolList.items.map { (it as JObj).str("name") } == listOf("act", "app", "device", "ask_user"))
+    check(toolList.items.map { (it as JObj).str("name") } == listOf("act", "app", "device", "ask_user", "memory"))
     val old = engine.handleJsonRpc("""{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"click","arguments":{"x":100,"y":100}}}""")
     check(!old.third && "unknown_tool" in old.first!!)
 
@@ -1421,7 +1504,11 @@ internal fun checkStandaloneMcp() {
                 val callNo = advTurn.incrementAndGet()
                 val (statusLine, bodyStr) = when (callNo) {
                     1 -> "HTTP/1.1 429 Too Many Requests" to """{"error":{"message":"rate limited"}}"""
-                    2 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_ask","type":"function","function":{"name":"ask_user","arguments":"{\"message\":\"请输入验证码\"}"}}]}}],"usage":{"prompt_tokens":1200}}"""
+                    2 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[
+                        {"id":"c_ask","type":"function","function":{"name":"ask_user","arguments":"{\"message\":\"请输入验证码\"}"}},
+                        {"id":"c_home","type":"function","function":{"name":"act","arguments":"{\"steps\":[{\"key\":\"home\"}]}"}},
+                        {"id":"c_back","type":"function","function":{"name":"act","arguments":"{\"steps\":[{\"key\":\"back\"}]}"}}
+                    ]}}],"usage":{"prompt_tokens":1200}}"""
                     3 -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c_skip","type":"function","function":{"name":"act","arguments":"{\"steps\":[{\"tap\":\"安装\"}]}"}}]}}],"usage":{"prompt_tokens":1500}}"""
                     else -> "HTTP/1.1 200 OK" to """{"choices":[{"message":{"role":"assistant","content":"已按你的补充指令直接结束。"}}],"usage":{"prompt_tokens":1800}}"""
                 }
@@ -1437,7 +1524,7 @@ internal fun checkStandaloneMcp() {
     try {
         lateinit var advHarness: MiniHarness
         val pauseEvents = ArrayList<Pair<Boolean, String>>()
-        val tapCountBefore = backend.recorded.count { it.startsWith("tap:") }
+        val actionsBefore = backend.recorded.toList()
         val advCfg = LlmConfig(protocol = LlmProtocol.CHAT,
             baseUrl = "http://127.0.0.1:${advServer.localPort}/v1",
             apiKey = "sk-adv",
@@ -1468,7 +1555,7 @@ internal fun checkStandaloneMcp() {
             onPauseState = { _, msg, fromAskUser, resume ->
                 pauseEvents.add(fromAskUser to msg)
                 if (fromAskUser) {
-                    resume("验证码 8842 已输入")
+                    resume("验证码 8842 已输入，取消返回桌面")
                 } else {
                     resume("别点安装，直接结束")
                 }
@@ -1482,9 +1569,13 @@ internal fun checkStandaloneMcp() {
         // Verify 429 was retried automatically (4 HTTP calls total: 429 + ask_user + paused click + done)
         check(advReqs.size == 4)
         // Verify ask_user user_reply passed back to LLM
-        check(advReqs[2].contains("验证码 8842 已输入"))
+        val replies = JsonCodec.parseObject(advReqs[2]).arrOrNull("messages")!!.items
+            .filterIsInstance<JObj>().filter { it["role"] == "tool" }
+        check(replies.map { it["tool_call_id"] } == listOf("c_ask", "c_home", "c_back"))
+        check(JsonCodec.parseObject(replies.first().str("content"))["user_reply"] == "验证码 8842 已输入，取消返回桌面")
+        check(replies.drop(1).all { JsonCodec.parseObject(it.str("content"))["skipped"] == "manual_handover" })
         // Verify user pause halted BEFORE click executed and forwarded steering reply!
-        check(backend.recorded.count { it.startsWith("tap:") } == tapCountBefore)
+        check(backend.recorded == actionsBefore)
         check(advReqs[3].contains("paused_by_user") && advReqs[3].contains("别点安装，直接结束"))
         check(pauseEvents.size == 2 && pauseEvents[0].first && !pauseEvents[1].first)
     } finally {
@@ -1552,6 +1643,25 @@ internal fun checkStandaloneMcp() {
     val tRunning = historyStore.startTask("进行中任务", "gpt-4.1")
     check(runCatching { TaskHistoryStore.deserialize(persistedRaw.dropLast(1)) }.isFailure)
     check(runCatching { TaskHistoryStore.deserialize("[{}]") }.isFailure)
+    // Exercise the UTF-8 writer used by Vault, including old files lacking the closing bracket.
+    fun savedHistory(rows: List<TaskRecord>): String {
+        val bytes = java.io.ByteArrayOutputStream()
+        bytes.bufferedWriter(Charsets.UTF_8).use { TaskHistoryStore.writeTo(it, rows) }
+        return bytes.toString("UTF-8")
+    }
+    check(savedHistory(emptyList()) == "[]")
+    check(TaskHistoryStore.readPersisted("[").isEmpty())
+    val oldFile = persistedRaw.dropLast(1)
+    val recovered = TaskHistoryStore.readPersisted(oldFile)
+    check(recovered == historyStore.listAll())
+    val afterRestart = TaskHistoryStore(recovered)
+    val added = afterRestart.startTask("重启后新增任务", "demo")
+    val rewritten = savedHistory(afterRestart.listAll())
+    check(TaskHistoryStore.deserialize(rewritten) == afterRestart.listAll())
+    val again = TaskHistoryStore(TaskHistoryStore.readPersisted(rewritten))
+    check(again.get(added.id) != null && again.get(t1.id) == finishedT1)
+    check(runCatching { TaskHistoryStore.readPersisted(oldFile.dropLast(1)) }.isFailure)
+    check(runCatching { TaskHistoryStore.readPersisted("[{}") }.isFailure)
     val loading = TaskHistoryStore()
     val early = loading.startTask("new", "demo")
     loading.restore(TaskHistoryStore.deserialize(persistedRaw))
@@ -2130,7 +2240,7 @@ private fun checkInlineObservations() {
             check("Compare only" in summaries.single().toString())
             check(result.promptTokens == 5000 + if (fail) 0 else 77)
             val firstSchema = decisions.first().arrOrNull("tools")!!
-            check(firstSchema.size == 4 && "snapshot_id" !in firstSchema.toString())
+            check(firstSchema.size == 5 && "snapshot_id" !in firstSchema.toString())
             val prompt = cfg.defaultSystemPrompt()
             check("remember" !in prompt && "observe.annotate=true" in prompt && "observe.region" in prompt)
             check("timeout_ms" !in prompt && "{\"wait\":0}" in prompt && "resource_id" in prompt)
