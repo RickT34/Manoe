@@ -22,6 +22,28 @@ while read -r hash url; do
     fi
 done < toolchain.lock
 
+stdlib="$cache/kotlin-stdlib-2.1.21.jar"
+sdk=""
+sources() { find "$@" -name '*.kt' -type f | LC_ALL=C sort; }
+mapfile -t core < <(sources src/core)
+compile() {
+    java -Xmx768m -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
+        -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib${sdk:-}" "$@"
+}
+case "${1:-all}" in
+    probe)
+        mapfile -t fixtures < <(sources test/fixtures)
+        compile "${core[@]}" "${fixtures[@]}" ../tests/SdkProbe.kt -d "${2:?probe output path required}"
+        cp "$stdlib" "$(dirname "$2")/stdlib.jar"
+        exit 0 ;;
+    test|all)
+        mapfile -t tests < <(sources test)
+        compile "${core[@]}" "${tests[@]}" -d "$out/tests.jar"
+        java -cp "$out/tests.jar:$stdlib" io.manoe.agent.TestsKt
+        if [[ ${1:-all} == test ]]; then exit 0; fi ;;
+    *) echo "Usage: bash app/build.sh [all|test|probe OUTPUT]" >&2; exit 2 ;;
+esac
+
 tools="$cache/build-tools_r36_linux.zip"
 unzip -qj "$cache/platform-34-ext7_r03.zip" '*/android.jar' -d "$out"
 unzip -qj "$tools" '*/lib/d8.jar' '*/lib/apksigner.jar' -d "$out"
@@ -31,18 +53,9 @@ if [[ -z ${AAPT2:-} && $(uname -m) == x86_64 ]]; then
     AAPT2="$out/aapt2"
 fi
 aapt="${AAPT2:-/usr/lib/android-sdk/build-tools/debian/aapt2}"
-stdlib="$cache/kotlin-stdlib-2.1.21.jar"
-compile() {
-    java -Xmx768m -cp "$cp" org.jetbrains.kotlin.cli.jvm.K2JVMCompiler \
-        -no-stdlib -no-reflect -jvm-target 1.8 -classpath "$stdlib:$out/android.jar" "$@"
-}
-compile \
-    src/DeviceBackend.kt src/DeviceProfile.kt src/MemoryStore.kt \
-    src/Policy.kt src/JsonCodec.kt src/UiEngine.kt src/Vision.kt \
-    src/McpEngine.kt src/McpHttpServer.kt src/TaskHistory.kt src/DebugTrace.kt src/HarnessAct.kt src/MiniHarness.kt src/ResponsesApi.kt \
-    test/*.kt -d "$out/tests.jar"
-java -cp "$out/tests.jar:$stdlib" io.manoe.agent.TestsKt
-compile src/*.kt -d "$out/app.jar"
+mapfile -t platform < <(sources src/android)
+sdk=":$out/android.jar"
+compile "${core[@]}" "${platform[@]}" -d "$out/app.jar"
 java -Xmx768m -cp "$out/d8.jar" com.android.tools.r8.D8 --release --min-api 30 \
     --lib "$out/android.jar" --output "$out" "$out/app.jar" "$stdlib"
 "$aapt" compile --dir res -o "$out/res.zip"

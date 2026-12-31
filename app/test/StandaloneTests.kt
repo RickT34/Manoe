@@ -1,6 +1,5 @@
 package io.manoe.agent
 
-import android.view.accessibility.AccessibilityEvent
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
@@ -2377,13 +2376,10 @@ private fun checkExecutionPaths() {
         key.copy(screen = key.screen.copy(pkg = "another.app")))) {
         check(!proof.reusable("target", changed, 1))
     }
-    for (event in listOf(AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED, AccessibilityEvent.TYPE_VIEW_SCROLLED)) {
-        check(!invalidatesWindow(event, device.currentPkg, 7, key))
-        check(invalidatesWindow(event, "com.example.other", 7, key))
-        check(invalidatesWindow(event, device.currentPkg, 8, key))
-    }
-    for (event in listOf(AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOWS_CHANGED,
-        AccessibilityEvent.TYPE_VIEW_FOCUSED)) check(invalidatesWindow(event, null, 7, key))
+    check(!invalidatesWindow(false, device.currentPkg, 7, key))
+    check(invalidatesWindow(false, "com.example.other", 7, key))
+    check(invalidatesWindow(false, device.currentPkg, 8, key))
+    check(invalidatesWindow(true, null, 7, key))
 
     val selector = jObj("selector" to jObj("label" to "搜索"))
     device.xml = """<hierarchy><node text="搜索" bounds="[10,10][100,50]"/>

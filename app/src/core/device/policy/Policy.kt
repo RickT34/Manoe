@@ -1,7 +1,5 @@
 package io.manoe.agent
 
-import android.view.accessibility.AccessibilityEvent
-
 internal class Rejected(val code: String, val detail: String? = null) : Exception()
 internal fun requireSafe(ok: Boolean, code: String = "protected_screen", detail: String? = null) {
     if (!ok) throw Rejected(code, detail)
@@ -212,10 +210,8 @@ internal fun evaluateOverlaps(
 internal data class WindowKey(val screen: TargetScreen, val id: Int, val generation: Long,
                               val bounds: Frame, val ime: Frame?, val window: Frame = bounds)
 
-internal fun invalidatesWindow(type: Int, pkg: String?, id: Int, current: WindowKey?): Boolean {
-    if (type == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED || type == AccessibilityEvent.TYPE_WINDOWS_CHANGED ||
-        type == AccessibilityEvent.TYPE_VIEW_FOCUSED || type == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED ||
-        type == AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED) return true
+internal fun invalidatesWindow(focusOrWindowChanged: Boolean, pkg: String?, id: Int, current: WindowKey?): Boolean {
+    if (focusOrWindowChanged) return true
     return current != null && ((id >= 0 && id != current.id) || (pkg != null && pkg != current.screen.pkg))
 }
 

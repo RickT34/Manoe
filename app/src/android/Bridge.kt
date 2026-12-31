@@ -80,7 +80,13 @@ class Bridge : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         val pkg = event.packageName?.toString()
-        if (!invalidatesWindow(event.eventType, pkg, event.windowId, proofs.active)) return
+        val focusOrWindowChanged = when (event.eventType) {
+            AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED, AccessibilityEvent.TYPE_WINDOWS_CHANGED,
+            AccessibilityEvent.TYPE_VIEW_FOCUSED, AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED,
+            AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED -> true
+            else -> false
+        }
+        if (!invalidatesWindow(focusOrWindowChanged, pkg, event.windowId, proofs.active)) return
         // A simultaneous foreign overlay must still invalidate an active HUD transition.
         if (isSelfHudMutationEvent(event, pkg)) return
         invalidateWindow()
