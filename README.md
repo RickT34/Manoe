@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.4-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.5-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/系统要求-Android_11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/内核协议-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -37,7 +37,8 @@
 
 - **🤖 独立 AI 执行 + 实时屏幕可视化**：支持多模型预设与一键测活拉模型，填入任意 OpenAI 兼容 API 即可在首页下达自然语言任务；执行时实时展示思考摘要与手势轨迹，内置自动上下文压缩、任务历史续跑与调试包导出。
 - **🔌 精简而强大的 MCP 内核**：内置与外部共用 `device`、`app`、`act`、`ask_user`、`memory` 五个工具，支持批量手势（点击/长按/双击/拖动/多指）、选择器与毫秒延时，并默认开放 **Streamable HTTP MCP** 接口——手机本机 `dsh` / Termux 走 `127.0.0.1` 零延迟直连，局域网电脑上的 Claude / Cursor / Codex 无线直连，搭配 Tailscale 更可安全跨公网远程操控。
-- **🎯 端侧融合视觉定位与标尺**：融合无障碍控件树（`T`）、端侧边缘轮廓视觉补全（`V`）、3×3 分区放大（`R`）、全图坐标标尺与点空落点反馈（详见 [精准页面定位](#-精准页面定位)）。
+- **应用记忆**。内置 Agent 和外部 MCP 客户端共用手机上的应用笔记。你可以在「记忆」页按应用搜索、编辑和删除笔记，也可以设置到期日。
+- **视觉定位与稳定等待**。Manoe 结合无障碍控件（`T`）、按钮填色和边缘轮廓（`V`）定位目标。批量操作后默认等待控件位置稳定，切屏时遇到暂时黑屏会自动重试截图。详见[精准页面定位](#-精准页面定位)。
 - **🛡️ 本地安全护栏**：所有密钥经硬件加密存储，密码框自动脱敏并纯黑遮盖，内置两档本地安全策略（`balanced` / `full-access`）与单次窗口审查机制。
 
 ### 相比同类项目的优势
@@ -54,11 +55,11 @@
 ## 📱 界面预览
 
 <div align="center">
-  <img src="docs/assets/app-screens.png" alt="Manoe 的任务输入与历史搜索、MCP 本机连接和权限与安全策略设置" width="100%">
+  <img src="docs/assets/app-screens.png" alt="Manoe 的任务输入、按应用管理记忆、MCP 连接和权限设置" width="100%">
 </div>
 
 <p align="center">
-  <sub>在 Redroid 15 上截取的 Manoe v0.9.2 界面，从左到右依次为<strong>任务</strong>、<strong>连接</strong>和<strong>设置</strong>。密钥前缀已遮挡。</sub>
+  <sub>Manoe v0.9.5 在 Redroid 15 上的界面，从左到右依次为<strong>任务</strong>、<strong>记忆</strong>、<strong>连接</strong>和<strong>设置</strong>。截图使用演示数据。</sub>
 </p>
 
 ---
@@ -69,8 +70,8 @@
 
 #### 第 1 步：安装 Manoe APK（Android 11–17）
 
-- 从 [Releases](../../releases) 下载最新 `manoe-v0.9.4.apk` 安装到手机；
-- 或源码 5 秒本地构建（Linux / macOS / WSL，仅需 JDK 21）：
+- 从 [Releases](../../releases) 下载已发布的 APK 并安装到手机。
+- 也可以在 Linux、macOS 或 WSL 上用 JDK 21、curl、unzip 和 Python 3 构建当前源码版本 v0.9.5。
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
   bash app/build.sh
@@ -131,15 +132,17 @@
 
 ## 🎯 精准页面定位
 
-内置 Agent 和外部 MCP 共用 `device`、`app`、`act`、`ask_user` 和 `memory`。用 `app({"action":"open","name":"微信"})` 打开应用并自动观察，用 `device({})` 查看设备状态；调用 `act({"steps":[]})` 观察当前页面，得到控件编号（例如下图的 `T06`）后即可传入 `act({"steps":[{"tap":"T06"}]})` 点击并自动返回结果。外部客户端需保留初始化响应中的 `Mcp-Session-Id`。
+调用 `act({"steps":[]})` 查看当前页面。下图中，弹窗下移后，原来「25 分钟」的位置已经变成「15 分钟」。在最新截图上确认目标编号，再调用 `act({"steps":[{"tap":"V01"}]})` 选择 25 分钟。外部客户端需保留初始化响应中的 `Mcp-Session-Id`。
 
 <div align="center">
-  <img src="docs/assets/page-targeting.png" alt="系统秒表原图、T/V 全屏标注与像素标尺，以及点击 T06 后秒表运行界面" width="100%">
+  <img src="docs/assets/page-targeting.png" alt="计时器弹窗下移，Manoe 将 15、25 和 45 分钟三个相邻按钮分别标注为 V03、V01 和 V02" width="100%">
   <br>
-  <sub>Redroid 15 系统秒表示例：左为原图，中为 Manoe 端侧 <code>T</code>（无障碍控件）/ <code>V</code>（视觉轮廓）标注与全图像素标尺，右为点击 <code>T06</code> 启动后的运行状态。实际编号随页面动态生成。</sub>
+  <sub>计时器测试画面。右图由 Manoe v0.9.5 在 Redroid 15 上生成。<code>V</code> 表示视觉候选区域，标题等不可点击内容也可能被标注。</sub>
 </div>
 
-- **批量手势与等待**：单次 `act` 支持按序执行最多 20 步（`tap` / `hold` / `double` / `drag` / `parallel` / `swipe` / `type` / `key` / `find` / `wait`），支持选择器。批次结束后默认等待控件位置稳定再返回观察。末尾可用 `{"wait":0}` 立即观察，或指定 0 至 60000 毫秒的延时。
+- **稳定等待**。单次 `act` 最多执行 20 步。批次结束或打开应用后，Manoe 默认比较连续采样的控件位置，纯视觉页面会检查较长边缘的移动。背景动画可以继续播放。末尾指定 `{"wait":0}` 可立即观察，指定 0 至 60000 毫秒可覆盖自动等待。
+- **目标复核**。同一张原图的裁剪尽量沿用已有编号。点击视觉目标前，若检测到边界明显移位，Manoe 会取消该步并返回 `visual_target_changed`。相似按钮互换位置时可能漏检，布局变化后应使用最新截图重新定位。
+- **截图重试**。切屏或加载时遇到暂时黑屏或临时截屏故障，最多重试三次，只重读画面，避免重复启动或点击。锁屏、受保护页面和系统明确禁止截图时立即停止。
 - **全图坐标系与区域放大**：放大裁剪（`observe.region` 支持 `T`/`V` 编号、九宫格 `R01`–`R09` 或像素框）后仍统一使用最近全屏截图坐标，边缘标尺直接给出全图像素位置；所有截图统一使用 `standard`，默认显示标尺。区域内可操作控件不超过 2 个时自动标注，也可用 `observe.annotate:true` 开启标注。可传 `{"steps":[],"observe":{"annotate":false,"ruler":false}}` 关闭。
 - **点击反馈与人工接管**：点击未引起界面变化时会在截图上标记落点并支持连续点空自动局部放大；调用 `ask_user` 时外部端应展示提示并等待用户完成操作后再继续。详见 [工具参考](docs/mcp-tools.md)。
 

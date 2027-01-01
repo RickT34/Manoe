@@ -6,7 +6,7 @@
 
 ## Step 1：获取并安装 Manoe APK（Android 11+）
 
-- **直接下载（推荐）**：引导用户从 GitHub Releases 下载最新 `manoe-v0.9.4.apk` 安装到手机。
+- **直接下载（推荐）**：引导用户从 GitHub Releases 下载已发布的 APK 安装到手机。如需当前源码版本 v0.9.5，可按下方步骤构建。
 - **源码构建（Linux / macOS / WSL，仅需 JDK 21 + curl + unzip + python3）**：
   ```bash
   bash app/build.sh

@@ -4,7 +4,7 @@
 
 <br/>
 
-[![Version](https://img.shields.io/badge/Android_App-v0.9.4-0EA5A4?style=flat-square)](app/README.md)
+[![Version](https://img.shields.io/badge/Android_App-v0.9.5-0EA5A4?style=flat-square)](app/README.md)
 [![Android](https://img.shields.io/badge/Android-11_--_17-3DDC84?style=flat-square&logo=android&logoColor=white)](app/README.md)
 [![Core](https://img.shields.io/badge/Core_Protocol-MCP_Streamable_HTTP-0EA5A4?style=flat-square)](docs/mcp-tools.md)
 [![License](https://img.shields.io/badge/License-Apache--2.0-D9A441?style=flat-square)](LICENSE)
@@ -37,7 +37,8 @@
 
 - **🤖 Standalone AI Runner + Live Screen Visualization**: Manage multiple OpenAI-compatible model presets with one-tap connectivity & model discovery, and run natural-language tasks directly from the home tab with real-time thinking overlays, automatic context compaction, searchable task continuation, and ZIP debug bundle export.
 - **🔌 Lean Yet Powerful MCP Core**: Powered by `device`, `app`, `act`, `ask_user`, and `memory` — supporting multi-step gesture batches (tap/hold/double/drag/multi-finger), selectors, and timed waits — exposed over **Streamable HTTP MCP** by default: zero-hop `127.0.0.1` for on-device `dsh` / Termux, wireless LAN for Claude / Cursor / Codex on your computer, and secure remote control over the internet with Tailscale.
-- **🎯 On-Device Hybrid Visual Targeting & Rulers**: Combines accessibility trees (`T`), on-device edge-contour visual completion (`V`), 3×3 region zooming (`R`), full-screen pixel rulers, and tap-miss crosshair feedback (see [Precision Page Targeting](#-precision-page-targeting)).
+- **App memory**. The built-in agent and external MCP clients share notes stored on the phone. Use the Memory tab to search by app, edit or delete notes, and set expiration dates.
+- **Visual targeting and automatic waits**. Manoe combines accessibility controls (`T`) with button fills and contours (`V`). It waits briefly for controls to settle after a batch and retries temporarily blank captures during app transitions. See [Precision Page Targeting](#-precision-page-targeting).
 - **🛡️ Local Safety Guardrails**: Hardware-encrypted key storage, automatic password redaction and black-box masking, two device-local security policies (`balanced` / `full-access`), and per-run window overlap review.
 
 ### Advantages Over Similar Projects
@@ -54,11 +55,11 @@
 ## 📱 Interface Preview
 
 <div align="center">
-  <img src="docs/assets/app-screens.png" alt="Manoe task entry and history search, local MCP connection, and permission and security settings" width="100%">
+  <img src="docs/assets/app-screens.png" alt="Manoe task entry, per-app notes, MCP connection, and permission settings" width="100%">
 </div>
 
 <p align="center">
-  <sub>Manoe v0.9.2 on Redroid 15. From left to right, <strong>Tasks</strong>, <strong>Connect</strong> and <strong>Settings</strong>. The key prefix is masked.</sub>
+  <sub>Manoe v0.9.5 on Redroid 15 with sample data. From left to right, <strong>Tasks</strong>, <strong>Memory</strong>, <strong>Connect</strong> and <strong>Settings</strong>.</sub>
 </p>
 
 ---
@@ -69,8 +70,8 @@
 
 #### Step 1: Install the Manoe APK (Android 11–17)
 
-- Download `manoe-v0.9.4.apk` from [Releases](../../releases) and install it on your phone;
-- Or build from source in seconds (Linux / macOS / WSL, JDK 21 only):
+- Download a published APK from [Releases](../../releases) and install it on your phone.
+- Alternatively, build v0.9.5 from source on Linux, macOS or WSL with JDK 21, curl, unzip and Python 3.
   ```bash
   git clone https://github.com/RickT34/Manoe.git && cd Manoe
   bash app/build.sh
@@ -131,15 +132,17 @@ Control and safety boundaries stay **100% on your device**:
 
 ## 🎯 Precision Page Targeting
 
-The built-in agent and external MCP clients share five tools including `device`, `app`, `act`, `ask_user`, and `memory`. Use `app({"action":"open","name":"Maps"})` to launch and observe, or `device({})` to inspect device status. Call `act({"steps":[]})` to observe the current screen, then tap a returned control (such as `T06` below) with `act({"steps":[{"tap":"T06"}]})` to act and observe automatically. Keep the `Mcp-Session-Id` returned at initialization.
+Call `act({"steps":[]})` to inspect the screen. In the example below, the 15-minute button moves into the old position of the 25-minute button. Check the latest labels, then call `act({"steps":[{"tap":"V01"}]})` to select 25 minutes. External clients must keep the `Mcp-Session-Id` returned at initialization.
 
 <div align="center">
-  <img src="docs/assets/page-targeting-en.png" alt="Clock app stopwatch, T/V full-screen labels with edge pixel ruler, and stopwatch running after tapping T06" width="100%">
+  <img src="docs/assets/page-targeting-en.png" alt="A timer dialog moves down. Manoe labels the 15, 25 and 45 minute buttons V03, V01 and V02." width="100%">
   <br>
-  <sub>Clock stopwatch on Redroid 15: raw screen (left), Manoe on-device <code>T</code> (accessibility) / <code>V</code> (visual contour) labels with full-screen edge pixel ruler (center), and running stopwatch after tapping <code>T06</code> (right). IDs are assigned per observation.</sub>
+  <sub>Timer test scene with labels rendered by Manoe v0.9.5 on Redroid 15. A <code>V</code> label marks a visual candidate. Some candidates, such as headings, may not be interactive.</sub>
 </div>
 
-- **Batched Gestures & Waits**: Execute up to 20 ordered steps per `act` call (`tap`, `hold`, `double`, `drag`, `parallel`, `swipe`, `type`, `key`, `find`, `wait`), with rich selectors. By default the app waits briefly for controls to settle before returning one observation. End with `{"wait":0}` to observe immediately or specify a delay of 0 to 60000 ms.
+- **Automatic waits**. Each `act` call accepts up to 20 steps. After a batch or an app launch, Manoe compares control positions across samples and checks long edges on visual surfaces. Background animations can keep playing. End with `{"wait":0}` to observe immediately or specify 0 to 60000 ms to override the automatic wait.
+- **Target checks**. Crops of the same screenshot reuse matching IDs where possible. If Manoe detects a clear shift before a visual tap, it skips the action and returns `visual_target_changed`. Similar buttons can move into each other’s positions undetected. Locate the target again after a layout change.
+- **Capture retries**. Manoe retries temporarily blank screenshots and transient capture failures up to three times during loading. It never repeats the launch or gesture. A locked screen, a protected page or an explicit capture denial stops the operation immediately.
 - **Full-Screen Coordinates & Zoom**: Pixel coordinates always reference the latest full screenshot, even after zooming with `observe.region` (`T`/`V` ID, `R01`–`R09` tile, or pixel box), and edge rulers display full-screen pixel positions directly. All screenshots use `standard` with rulers enabled by default. Areas with at most two accessible controls get automatic T/V labels. Use `observe.annotate=true` to request labels anywhere, or disable both with `{"steps":[],"observe":{"annotate":false,"ruler":false}}`.
 - **Tap Feedback & Manual Handoff**: Taps that produce no visible change mark the landing spot on the screenshot and can auto-zoom on repeated misses. When `ask_user` is returned, display the message and wait for the user before resuming. See the [Tool Reference](docs/mcp-tools.md).
 

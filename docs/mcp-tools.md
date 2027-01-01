@@ -33,6 +33,8 @@
 
 要立即查看点击后的画面，在批次末尾使用 `{"wait":0}`。
 
+切屏或加载时，如果截图暂时空白或系统报告临时截屏故障，会依次等待 200、400、800 ms，最多重新截图三次。窗口区域暂时为空时最多重试两次。只重试读取，不重复启动应用或派发操作。锁屏、受保护页面及系统明确禁止截图时立即停止。
+
 ```json
 {"steps":[{"tap":"搜索"},{"wait":0}]}
 ```
@@ -84,5 +86,5 @@
 
 - `GET http://<地址>:18080/health`（无需 Token，不泄露任何密钥）：
   ```json
-  {"ok":true,"server":"manoe-standalone","version":"0.9.4","accessibility_ready":true,"policy":"balanced"}
+  {"ok":true,"server":"manoe-standalone","version":"0.9.5","accessibility_ready":true,"policy":"balanced"}
   ```

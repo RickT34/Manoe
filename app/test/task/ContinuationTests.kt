@@ -160,7 +160,7 @@ internal fun checkHistoryAndContinuation(engine: ToolRuntime) {
         DebugTraceExporter.buildTrace(
             traceReloaded,
             DebugTraceEnv(
-                appVersion = "0.9.4", deviceModel = "TestPhone", manufacturer = "Test", androidSdk = 35,
+                appVersion = "0.9.5", deviceModel = "TestPhone", manufacturer = "Test", androidSdk = 35,
                 screenWidth = 1080, screenHeight = 2400, securityPolicy = "balanced",
                 provider = "openai", model = "gpt-5", vision = true,
                 recentMcpCalls = listOf(McpCallLog(1000L, "default", "screenshot", true, 310L, "mn_secretToken123456"))
@@ -237,7 +237,7 @@ internal fun checkHistoryAndContinuation(engine: ToolRuntime) {
         val zipOut = ByteArrayOutputStream()
         val bundleStats = debugStore.writeZipBundle(
             finishedTrace,
-            DebugTraceEnv(appVersion = "0.9.4", deviceModel = "TestPhone", androidSdk = 35),
+            DebugTraceEnv(appVersion = "0.9.5", deviceModel = "TestPhone", androidSdk = 35),
             zipOut
         )
         check(bundleStats.fileName.endsWith(".zip") && bundleStats.frameCount == 1 && bundleStats.rawEventCount == 1 && bundleStats.gestureCount == 1)

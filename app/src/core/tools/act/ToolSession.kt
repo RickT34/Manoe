@@ -300,20 +300,33 @@ internal class ToolSession(
                     time("observation_ms", start)
                 }
             } catch (e: Failure) {
-                val transientNotReady = e.code == "not_ready" && e.message in setOf(
-                    "not_ready (window_changed)", "not_ready (no_active_root)",
-                    "not_ready (no_root_package)", "not_ready (node_recycled)",
-                    "not_ready (screenshot_interval)", "not_ready (overlay_busy)"
-                )
-                val transient = transientNotReady || e.code in setOf(
-                    "display_changed", "foreground_changed_during_inspection", "no_focused_app_window"
-                )
-                if (crop || !transient || retries >= 2) throw e
+                if (crop || retries >= e.observationRetryLimit(uiOnly)) throw e
                 diagnostics.put("observation_retries", ++retries)
                 val start = System.nanoTime()
-                try { pause(200 * retries) } finally { time("auto_wait_ms", start) }
+                try { pause(200 shl (retries - 1)) } finally { time("auto_wait_ms", start) }
             }
         }
+    }
+
+    // Retry only reads. An interrupted launch or gesture may already have taken effect.
+    private fun Failure.observationRetryLimit(uiOnly: Boolean): Int = when (code) {
+        "secure_surface" -> if (!uiOnly && message in setOf(
+            "secure_surface (blank_or_secure_capture)",
+            // Android screenshot failures: internal error, invalid display, invalid window.
+            // Access denied and secure windows must go straight to handover.
+            "secure_surface (capture_failed_1)", "secure_surface (capture_failed_4)",
+            "secure_surface (capture_failed_5)"
+        )) 3 else 0
+        "window_mismatch" -> if (message in setOf(
+            "window_mismatch (empty_root_bounds)", "window_mismatch (window_changed_during_refresh)"
+        )) 2 else 0
+        "not_ready" -> if (message in setOf(
+            "not_ready (window_changed)", "not_ready (no_active_root)",
+            "not_ready (no_root_package)", "not_ready (node_recycled)",
+            "not_ready (screenshot_interval)", "not_ready (overlay_busy)", "not_ready (empty_capture)"
+        )) 2 else 0
+        "display_changed", "foreground_changed_during_inspection", "no_focused_app_window" -> 2
+        else -> 0
     }
 
     private fun imageUi(ui: JObj, data: JObj): JObj {

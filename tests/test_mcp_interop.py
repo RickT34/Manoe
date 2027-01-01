@@ -17,7 +17,7 @@ async def verify_mcp(port: int, token: str) -> None:
         async with ClientSession(read, write) as session:
             init = await session.initialize()
             assert init.serverInfo.name == "Manoe", init.serverInfo
-            assert init.serverInfo.version == "0.9.4", init.serverInfo
+            assert init.serverInfo.version == "0.9.5", init.serverInfo
 
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}

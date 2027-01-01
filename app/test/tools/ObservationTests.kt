@@ -3,11 +3,13 @@ package io.manoe.agent
 import io.manoe.agent.core.json.JObj
 import io.manoe.agent.core.json.jArr
 import io.manoe.agent.core.json.jObj
+import io.manoe.agent.core.runner.protectedHandover
 import io.manoe.agent.core.tools.ToolRuntime
 import io.manoe.agent.core.tools.act.LoopDetector
 import io.manoe.agent.core.tools.act.ToolSession
 
 internal fun checkSingleObservation() {
+    checkLoadingRetries()
     val device = FakeDeviceBackend()
     var now = 0L
     val engine = ToolRuntime(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
@@ -117,4 +119,50 @@ internal fun checkSingleObservation() {
     val missed = jObj("frame_signature" to 0L, "no_visual_change" to true, "tapped_native" to jArr(50, 100))
     check(loops.record("canvas", "double", null, missed) == null)
     check(loops.record("canvas", "double", null, missed)?.kind == "miss")
+}
+
+private fun checkLoadingRetries() {
+    val device = FakeDeviceBackend()
+    var now = 0L
+    var stopAt = Long.MAX_VALUE
+    val engine = ToolRuntime(device, FakeRenderer(), clockMs = { now }, sleeper = { now += it })
+    var launches = 0
+    var reads = 0
+    val failures = ArrayDeque<String>()
+    val session = ToolSession(engine, true, { now >= stopAt }, { now += it }) { name, args ->
+        if (name == "app") launches++
+        if (name == "screenshot") reads++
+        if (name == "screenshot" && failures.isNotEmpty()) {
+            val message = failures.removeFirst()
+            jObj("isError" to true, "structuredContent" to jObj(
+                "code" to message.substringBefore(' '), "error" to message))
+        } else engine.executeTool(name, args)
+    }
+    fun act(vararg steps: JObj) = session.execute(jObj("steps" to jArr(*steps))).objOrNull("structuredContent")!!
+    val blank = "secure_surface (blank_or_secure_capture)"
+    failures.addAll(listOf(blank, blank, blank))
+    val opened = session.execute("app", jObj("action" to "open", "name" to "Demo App"))
+        .objOrNull("structuredContent")!!
+    check(launches == 1 && reads == 4 && opened["ok"] == true && opened.has("size"))
+    check(session.diagnostics["observation_retries"] == 3 && protectedHandover(opened) == null)
+
+    failures.addAll(listOf("window_mismatch (empty_root_bounds)", "secure_surface (capture_failed_5)"))
+    check(act(jObj("tap" to "T02"))["ok"] == true)
+    check(device.recorded == listOf("open:com.example.demo", "tap:910,350,80"))
+    check(session.diagnostics["observation_retries"] == 2)
+
+    repeat(4) { failures.add(blank) }
+    val failed = act()
+    check(failures.isEmpty() && failed["observation_error"] == blank && protectedHandover(failed) != null)
+    for (error in listOf("secure_surface (capture_failed_6)", "secure_surface (capture_failed_2)",
+            "protected_screen", "screen_locked", "protected_package")) {
+        failures.add(error)
+        val before = reads
+        val denied = act()
+        check(reads == before + 1 && denied["observation_error"] == error && protectedHandover(denied) != null)
+    }
+    failures.add(blank)
+    stopAt = now + 100
+    val before = reads
+    check(act()["code"] == "cancelled" && now == stopAt && reads == before + 1)
 }
