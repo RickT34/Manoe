@@ -88,7 +88,7 @@ internal fun checkResponsesApi() {
         val result = harness.run("Test response chain")
         check(result.ok && result.finalText == "已完成" && result.promptTokens == 99 && result.completionTokens == 11) { result }
         check(thoughts.any { "正在操作" in it })
-        check(requests.size == 6 && device.recorded.size == 1 && device.captures == 4)
+        check(requests.size == 6 && device.recorded.size == 1 && device.captures == 5)
         check(progress.count { "本地历史" in it } == 1)
         for (r in requests) {
             check(!r.has("messages") && !r.has("stream_options"))

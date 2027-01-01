@@ -18,7 +18,7 @@ internal class ToolSession(
     private val invoke: (name: String, args: JObj) -> JObj
 ) {
     private companion object {
-        const val APP_OPEN_MS = 600
+        const val APP_OPEN_MS = 520
     }
 
     private val loops = LoopDetector()
@@ -64,6 +64,7 @@ internal class ToolSession(
             throw Failure(code, when {
                 error.startsWith("matched=0 ") -> throw Failure("not_found", "No matching label. For pixels use a JSON array, e.g. {\"tap\":[120,300]}.")
                 code == "unknown_or_ambiguous_target" -> "ID unavailable. Use pixels from a fresh screenshot or refresh with steps=[] and observe.annotate=true."
+                code == "visual_target_changed" -> "Target moved or disappeared. No click sent. Locate it again in the latest observation."
                 error.startsWith("matched=") -> "Ambiguous label. Choose a unique label or an ID from the latest screenshot."
                 else -> error
             })
@@ -170,7 +171,7 @@ internal class ToolSession(
                         "ambiguous_or_missing_target", "not_found", "target_disabled",
                         "unknown_or_expired_snapshot", "pixel_outside_image",
                         "unknown_or_ambiguous_target", "expired_snapshot_or_display_changed",
-                        "control_changed", "display_changed"
+                        "control_changed", "visual_target_changed", "display_changed"
                     )) {
                     return response(result, null)
                 }
@@ -205,18 +206,20 @@ internal class ToolSession(
         val crop = options.has("region")
         val operations = completed.filter { it.op != "wait" }
         val last = completed.lastOrNull()
-        val delay = if (crop || result.has("error")) 0 else last?.observationDelayMs() ?: 0
+        val delay = if (crop || result.has("error")) 0 else last?.firstSampleDelayMs() ?: 0
+        val settle = delay > 0 || result.has("requested")
         diagnostics.put("strategy", when {
             crop -> "crop"
             result.has("requested") -> "open"
             result.has("error") -> "immediate"
             last?.op == "wait" -> "explicit"
-            delay > 0 -> "default"
+            settle -> "stable"
             else -> "immediate"
         })
         autoWait(delay)
         val shot = options.copy()
         shot.remove("mode")
+        if (settle) shot.put("settle", true)
         if (crop) shot.put("snapshot_id", snapshot)
         val raw = readObservation(uiOnly, shot, crop)
         val data = raw.objOrNull("structuredContent")!!
@@ -242,6 +245,7 @@ internal class ToolSession(
             if (data.has(key)) result.put(key, data[key])
         }
         val hints = mutableListOf<String>()
+        if (raw["settled"] == false) hints.add("Layout may still be moving. Recheck the target before acting.")
         result.strOrNull("hint")?.let { hints.add(it) }
         var loopWarning: LoopDetector.Warning? = null
         if (!crop && !result.has("error")) {
@@ -285,8 +289,10 @@ internal class ToolSession(
             try {
                 val start = System.nanoTime()
                 try {
-                    val raw = if (uiOnly) call("ui_tree", JObj())
+                    val raw = if (uiOnly) call("ui_tree", if (shot["settle"] == true) jObj("settle" to true) else JObj())
                         else call("screenshot", shot)
+                    raw["samples"]?.let { diagnostics.put("stability_samples", it) }
+                    raw["settled"]?.let { diagnostics.put("settled", it) }
                     val data = raw.objOrNull("structuredContent")!!
                     data["capture_ms"]?.let { diagnostics.put("capture_ms", it) }
                     return raw

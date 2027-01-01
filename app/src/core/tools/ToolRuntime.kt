@@ -19,7 +19,7 @@ internal class ToolRuntime(
     val memory: MemoryStore = MemoryStore(),
     onVisualEvent: (VisualEvent) -> Unit = {}
 ) {
-    val device = DeviceExecutor(backend, renderer, clockMs, onVisualEvent)
+    val device = DeviceExecutor(backend, renderer, clockMs, onVisualEvent, sleeper)
     private val notes = MemoryTool(memory)
 
     internal fun executeTool(name: String, args: JObj, cancelled: () -> Boolean = { false }): JObj {

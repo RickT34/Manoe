@@ -8,13 +8,13 @@ import io.manoe.agent.core.json.jObj
 import io.manoe.agent.core.tools.MAX_WAIT_MS
 
 internal data class Step(val op: String, val value: Any) {
-    fun observationDelayMs(): Int = when (op) {
-        "type" -> 100
-        "hold" -> 150
-        "tap", "double", "drag" -> 200
-        "parallel" -> 250
-        "swipe" -> 300
-        "key" -> if (value == "back") 250 else 300
+    fun firstSampleDelayMs(): Int = when (op) {
+        "type" -> 20
+        "hold" -> 70
+        "tap", "double", "drag" -> 120
+        "parallel" -> 170
+        "swipe" -> 220
+        "key" -> if (value == "back") 170 else 220
         else -> 0 // find is read-only and wait has already run.
     }
 }

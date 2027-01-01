@@ -166,8 +166,8 @@ internal fun checkLaunchHint() {
     val confirmed = open()
     check(confirmed["opened"] == "com.android.calculator2" && !confirmed.has("hint"))
     device.blankTree = true
-    device.transientTreeFailures = 3
     for ((pkg, name) in device.apps(now)) {
+        device.transientTreeFailures = 2 // Both stability samples lack a hierarchy.
         val imageOnly = open(name)
         check(imageOnly["opened"] == pkg && imageOnly["ok"] == true && !imageOnly.has("ui"))
     }
@@ -212,7 +212,9 @@ internal fun checkToolSession() {
         val captures = device.captures
         val out = run(*steps)
         check(out["ok"] == true && !out.has("stable") && !out.has("waited_ms")) { out }
-        check(now - before == ms.toLong() && device.captures == captures + 1) { steps.toList() }
+        val settling = steps.isNotEmpty() && !steps.last().has("wait") && !steps.last().has("find")
+        check(now - before == ms.toLong() && device.captures == captures + (if (settling) 2 else 1)) { steps.toList() }
+        if (settling) check(act.diagnostics["settled"] == true && act.diagnostics["stability_samples"] == 2)
     }
     val tap = jObj("tap" to jArr(20, 30))
     val swipe = jObj("swipe" to jArr(20, 30, 100, 200))

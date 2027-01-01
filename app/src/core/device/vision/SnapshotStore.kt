@@ -62,7 +62,8 @@ internal class SnapshotView(
     val labels: List<AnnotatedLabel>,
     val ui: SnapshotUi?,
     val masks: Set<Box> = emptySet(),
-    val controls: List<UiEngine.ControlSignature> = emptyList()
+    val controls: List<UiEngine.ControlSignature> = emptyList(),
+    val visualIds: VisualIds = VisualIds()
 ) {
     // Round outwards so cropCoords can recover the entire changed area after JPEG resizing.
     fun imageBox(native: Box): Box? {
@@ -212,7 +213,17 @@ internal class SnapshotStore(
         regionLabel: String? = null,
         regionBox: Box? = null,
         snapshotId: String? = null,
-    ): FramePayload {
+    ): FramePayload = checkNotNull(observe(source, annotateView, showRuler, regionLabel, regionBox, snapshotId, null))
+
+    fun observe(
+        source: SnapshotSource,
+        annotateView: Boolean?,
+        showRuler: Boolean?,
+        regionLabel: String?,
+        regionBox: Box?,
+        snapshotId: String?,
+        wait: ObservationWait?
+    ): FramePayload? {
         var captureNs = 0L
         val parent: SnapshotView
         val frame: PixelImage
@@ -250,6 +261,7 @@ internal class SnapshotStore(
             if (!captured.masked && masks.isNotEmpty()) {
                 for (m in masks) frame.fillRect(m, 0xff000000.toInt())
             }
+            if (wait != null && !wait.accept(state, ui?.controls.orEmpty(), frame, needsVisualCheck(frame, ui))) return null
             parent = SnapshotView(
                 frame, state, expiresMs,
                 Box(0, 0, frame.width, frame.height),
@@ -284,7 +296,7 @@ internal class SnapshotStore(
         val scale = min(if (zoom) 4.0 else 1.0, Vision.STANDARD_LONG_EDGE.toDouble() / max(box.width, box.height))
         val width = max(1, (box.width * scale).roundToInt())
         val height = max(1, (box.height * scale).roundToInt())
-        val proposals = if (drawLabels) Vision.propose(frame, box, controls, renderer) else null
+        val proposals = if (drawLabels) parent.visualIds.assign(Vision.propose(frame, box, controls, renderer)) else null
         val inheritSize = snapshotId != null || zoom
         val imageRegion = if (inheritSize) regionBox ?: checkNotNull(parent.imageBox(box)) else Box(0, 0, width, height)
         val output = renderer.render(frame, box, width, height, proposals, Vision.STANDARD_JPEG_QUALITY,
@@ -299,7 +311,7 @@ internal class SnapshotStore(
         val sid = newId()
         val view = SnapshotView(frame, state, expiresMs, box,
             if (inheritSize) parent.sizeW else output.width, if (inheritSize) parent.sizeH else output.height,
-            labels, ui, masks, controls)
+            labels, ui, masks, controls, parent.visualIds)
         views[sid] = view
         while (views.size > CAPACITY || views.values.map { it.frame }.distinct().sumOf { it.width.toLong() * it.height } > MAX_TOTAL_PIXELS) {
             val eldest = views.keys.firstOrNull() ?: break
@@ -348,11 +360,16 @@ internal class SnapshotStore(
         return FramePayload(meta, mime, b64)
     }
 
+    private fun needsVisualCheck(frame: PixelImage, ui: SnapshotUi?): Boolean =
+        ui == null || ui.controls.isEmpty() || (ui.controls.size <= 2 &&
+            Vision.hasLargeSurface(Box(0, 0, frame.width, frame.height), ui))
+
     fun resolve(
         source: SnapshotSource,
         points: List<Pair<Int, Int>>,
         snapshotId: String? = null,
-        targetId: String? = null
+        targetId: String? = null,
+        verifyTap: Boolean = false
     ): List<Pair<Int, Int>> {
         if (snapshotId == null) {
             if (targetId != null) {
@@ -398,6 +415,14 @@ internal class SnapshotStore(
             }
         } else {
             checkDisplay()
+            if (verifyTap && (box != null || needsVisualCheck(view.frame, view.ui))) {
+                val (x, y) = resolved.single()
+                val live = source.captureFrame(withTree = true)
+                checkDisplay()
+                if (TargetStability.moved(view.frame, live.image, x, y, box)) {
+                    throw VisionError("visual_target_changed")
+                }
+            }
         }
         return resolved
     }

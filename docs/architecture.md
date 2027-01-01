@@ -47,7 +47,8 @@
 1. **内置与外部调用**。外部 MCP 客户端与内置 MiniHarness 共用 `device`、`app`、`act`、`memory` 和人工接管工具 `ask_user`。ToolSession 将每步操作经 ToolRuntime 交给 DeviceExecutor，沿用窗口审查、快照校验和停止检查。
    - 先用 `app({"action":"open","name":"QQ"})` 打开应用，确认前台后调用 `act({"steps":[{"tap":"PigBot"}]})`。步骤支持 tap、hold、double、drag、parallel、type、swipe、key、find、wait。每批最多 20 步，失败立即中止。`completed` 为已完成步骤数，`failed_step` 从 1 开始。观察失败时检查 `observation_error`，勿重放已执行动作。
    - 默认自动返回截图和可用控件，关闭视觉时只返回控件树。用 `{"steps":[]}` 重新观察。可选 `observe.mode` 为 auto、screen、ui、none，视觉模式统一使用 standard（最长边 1280 像素，JPEG 质量 80），默认显示标尺。全屏或裁剪区域内可操作控件不超过 2 个时自动标注。annotate 和 ruler 可单独覆盖默认行为。批次内可连续执行手势，使用批次起始时的全图坐标，每次派发前校验前台及屏幕几何。裁剪返回的刻度、控件中心和标注框使用全图坐标。刻度只绘制在返回的位图上。
-   - `act` 只按最后一步确定默认延时，随后读取一次截图或控件树。末尾的整数 `wait`（0 到 60000 毫秒）覆盖默认值。空步骤、查找、裁剪和可恢复错误立即观察。详见[工具参考](mcp-tools.md)。短暂窗口切换时仅重试观察，权限拦截立即返回。
+   - `act` 和 `app.open` 默认用 ObservationWait 比较相邻采样的控件边界，缺少控件时由 TargetStability 比较图像结构。采样间释放执行锁，只有最终帧参与标注、编码和快照发布。调试事件 `execution.stability_samples` 与 `execution.settled` 记录采样次数和判定，`capture_ms` 指最终帧采集耗时。末尾的整数 `wait`（0 到 60000 毫秒）覆盖默认检测。空步骤、查找、裁剪和可恢复错误立即观察。详见[工具参考](mcp-tools.md)。短暂窗口切换时仅重试观察，权限拦截立即返回。
+   - Vision 将填色按钮与边缘轮廓合并为候选框。VisualIds 在同一原图的裁剪间按重合度分配编号。点击 V 目标或纯视觉坐标前在手机内存中对比目标边界，明显移位时拒绝派发并重新观察。
    - 每个会话最多保留 16 条动作特征。按触点距离和遮罩后画面的差异哈希识别连续点空、重复操作和往返序列，提醒后冷却三次操作。内置 Agent 仅在检测到循环或连续失败时随下一次推理复核目标，不定期插入提醒。
    - 调试包保留最近 250 条界面记录，调用统计优先使用完整事件，来源见 `summary.stats_source`。每次 `tool_call.execution` 记录观察策略、显式等待、自动延时、重试及观察耗时，汇总见 `execution_totals` 和 `observation_strategies`。`observation_ms` 包括读取和渲染，`capture_ms` 是成功观察时读取原始帧的耗时。这些字段有重叠，不应相加。进度检查见 `checkpoint` 事件。
 2. **零中间转发，延迟更低**：截屏、密码遮黑、边缘轮廓检测、控件标注、JPEG 压缩全部在手机内存内直接基于 `Bitmap` 完成，省去 PNG 编码与跨网络来回传输开销。

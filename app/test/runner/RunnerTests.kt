@@ -83,7 +83,7 @@ internal fun checkInlineObservations() {
             check("timeout_ms" !in prompt && "{\"wait\":0}" in prompt && "resource_id" in prompt)
             val actSchema = firstSchema.items.map { (it as JObj).objOrNull("function")!! }
                 .single { it.str("name") == "act" }
-            check("automatically observe" in actSchema.str("description") && "norm1000" !in firstSchema.toString())
+            check("controls to settle" in actSchema.str("description") && "norm1000" !in firstSchema.toString())
             val operations = actSchema.objOrNull("parameters")!!.objOrNull("properties")!!
                 .objOrNull("steps")!!.objOrNull("items")!!.objOrNull("properties")!!
             val coord = operations.objOrNull("drag")!!.objOrNull("items")!!
@@ -174,7 +174,8 @@ internal fun checkExecutionPaths() {
     check(data(target(snapshot, "V01")).str("code") == "expired_snapshot_or_display_changed")
     device.width++
     check(device.captures == captures && device.recorded.isEmpty())
-    check(target(snapshot, "V01").boolOrNull("isError") == false && device.captures == captures)
+    check(data(target(snapshot, "V01"))["code"] == "visual_target_changed")
+    check(device.captures == captures + 1 && device.recorded.isEmpty())
     val coords = jObj("snapshot_id" to shot(), "x" to 50, "y" to 50)
     val beforePoint = device.captures
     check(call("click", coords).boolOrNull("isError") == false && device.captures == beforePoint)

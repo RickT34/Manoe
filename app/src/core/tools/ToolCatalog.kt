@@ -60,7 +60,7 @@ internal class ToolCatalog {
         fun gesture(description: String, count: Int, text: JObj = lookup) =
             jObj("description" to description, "anyOf" to jArr(pixels(count), text))
         val delay = jObj("type" to "integer", "minimum" to 0, "maximum" to MAX_WAIT_MS,
-            "description" to "Delay in milliseconds. A final wait replaces the action-specific delay before observation. Use 0 to observe immediately.")
+            "description" to "Delay in milliseconds. A final wait replaces automatic layout stability detection. Use 0 to observe immediately.")
         val steps = jObj(
             "tap" to gesture("Tap a unique label, selector, T/V ID, or full-screen [x,y] array, e.g. {\"tap\":[120,300]}", 2),
             "hold" to gesture("Long-press a unique label, selector, T/V ID, or full-screen [x,y] array", 2),
@@ -90,7 +90,7 @@ internal class ToolCatalog {
                     "minProperties" to 1, "maxProperties" to 1, "additionalProperties" to false, "properties" to steps)),
                 "observe" to jObj("type" to "object", "properties" to options, "additionalProperties" to false)))
         return jObj("type" to "function", "function" to jObj("name" to "act",
-            "description" to "Run ordered single-key steps (including multi-gesture batches), then automatically observe once. The final step sets the default observation delay; pass steps=[] or end with {\"wait\":0} to observe immediately. All pixel coordinates use the last full screenshot, including after zoom. Stops on the first error and reports completed count.",
+            "description" to "Run ordered single-key steps, wait briefly for controls to settle, then return one observation. Pass steps=[] or end with {\"wait\":0} to observe immediately. All pixel coordinates use the last full screenshot, including after zoom. Stops on the first error and reports completed count.",
             "parameters" to params))
     }
 

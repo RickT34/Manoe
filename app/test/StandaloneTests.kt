@@ -61,6 +61,9 @@ internal fun checkStandaloneMcp() {
     checkGestureArguments()
     checkSingleObservation()
     checkVisualFeedback()
+    checkTargetStability()
+    checkStabilityIntegration()
+    checkVisualCandidates()
     // 1. JsonCodec round-trip & strictness
     val parsed = JsonCodec.parseObject("""{"a":1,"b":true,"c":"你好\n\"x\"","d":[1,2.5,null]}""")
     check(parsed.intOrNull("a") == 1 && parsed.boolOrNull("b") == true && parsed.str("c") == "你好\n\"x\"")

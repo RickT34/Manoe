@@ -8,6 +8,7 @@ import io.manoe.agent.core.device.policy.protectedPackage
 import io.manoe.agent.core.device.vision.Box
 import io.manoe.agent.core.device.vision.DisplayState
 import io.manoe.agent.core.device.vision.ImageRenderer
+import io.manoe.agent.core.device.vision.ObservationWait
 import io.manoe.agent.core.device.vision.ParsedHierarchy
 import io.manoe.agent.core.device.vision.SelectorSpec
 import io.manoe.agent.core.device.vision.SnapshotSource
@@ -30,7 +31,8 @@ internal class DeviceExecutor(
     private val backend: DeviceBackend,
     private val renderer: ImageRenderer,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val onVisualEvent: (VisualEvent) -> Unit = {}
+    private val onVisualEvent: (VisualEvent) -> Unit = {},
+    private val sleeper: (Long) -> Unit = { Thread.sleep(it) }
 ) {
     companion object {
         private val SUPPORTED_KEYS = setOf("home", "back", "recent", "notifications", "quick_settings")
@@ -118,11 +120,10 @@ internal class DeviceExecutor(
             if (!backend.isAccessibilityReady()) {
                 throw DeviceError("accessibility_not_ready", "accessibility_not_ready")
             }
+            if (name == "screenshot" || name == "ui_tree") return observe(name, args, cancelled)
             synchronized(execLock) {
                 if (Thread.currentThread().isInterrupted || cancelled()) throw DeviceError("cancelled")
                 when (name) {
-                    "ui_tree" -> runUiTree()
-                    "screenshot" -> runScreenshot(args, snapshots)
                     "find" -> wrapDataResult(runFind(args))
                     "app" -> runApp(args, snapshots)
                     "device" -> {
@@ -137,7 +138,7 @@ internal class DeviceExecutor(
                         else status.put("package", info.effectivePkg).put("activity", info.effectiveActivity)
                         wrapDataResult(status)
                     }
-                    "click" -> runClick(args, snapshots)
+                    "click" -> runClick(args, snapshots, cancelled)
                     "swipe" -> runSwipe(args, snapshots)
                     "gesture" -> runParallel(args, snapshots)
                     "input_text" -> runInputText(args, snapshots)
@@ -171,9 +172,27 @@ internal class DeviceExecutor(
     }
 
 
-    private fun runUiTree(): JObj {
+    private fun observe(name: String, args: JObj, cancelled: () -> Boolean): JObj {
+        val wait = if (args["settle"] == true) ObservationWait(clockMs) else null
+        while (true) {
+            val result = synchronized(execLock) {
+                if (Thread.currentThread().isInterrupted || cancelled()) throw DeviceError("cancelled")
+                if (name == "ui_tree") runUiTree(wait) else runScreenshot(args, snapshots, wait)
+            }
+            if (result != null) {
+                if (wait != null) result.put("samples", wait.samples).put("settled", wait.settled)
+                return result
+            }
+            if (cancelled()) throw DeviceError("cancelled")
+            sleeper(ObservationWait.INTERVAL_MS)
+        }
+    }
+
+    private fun runUiTree(wait: ObservationWait?): JObj? {
         val deadline = clockMs() + 15_000L
         val (parsed, info) = backend.tree(deadline)
+        if (wait != null && !wait.accept(DisplayState(info.rotation, info.effectivePkg),
+                UiEngine.controls(parsed.root, info.width, info.height), null)) return null
         val summary = UiEngine.summary(info.effectivePkg, info.effectiveActivity, info.keyboard, parsed.root, null, null, parsed.truncated)
         return wrapDataResult(summary)
     }
@@ -226,7 +245,7 @@ internal class DeviceExecutor(
         return DeviceError(reason, text)
     }
 
-    private fun runScreenshot(args: JObj, snapshots: SnapshotStore): JObj {
+    private fun runScreenshot(args: JObj, snapshots: SnapshotStore, wait: ObservationWait?): JObj? {
         val annotate = args.boolOrNull("annotate")
         val snapshotId = args.strOrNull("snapshot_id")
         var regionLabel: String? = null
@@ -250,14 +269,15 @@ internal class DeviceExecutor(
             else -> throw IllegalArgumentException("region must be string or [l,t,r,b]")
         }
         val deadline = clockMs() + 18_000L
-        val frame = snapshots.screenshot(
+        val frame = snapshots.observe(
             source = makeSource(deadline),
             annotateView = annotate,
             showRuler = args.boolOrNull("ruler"),
             regionLabel = regionLabel,
             regionBox = regionBox,
-            snapshotId = snapshotId
-        )
+            snapshotId = snapshotId,
+            wait = wait
+        ) ?: return null
         return wrapDataResult(frame.meta).put("image",
             jObj("type" to "image", "mimeType" to frame.mime, "data" to frame.dataBase64))
     }
@@ -336,7 +356,7 @@ internal class DeviceExecutor(
         return info
     }
 
-    private fun runClick(args: JObj, snapshots: SnapshotStore): JObj {
+    private fun runClick(args: JObj, snapshots: SnapshotStore, cancelled: () -> Boolean): JObj {
         val x = args.intOrNull("x")
         val y = args.intOrNull("y")
         val selectorObj = args.objOrNull("selector")
@@ -374,16 +394,18 @@ internal class DeviceExecutor(
         } else if (targetId == null && x != null && y != null) {
             val info = requireActiveTargetScreen(deadline)
             expected = info.toTargetScreen()
-            point = snapshots.resolve(makeSource(deadline, info), listOf(x to y), snapshotId, null)[0]
+            point = snapshots.resolve(makeSource(deadline, info), listOf(x to y), snapshotId, verifyTap = true)[0]
         } else if (x == null && y == null && targetId != null && snapshotId != null) {
             val info = requireActiveTargetScreen(deadline)
             expected = info.toTargetScreen()
-            point = snapshots.resolve(makeSource(deadline, info), emptyList(), snapshotId, targetId)[0]
+            point = snapshots.resolve(makeSource(deadline, info), emptyList(), snapshotId, targetId, verifyTap = true)[0]
             visualLabel = targetId
         } else {
             throw IllegalArgumentException("choose exactly one complete click mode")
         }
 
+        if (Thread.currentThread().isInterrupted || cancelled()) throw DeviceError("cancelled")
+        if (snapshots !== this.snapshots) throw VisionError("unknown_or_expired_snapshot")
         val baseline = snapshots.latestView(expected, batchId.get())
         snapshots.clear(batchId.get())
         val duration = if (gesture == "long") 800 else 80
@@ -507,8 +529,8 @@ internal class DeviceExecutor(
     }
 
     private val TOOL_ALLOWED_ARGS: Map<String, Set<String>> = mapOf(
-        "ui_tree" to emptySet(),
-        "screenshot" to setOf("annotate", "region", "snapshot_id", "ruler"),
+        "ui_tree" to setOf("settle"),
+        "screenshot" to setOf("annotate", "region", "snapshot_id", "ruler", "settle"),
         "find" to setOf("selector"),
         "device" to emptySet(),
         "app" to setOf("action", "name", "package", "query"),

@@ -135,7 +135,10 @@ internal object Vision {
         }
     }
 
-    fun contours(image: PixelImage, renderer: ImageRenderer? = null): List<Box> {
+    fun contours(image: PixelImage, renderer: ImageRenderer? = null): List<Box> =
+        detect(image, renderer, buttonsFirst = false)
+
+    private fun detect(image: PixelImage, renderer: ImageRenderer?, buttonsFirst: Boolean): List<Box> {
         val longest = max(image.width, image.height)
         val reduced = if (longest <= 480) {
             image
@@ -175,44 +178,73 @@ internal object Vision {
                 }
             }
         }
-        val results = ArrayList<Box>()
         val stack = gray // Flood fill starts after the last grayscale read.
-        val minSide = max(7.0, min(w, h) * 0.025)
-        val maxArea = w * h * 0.3
-        for (i in dilated.indices) {
-            if (dilated[i].toInt() == 0) continue
-            dilated[i] = 0
-            var topIdx = 0
+        val edges = components(image, reduced, dilated, stack, filled = false)
+        if (!buttonsFirst) return edges
+
+        // Dilation can join neighbouring buttons. Recover their separate interiors
+        // before the larger contour can suppress them during overlap removal.
+        dilated.fill(1)
+        val buttons = components(image, reduced, dilated, stack, filled = true)
+        // Tiny edge-only patches often correspond to individual words or glyphs.
+        val minSide = min(image.width, image.height) * 0.055
+        return buttons.sortedByDescending { it.area } +
+            edges.filter { min(it.width, it.height) >= minSide }.sortedByDescending { it.area }
+    }
+
+    private fun components(
+        image: PixelImage, reduced: PixelImage, mask: ByteArray, stack: IntArray, filled: Boolean
+    ): List<Box> {
+        val w = reduced.width
+        val h = reduced.height
+        val pixels = reduced.pixels
+        val results = ArrayList<Box>()
+        val minSide = max(7.0, min(w, h) * (if (filled) 0.045 else 0.025))
+        val maxArea = w * h * (if (filled) 0.075 else 0.3)
+        var topIdx = 0
+        fun visit(p: Int, next: Int) {
+            if (mask[next].toInt() == 0 || (filled && different(pixels[p], pixels[next]))) return
+            mask[next] = 0
+            stack[topIdx++] = next
+        }
+        for (i in mask.indices) {
+            if (mask[i].toInt() == 0) continue
+            mask[i] = 0
             stack[topIdx++] = i
+            var count = 0
             var left = i % w
             var right = left
             val top = i / w
             var bottom = top
             while (topIdx > 0) {
                 val p = stack[--topIdx]
+                count++
                 val x = p % w
                 val y = p / w
                 if (x < left) left = x
                 if (x > right) right = x
                 if (y > bottom) bottom = y
-                if (x > 0 && dilated[p - 1].toInt() != 0) {
-                    dilated[p - 1] = 0; stack[topIdx++] = p - 1
-                }
-                if (x + 1 < w && dilated[p + 1].toInt() != 0) {
-                    dilated[p + 1] = 0; stack[topIdx++] = p + 1
-                }
-                if (y > 0 && dilated[p - w].toInt() != 0) {
-                    dilated[p - w] = 0; stack[topIdx++] = p - w
-                }
-                if (y + 1 < h && dilated[p + w].toInt() != 0) {
-                    dilated[p + w] = 0; stack[topIdx++] = p + w
-                }
+                if (x > 0) visit(p, p - 1)
+                if (x + 1 < w) visit(p, p + 1)
+                if (y > 0) visit(p, p - w)
+                if (y + 1 < h) visit(p, p + w)
             }
             val bw = right - left + 1
             val bh = bottom - top + 1
             val ratio = bw.toDouble() / bh.toDouble()
             if (min(bw, bh) < minSide || ratio < 0.25 || ratio > 9.0) continue
             if (bw.toDouble() * bh.toDouble() > maxArea) continue
+            if (filled) {
+                if (ratio < 1.35 || count < bw * bh * 0.60 ||
+                    left == 0 || top < 2 || right == w - 1 || bottom >= h - 2) continue
+                // Reject background patches surrounded by thin strokes or text.
+                // Compare both rims to their surroundings, outside the glyphs.
+                var contrast = 0
+                for (x in left..right) {
+                    if (hasRim(pixels, top * w + x, -w) && hasRim(pixels, bottom * w + x, w)) contrast++
+                }
+                if (contrast * 2 < bw) continue
+            }
             results.add(
                 Box(
                     left * image.width / w,
@@ -223,6 +255,12 @@ internal object Vision {
             )
         }
         return results
+    }
+
+    // Look past antialiasing, but accept a strong single-pixel gap between buttons.
+    private fun hasRim(pixels: IntArray, index: Int, step: Int): Boolean {
+        val inside = pixels[index - step]
+        return different(inside, pixels[index + step * 2], 48) || different(inside, pixels[index + step], 96)
     }
 
     // Small navigation overlays can be the only accessible controls over a game or WebView.
@@ -276,7 +314,10 @@ internal object Vision {
     }
 
     fun visualSurface(screen: Box, ui: SnapshotUi?): Boolean {
-        if (ui == null || !sparseControls(screen, ui.controls)) return false
+        return ui != null && sparseControls(screen, ui.controls) && hasLargeSurface(screen, ui)
+    }
+
+    fun hasLargeSurface(screen: Box, ui: SnapshotUi): Boolean {
         return ui.root.iterNodes().any { node ->
             val type = node.attr("class").orEmpty()
             (type.endsWith("SurfaceView") || type.endsWith("TextureView") || type.endsWith("WebView")) &&
@@ -305,7 +346,7 @@ internal object Vision {
             if (picks.size == LIMIT) return picks
         }
         val cropped = if (region == Box(0, 0, image.width, image.height)) image else image.crop(region)
-        for (c in contours(cropped, renderer).sortedByDescending { it.area }) {
+        for (c in detect(cropped, renderer, buttonsFirst = true)) {
             add(Box(region.left + c.left, region.top + c.top, region.left + c.right, region.top + c.bottom))
             if (picks.size == LIMIT) break
         }
@@ -404,10 +445,10 @@ internal object Vision {
         return regions.sortedByDescending { it.first }.map { it.second }
     }
 
-    private fun different(a: Int, b: Int): Boolean = a != b && (
-        abs((a and 255) - (b and 255)) >= 24 ||
-        abs(((a ushr 8) and 255) - ((b ushr 8) and 255)) >= 24 ||
-        abs(((a ushr 16) and 255) - ((b ushr 16) and 255)) >= 24
+    private fun different(a: Int, b: Int, threshold: Int = 24): Boolean = a != b && (
+        abs((a and 255) - (b and 255)) >= threshold ||
+        abs(((a ushr 8) and 255) - ((b ushr 8) and 255)) >= threshold ||
+        abs(((a ushr 16) and 255) - ((b ushr 16) and 255)) >= threshold
     )
 
     fun computeLabels(
